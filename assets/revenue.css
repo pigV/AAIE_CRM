@@ -180,6 +180,12 @@ a.revenue-coverage-card:hover { border-color: #cbd6ff; box-shadow: 0 7px 16px rg
 .revenue-billing-card { background: #f8faff; border: 1px solid var(--revenue-line); border-radius: 12px; display: grid; gap: 14px; padding: 14px; }
 .revenue-billing-card header { align-items: flex-start; display: flex; gap: 12px; justify-content: space-between; }
 .revenue-billing-card h3, .revenue-history-group h3 { color: var(--revenue-text); font-size: 14px; margin: 4px 0 0; }
+.revenue-inline-collection > summary { cursor: pointer; list-style: none; width: fit-content; }
+.revenue-inline-collection > summary::-webkit-details-marker { display: none; }
+.revenue-inline-collection > summary:focus-visible { outline: 3px solid var(--revenue-primary); outline-offset: 3px; }
+.revenue-inline-payment { border-top: 1px solid var(--revenue-line); margin-top: 14px; padding-top: 14px; }
+.revenue-inline-payment [hidden] { display: none !important; }
+.revenue-inline-payment .revenue-payment-method-help { font-weight: 400; line-height: 1.6; margin: 0; }
 .revenue-status-pill { background: var(--revenue-primary-soft); border-radius: 999px; color: var(--revenue-primary); flex: 0 0 auto; font-size: 11px; font-weight: 750; padding: 6px 9px; }
 .revenue-money-summary { display: grid; gap: 8px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; }
 .revenue-money-summary > div { background: #fff; border: 1px solid var(--revenue-line); border-radius: 9px; display: grid; gap: 3px; padding: 10px; }

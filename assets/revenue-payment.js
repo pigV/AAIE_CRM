@@ -138,6 +138,10 @@
       actualLabel.textContent = rule.currency === "CNY" ? "实际收到人民币" : (isAud ? "实际收到澳元" : "实际到账金额");
       actualPrefix.textContent = rule.currency === "CNY" ? "CNY ¥" : (isAud ? "AUD $" : "—");
       actualMajor.readOnly = isAud;
+      var actualField = form.querySelector("[data-actual-field]");
+      if (actualField && form.hasAttribute("data-inline-payment")) {
+        actualField.hidden = !hasMethod || isAud;
+      }
       if (isAud) {
         actualMajor.value = base === null || gst === null ? "" : majorUnits(gross);
         actualMajor.dataset.autofilled = "true";

@@ -246,6 +246,8 @@ class RevenueWorkbench:
             "business_summary": business_summary,
             "contract_summary": contract_summary,
             "client_billing_summary": client_billing_summary,
+            "client_payment_action": RevenueReadModels(self.connection)._workspace_action(
+                "billing", case_uid=case_uid) if fee_items else None,
             "payment_history": payment_history,
             "receipt_records": receipt_records,
             "evidence_records": evidence_records,

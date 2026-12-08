@@ -48,6 +48,7 @@ class FakeElement {
 
   setCustomValidity(message) { this.customValidity = message; }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  hasAttribute(name) { return this.attributes.has(name); }
   removeAttribute(name) { this.attributes.delete(name); }
   focus() { this.focused = true; }
   isValid() { return !this.customValidity && (!this.required || Boolean(this.value)); }
@@ -85,7 +86,7 @@ function option(value, data = {}) {
   return {value, dataset: data};
 }
 
-function fixture(fetchImpl) {
+function fixture(fetchImpl, inline = false) {
   const fee = new FakeElement({value: 'fee-a', required: true, tagName: 'SELECT'});
   fee.options = [
     option('', {}),
@@ -101,6 +102,7 @@ function fixture(fetchImpl) {
     option('wechat', {currency: 'CNY', gstBasisPoints: '0'}),
     option('au_personal_account', {currency: 'AUD', gstBasisPoints: '0'}),
     option('au_company_account', {currency: 'AUD', gstBasisPoints: '1000'}),
+    option('cash', {currency: 'AUD', gstBasisPoints: '0'}),
   ];
 
   const fields = {
@@ -111,6 +113,7 @@ function fixture(fetchImpl) {
     actualCents: new FakeElement(),
     actualLabel: new FakeElement(),
     actualPrefix: new FakeElement(),
+    actualField: new FakeElement(),
     baseMajor: new FakeElement({required: true}),
     baseCents: new FakeElement(),
     outstanding: new FakeElement(),
@@ -133,6 +136,7 @@ function fixture(fetchImpl) {
     '[data-actual-cents]': fields.actualCents,
     '[data-actual-amount-label]': fields.actualLabel,
     '[data-actual-prefix]': fields.actualPrefix,
+    '[data-actual-field]': fields.actualField,
     '[data-base-major]': fields.baseMajor,
     '[data-base-cents]': fields.baseCents,
     '[data-outstanding-base]': fields.outstanding,
@@ -146,6 +150,7 @@ function fixture(fetchImpl) {
     'button[type="submit"], input[type="submit"]': fields.submit,
   });
   const redirects = [];
+  if (inline) form.setAttribute('data-inline-payment', '');
   const context = {
     document: {querySelectorAll: () => [form]},
     window: {location: {assign: (url) => redirects.push(url)}},
@@ -155,6 +160,23 @@ function fixture(fetchImpl) {
   vm.runInNewContext(source, context);
   return {form, fields, redirects};
 }
+
+test('inline collection asks for original CNY only when it cannot derive the AUD amount', async () => {
+  const state = fixture(undefined, true);
+  assert.equal(state.fields.actualField.hidden, true);
+  await selectMethod(state, 5);
+  assert.equal(state.fields.actualField.hidden, true);
+  assert.equal(state.fields.actualCents.value, '240000');
+  await selectMethod(state, 2);
+  assert.equal(state.fields.actualField.hidden, false);
+  assert.equal(state.fields.actualMajor.value, '');
+  state.fields.actualMajor.value = '500';
+  await state.fields.actualMajor.dispatch('input');
+  assert.equal(state.fields.actualCents.value, '50000');
+  await selectMethod(state, 4);
+  assert.equal(state.fields.actualField.hidden, true);
+  assert.equal(state.fields.actualCents.value, '264000');
+});
 
 async function selectMethod(state, index) {
   state.fields.method.selectedIndex = index;

@@ -115,6 +115,7 @@ def _render_client_payment_form(
     payment_options: list[dict], payment_methods: list[dict],
     csrf: str, token: str, operator_badge: str,
     action_url: str = "/revenue/billing/payment",
+    *, compact: bool = False,
 ) -> str:
     fee_options = "".join(
         f'<option value="{escape(str(item["fee_item_uid"]), quote=True)}"'
@@ -132,16 +133,20 @@ def _render_client_payment_form(
     )
     if not fee_options or not method_options:
         return ""
-    return f"""<section class="revenue-action-panel"><div><span class="revenue-eyebrow">{operator_badge}</span>
-      <h2>添加客户收款</h2><p>请记录本次实际收款金额并上传付款凭证，最终金额由服务器校验。</p></div>
+    suffix = 'client-payment-' + str(payment_options[0]['fee_item_uid']) if compact else 'client-payment'
+    heading = '' if compact else f'<div><span class="revenue-eyebrow">{operator_badge}</span><h2>添加客户收款</h2><p>请记录本次实际收款金额并上传付款凭证，最终金额由服务器校验。</p></div>'
+    reference = '<label>交易参考（选填）<input name="external_reference" maxlength="120"></label>'
+    if compact:
+        reference = f'<details class="revenue-action-form__wide"><summary>补充交易参考（选填）</summary>{reference}</details>'
+    return f"""<section class="{'revenue-inline-payment' if compact else 'revenue-action-panel'}">{heading}
       <form method="post" action="{escape(action_url, quote=True)}" enctype="multipart/form-data"
-            class="revenue-action-form revenue-payment-form" data-revenue-payment-form>
-        {_hidden_security(csrf, token, 'client-payment')}
-        <label>收费项目<select name="fee_item_uid" required data-fee-item><option value="">请选择</option>{fee_options}</select></label>
+            class="revenue-action-form revenue-payment-form" data-revenue-payment-form{' data-inline-payment' if compact else ''}>
+        {_hidden_security(csrf, token, suffix)}
+        <label{' hidden' if compact else ''}>收费项目<select name="fee_item_uid" required data-fee-item>{'' if compact else '<option value="">请选择</option>'}{fee_options}</select></label>
         <label>付款方式<select name="payment_method_code" required data-payment-method><option value="">请选择</option>{method_options}</select></label>
         <p class="revenue-payment-method-help revenue-action-form__wide">支付宝 / 微信：实际收到人民币；现金 / 澳洲账户：实际收到澳元。现金 GST 0。澳洲公司账号 GST 10%。</p>
         <label>实际到账币种<input name="actual_currency_code" value="" readonly required data-actual-currency></label>
-        <label><span data-actual-amount-label>实际到账金额</span>
+        <label data-actual-field><span data-actual-amount-label>实际到账金额</span>
           <span class="revenue-money-input"><span data-actual-prefix>—</span><input type="text" inputmode="decimal" autocomplete="off" data-actual-major required></span>
           <input type="hidden" name="actual_amount_cents" data-actual-cents>
         </label>
@@ -151,7 +156,7 @@ def _render_client_payment_form(
           <small data-outstanding-base>当前未收服务费：AUD $0.00</small>
         </label>
         <label>收款日期<input type="date" name="received_date" required></label>
-        <label>交易参考（选填）<input name="external_reference" maxlength="120"></label>
+        {reference}
         <section class="revenue-payment-preview revenue-action-form__wide" aria-live="polite" data-payment-preview>
           <div><span>基础服务费</span><strong data-preview-base>AUD $0.00</strong></div>
           <div><span data-preview-gst-label>GST</span><strong data-preview-gst>AUD $0.00</strong></div>
@@ -1565,11 +1570,16 @@ def render_revenue_case_workbench(
         cards = []
         for item in data.get("client_billing_summary") or []:
             add_payment = ""
-            if not mobile and not item.get("allocation_pending") and int(item.get("outstanding_base_cents") or 0) > 0:
-                add_payment = (
-                    f'<a class="revenue-primary-link" href="{escape(str(item["add_payment_href"]), quote=True)}">'
-                    '+ 添加收款记录</a>'
-                )
+            if not mobile and data.get("can_record_client_payment") and not item.get("allocation_pending") and int(item.get("outstanding_base_cents") or 0) > 0:
+                action = data.get("client_payment_action") or {}
+                options = [{**option, "selected": True} for option in action.get("payment_options", [])
+                           if option["fee_item_uid"] == item.get("fee_item_uid")]
+                form = _render_client_payment_form(options, action.get("payment_methods", []),
+                    csrf, action_token, "", action.get("payment_action", ""), compact=True)
+                if form:
+                    add_payment = ('<details class="revenue-inline-collection">'
+                        '<summary class="revenue-primary-link">+ 添加收款记录</summary>'
+                        f'{form}</details>')
             def billing_money(key):
                 return "待核对" if item.get("allocation_pending") else _aud_money(int(item.get(key) or 0))
             status = str(item.get("payment_status") or "待收款")
@@ -1795,6 +1805,7 @@ def render_revenue_case_workbench(
     <link rel="stylesheet" href="/assets/revenue.css">
     <link rel="stylesheet" href="/assets/historical-receipts.css?v=20261127b">
     <script src="/assets/historical-receipts.js?v=20261127" defer></script>
+    <script src="/assets/revenue-payment.js?v=20261208" defer></script>
     <main class="revenue-workspace revenue-case-workbench{variant}" data-revenue-schema="{escape(str(data['schema_version']))}">
       <nav class="revenue-breadcrumb" aria-label="面包屑"><a href="{escape(home_href, quote=True)}">收入与佣金</a><span>/</span><a href="{escape(case_list_href, quote=True)}">收费与佣金档案</a></nav>
       <header class="revenue-page-heading revenue-case-identity"><div><span class="revenue-eyebrow">{access_badge}</span><h1>{escape(str(data['title']))}</h1><p><strong>{escape(student_name)}</strong><span>{escape(student_id)}</span></p></div><a class="revenue-back-link" href="{escape(case_list_href, quote=True)}">返回档案列表</a></header>

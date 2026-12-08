@@ -28966,6 +28966,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         try:
             workbench = RevenueWorkbench(connection)
             data = workbench.load(case_uid)
+            data["can_record_client_payment"] = can_perform_revenue_action(self.user, "billing/payment")
             data["can_administer"] = is_revenue_admin(self.user)
             data["can_record_client_refund"] = can_perform_revenue_action(self.user, "billing/refund")
             data["can_record_historical_receipts"] = can_perform_revenue_action(self.user, "historical/save")
