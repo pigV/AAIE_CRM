@@ -1,0 +1,175 @@
+{
+  "schema_version": 1,
+  "verified_on": "2026-12-08",
+  "purpose": "Reviewed public school reference data. Production school records are maintained in the CRM database; this catalog does not automatically import or modify records.",
+  "schools": [
+    {
+      "school_name": "Hawthorn Melbourne",
+      "school_name_english": "Hawthorn Melbourne",
+      "aliases": [
+        "Hawthorn-Melbourne"
+      ],
+      "state": "VIC",
+      "city_category": "Melbourne",
+      "suburb": "Melbourne",
+      "postcode": "3000",
+      "address": "Level 1, 333 Exhibition Street, Melbourne VIC 3000",
+      "website_url": "https://www.hawthornenglish.edu.au/",
+      "phone": "+61 3 9815 4000",
+      "sources": [
+        "https://www.hawthornenglish.edu.au/location/"
+      ],
+      "institution_type": "private_language_school",
+      "school_type": "Private Language School",
+      "sector_key": "private"
+    },
+    {
+      "school_name": "Melbourne Language Centre (Acknowledge Education)",
+      "school_name_english": "Melbourne Language Centre",
+      "aliases": [
+        "Melbourne Language Center",
+        "Melbourne Language Center (Acknowledge Education)",
+        "MLC"
+      ],
+      "state": "VIC",
+      "city_category": "Melbourne",
+      "suburb": "Melbourne",
+      "postcode": "3000",
+      "address": "168 Exhibition Street, Melbourne VIC 3000",
+      "website_url": "https://www.acknowledgeeducation.edu.au/",
+      "phone": "+61 3 9663 3399",
+      "sources": [
+        "https://www.acknowledgeeducation.edu.au/melbourne",
+        "https://www.acknowledgeeducation.edu.au/about-us"
+      ],
+      "institution_type": "private_language_school",
+      "school_type": "Private Language School",
+      "sector_key": "private"
+    },
+    {
+      "school_name": "Avalon College",
+      "school_name_english": "Avalon College",
+      "aliases": [],
+      "state": "VIC",
+      "city_category": "Melbourne",
+      "suburb": "Lara",
+      "postcode": "3212",
+      "address": "480 Avalon Road, Lara VIC 3212",
+      "website_url": "https://avaloncollege.vic.edu.au/",
+      "phone": "+61 3 5282 4733",
+      "email": "admin@avaloncollege.vic.edu.au",
+      "sources": [
+        "https://avaloncollege.vic.edu.au/contact-us-1",
+        "https://avaloncollege.vic.edu.au/"
+      ],
+      "institution_type": "private_language_school",
+      "school_type": "Private Language School",
+      "sector_key": "private",
+      "location_note": "Actual campus: Lara, Geelong region. Melbourne is the existing CRM city category, not the campus address."
+    },
+    {
+      "school_name": "Universal English College (UEC)",
+      "school_name_english": "Universal English College",
+      "aliases": [
+        "UEC"
+      ],
+      "state": "NSW",
+      "city_category": "Sydney",
+      "suburb": "Sydney",
+      "postcode": "2000",
+      "address": "Level 1, 203 Clarence Street, Sydney NSW 2000",
+      "website_url": "https://uec.edu.au/",
+      "phone": "+61 2 9283 1088",
+      "email": "study@uec.edu.au",
+      "sources": [
+        "https://uec.edu.au/about-us/campus-and-contact-details/"
+      ],
+      "institution_type": "private_language_school",
+      "school_type": "Private Language School",
+      "sector_key": "private"
+    },
+    {
+      "school_name": "Union Institute of Language (UIL)",
+      "school_name_english": "Union Institute of Language",
+      "aliases": [
+        "UIL"
+      ],
+      "state": "QLD",
+      "city_category": "Brisbane",
+      "suburb": "Springfield",
+      "postcode": "4300",
+      "address": "Level 2, World Knowledge Centre, Sinnathamby Boulevard, Springfield QLD 4300",
+      "website_url": "https://uil.edu.au/",
+      "phone": "+61 7 3470 0011",
+      "email": "enquiries@uil.edu.au",
+      "sources": [
+        "https://uil.edu.au/contact/"
+      ],
+      "institution_type": "private_language_school",
+      "school_type": "Private Language School",
+      "sector_key": "private",
+      "location_note": "Main contact: Springfield campus. Other campuses: Cairns, Sunshine Coast, Toowoomba. Brisbane is the existing CRM city category."
+    },
+    {
+      "school_name": "Adelaide English Language School (ILSC Adelaide)",
+      "school_name_english": "ILSC Language Schools - Adelaide",
+      "aliases": [
+        "ILSC Adelaide",
+        "Adelaide English Language School",
+        "ILSC Language Schools Adelaide"
+      ],
+      "state": "SA",
+      "city_category": "Adelaide",
+      "suburb": "Adelaide",
+      "postcode": "5000",
+      "address": "Level 7, 115 Grenfell Street, Adelaide SA 5000",
+      "website_url": "https://www.ilsc.com/language-schools/destinations/australia/city/adelaide",
+      "phone": "+61 8 8120 1840",
+      "email": "info@ilsc.com.au",
+      "sources": [
+        "https://student.ilsceducation.com/ilsc-adelaide/",
+        "https://www.ilsc.com/language-schools/destinations/australia/city/adelaide"
+      ],
+      "institution_type": "private_language_school",
+      "school_type": "Private Language School",
+      "sector_key": "private"
+    },
+    {
+      "school_name": "Phoenix Academy",
+      "school_name_english": "Phoenix Academy",
+      "aliases": [],
+      "state": "WA",
+      "city_category": "Perth",
+      "suburb": "West Perth",
+      "postcode": "6005",
+      "address": "223 Vincent Street, West Perth WA 6005",
+      "website_url": "https://www.phoenix.wa.edu.au/",
+      "phone": "+61 8 9235 6000",
+      "email": "info@phoenix.edu.au",
+      "sources": [
+        "https://www.phoenix.wa.edu.au/contact"
+      ],
+      "institution_type": "private_language_school",
+      "school_type": "Private Language School",
+      "sector_key": "private"
+    },
+    {
+      "school_name": "AngliSchools Language College",
+      "school_name_english": "AngliSchools Language College",
+      "aliases": [],
+      "state": "WA",
+      "city_category": "Perth",
+      "suburb": "Perth",
+      "postcode": "6000",
+      "address": "AngliSchools House, 441 Murray Street, Perth WA 6000",
+      "website_url": "https://anglischools.edu.au/our-school/anglischools-language-school/",
+      "phone": "+61 8 6319 7780",
+      "sources": [
+        "https://anglischools.edu.au/our-school/anglischools-language-school/"
+      ],
+      "institution_type": "private_language_school",
+      "school_type": "Private Language School",
+      "sector_key": "private"
+    }
+  ]
+}
