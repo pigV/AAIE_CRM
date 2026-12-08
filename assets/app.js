@@ -794,6 +794,7 @@
     const suburb = q("[data-school-suburb-input]", form);
     const postcode = q("[data-school-postcode-input]", form);
     const certificate = q("[data-school-state-certificate-input]", form);
+    const isLanguageSchool = form.dataset.schoolKind === "language";
     const city = q("[data-school-city-input]", form);
     const schoolType = q("[data-school-type-input]", form);
     const interviewRequired = q("[data-school-interview-required]", form);
@@ -811,6 +812,7 @@
       input.dataset.autoFilled = value;
     };
     const syncCertificate = () => {
+      if (isLanguageSchool) return;
       if (!certificate || !state.value) return;
       const suggested = schoolStateCertificateByState[String(state.value).trim().toUpperCase()];
       if (!suggested) return;
@@ -820,6 +822,7 @@
       certificate.dataset.autoFilled = suggested;
     };
     const syncSchoolInterviewDefault = () => {
+      if (isLanguageSchool) return;
       if (!interviewRequired) return;
       const lastAuto = interviewRequired.dataset.autoFilled || "";
       const stateValue = String(state?.value || "").trim().toUpperCase();

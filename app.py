@@ -32624,6 +32624,23 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
     def coerce_school_offers_ib(self, value):
         return "Yes" if str(value or "").strip().lower() == "yes" else "No"
 
+    def school_is_language_school(self, school):
+        try:
+            info = json.loads(school_fee_row_value(school, "basic_info_json", "{}") or "{}")
+        except (TypeError, ValueError):
+            info = {}
+        kind = info.get("institution_type") if isinstance(info, dict) else None
+        if kind in ("public_language_school", "private_language_school"):
+            return True
+        if kind in ("k12_public", "k12_private", "university", "other_education"):
+            return False
+        school_type = re.sub(r"[\s_-]+", " ", str(school_fee_row_value(school, "school_type", "") or "").casefold()).strip()
+        school_type = re.sub(r"^(?:public |private |公立|私立)", "", school_type)
+        return school_type in {"language", "language school", "language college", "language centre", "language center", "english", "english school", "english language", "english language school", "english language college", "english centre", "english center", "elicos", "语言学校"}
+
+    def school_language_requirement_value(self, value):
+        return {"yes": "Yes", "no": "No", "unknown": "Unknown"}.get(str(value or "").strip().casefold(), "Unknown")
+
     def school_normalize_language_program(self, data):
         if data.get("has_on_campus_language_program") == "No":
             data["language_program_type"] = data.get("language_program_type") or "ExternalLanguageProvider"
@@ -32670,6 +32687,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         )
 
     def school_effective_interview_required(self, school, city="", school_type="", sector_key=""):
+        if self.school_is_language_school(school):
+            return self.school_language_requirement_value(school_fee_row_value(school, "interview_required", "Unknown"))
         if self.school_vic_public_year7_plus_requires_interview(school):
             return "Yes"
         if self.school_public_state_does_not_require_interview(school):
@@ -45872,8 +45891,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             where += " AND (lower(COALESCE(s.school_name,'')) LIKE ? OR lower(COALESCE(s.school_name_english,'')) LIKE ? OR lower(COALESCE(s.school_name_display,'')) LIKE ?)"
             params.extend([f"% {suffix}", f"% {suffix}", f"% {suffix}"])
         if school_name_query:
-            where += " AND (s.school_name LIKE ? OR s.school_name_english LIKE ? OR s.school_name_display LIKE ? OR s.suburb LIKE ? OR s.region LIKE ?)"
-            params.extend([f"%{school_name_query}%", f"%{school_name_query}%", f"%{school_name_query}%", f"%{school_name_query}%", f"%{school_name_query}%"])
+            where += """ AND (s.school_name LIKE ? OR s.school_name_english LIKE ? OR s.school_name_display LIKE ? OR s.suburb LIKE ? OR s.region LIKE ?
+                OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(s.basic_info_json) THEN s.basic_info_json ELSE '{}' END, '$.aliases') school_alias WHERE school_alias.type='text' AND school_alias.value LIKE ?))"""
+            params.extend([f"%{school_name_query}%"] * 6)
         if gender_type:
             where += " AND s.school_gender_type=?"
             params.append(gender_type)
@@ -47156,6 +47176,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         return ""
 
     def school_basic_panel(self, school):
+        language_school = self.school_is_language_school(school)
         readonly = "" if self.can_edit_school_detail("edit") else " disabled"
         accepted_levels = self.school_multi_values(school["accepted_international_year_levels"] if "accepted_international_year_levels" in school.keys() else "[]")
         intake_terms = self.normalize_school_intake_terms(self.school_multi_values(school["available_intake_terms"] if "available_intake_terms" in school.keys() else "[]"))
@@ -47178,6 +47199,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             school["school_type"] if "school_type" in school.keys() else "",
         )
         certificate = school["state_senior_certificate"] if "state_senior_certificate" in school.keys() and school["state_senior_certificate"] else self.school_state_certificate_for_state(school["state"] or school["city_state"] or "")
+        if language_school:
+            certificate = school_fee_row_value(school, "state_senior_certificate", "Unknown") or "Unknown"
         interview_required = self.school_effective_interview_required(
             school,
             school["city_name"] if "city_name" in school.keys() else "",
@@ -47185,6 +47208,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             school["sector_key"] if "sector_key" in school.keys() else "",
         )
         offers_ib = self.coerce_school_offers_ib(school["offers_ib"] if "offers_ib" in school.keys() else "No")
+        if language_school:
+            offers_ib = self.school_language_requirement_value(school_fee_row_value(school, "offers_ib", "Unknown"))
         language_program_type = school["language_program_type"] if "language_program_type" in school.keys() and school["language_program_type"] else "Unknown"
         if (school["has_on_campus_language_program"] if "has_on_campus_language_program" in school.keys() else "") == "No" and language_program_type in {"", "Unknown", "None"}:
             language_program_type = "ExternalLanguageProvider"
@@ -47194,10 +47219,17 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             "ielts_required": school["ielts_required"] if "ielts_required" in school.keys() else "No",
         })
         private_school = self.school_is_private_school(school)
+        if language_school:
+            exam_fields_html = "".join(
+                f'<label>{label}<select name="{field}"{readonly}>{self.school_option_tags(SCHOOL_ADMISSION_REQUIREMENT_OPTIONS, self.school_language_requirement_value(school_fee_row_value(school, field, "Unknown")))}</select></label>'
+                for field, label in (("aeas_required", "AEAS 要求"), ("idat_required", "IDAT 要求"), ("ielts_required", "IELTS 要求"))
+            )
+        else:
+            exam_fields_html = f'<label class="wide">需要考试{self.school_exam_requirement_checkboxes(exam_requirements, disabled)}<small>选择“无”或不勾选表示 AEAS、IDAT、IELTS 全部不需要。</small></label>'
         panel_title = "编辑学校基本信息" if self.school_detail_edit_mode() else "学校基本信息"
         panel_note = "当前为编辑模式。保存前请确认来源和字段。" if self.school_detail_edit_mode() else "当前为只读查看模式。需要修改请从学校资料库进入编辑模式。"
         return f"""<section class="panel school-editor-panel" id="basic"><div class="panel-head"><div><h2>{esc(panel_title)}</h2><p>{esc(panel_note)}</p></div></div>
-          <form class="stack-form" method="post" action="/schools/{school['id']}/basic" data-school-address-autofill>
+          <form class="stack-form" method="post" action="/schools/{school['id']}/basic" data-school-address-autofill data-school-kind="{'language' if language_school else 'k12'}">
             <input type="hidden" name="csrf" value="{esc(self.csrf)}">
             <div class="form-grid two-col">
               <label>学校名称<input name="school_name_english" value="{esc(school['school_name_english'] or school['school_name'])}" required{readonly}></label>
@@ -47210,8 +47242,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               <label>公立 / 私立<select name="school_type" required{readonly} data-school-type-input>{self.school_type_options('Private' if school['sector_key']=='private' else 'Public')}</select></label>
               <h3 class="wide form-subtitle">学校基础信息</h3>
               <label>学校性别类型<select name="school_gender_type" required{readonly}>{self.school_option_tags(SCHOOL_GENDER_TYPE_OPTIONS, school['school_gender_type'] if 'school_gender_type' in school.keys() and school['school_gender_type'] else 'Coeducational')}</select></label>
-              <label>州高中证书<select name="state_senior_certificate" data-school-state-certificate-input required{readonly}>{self.school_option_tags(SCHOOL_STATE_CERTIFICATE_OPTIONS, certificate)}</select><small>系统会按州自动建议，可手动修改。</small></label>
-              <label>是否提供 IB<select name="offers_ib"{readonly}>{self.school_option_tags(SCHOOL_YES_NO_UNKNOWN_OPTIONS, offers_ib)}</select><small>默认否；如果学校明确提供 IB 再改为是。</small></label>
+              <label>州高中证书<select name="state_senior_certificate" data-school-state-certificate-input required{readonly}>{self.school_option_tags(SCHOOL_STATE_CERTIFICATE_OPTIONS, certificate)}</select><small>{'未核实的证书请保留 Unknown。' if language_school else '系统会按州自动建议，可手动修改。'}</small></label>
+              <label>是否提供 IB<select name="offers_ib"{readonly}>{self.school_option_tags(SCHOOL_YES_NO_UNKNOWN_OPTIONS, offers_ib)}</select><small>{'未核实请保留 Unknown。' if language_school else '默认否；如果学校明确提供 IB 再改为是。'}</small></label>
               <h3 class="wide form-subtitle">年级与课程</h3>
               <label>可接受国际生模式<select name="accepted_international_year_level_pattern" data-school-year-pattern{readonly}>{self.school_option_tags(SCHOOL_YEAR_PATTERN_OPTIONS, year_pattern_value)}</select></label>
               <label>可接受国际生最低年级<select name="international_year_level_min" data-school-year-min{readonly}>{self.school_option_tags(SCHOOL_YEAR_LEVEL_OPTIONS, min_year_value)}</select></label>
@@ -47220,8 +47252,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               <label>语言支持 / 是否有校内语言班<select name="has_on_campus_language_program" data-school-language-availability{readonly}>{self.school_option_tags(SCHOOL_LANGUAGE_AVAILABILITY_OPTIONS, school['has_on_campus_language_program'] if 'has_on_campus_language_program' in school.keys() and school['has_on_campus_language_program'] else 'Unknown')}</select></label>
               <label>语言班类型<select name="language_program_type" data-school-language-program{readonly}>{self.school_option_tags(SCHOOL_LANGUAGE_PROGRAM_OPTIONS, language_program_type)}</select></label>
               <h3 class="wide form-subtitle">考试与面试要求</h3>
-              <label class="wide">需要考试{self.school_exam_requirement_checkboxes(exam_requirements, disabled)}<small>选择“无”或不勾选表示 AEAS、IDAT、IELTS 全部不需要。</small></label>
-              <label>是否要求面试<select name="interview_required" data-school-interview-required{readonly}>{self.school_option_tags(SCHOOL_INTERVIEW_REQUIRED_OPTIONS, interview_required)}</select><small>VIC 公校 Year 7+ 需要面试；NSW / SA / QLD 公校不需要面试。</small></label>
+              {exam_fields_html}
+              <label>是否要求面试<select name="interview_required" data-school-interview-required{readonly}>{self.school_option_tags(SCHOOL_INTERVIEW_REQUIRED_OPTIONS, interview_required)}</select><small>{'未核实的面试要求请保留 Unknown。' if language_school else 'VIC 公校 Year 7+ 需要面试；NSW / SA / QLD 公校不需要面试。'}</small></label>
               <label class="wide">面试备注<input name="interview_notes" value="{esc(school['interview_notes'] if 'interview_notes' in school.keys() and school['interview_notes'] else '')}"{readonly}></label>
               <h3 class="wide form-subtitle">入学学期与国际生费用</h3>
               <label class="wide">入学要求{self.school_multi_checkboxes('available_intake_terms', SCHOOL_INTAKE_TERM_OPTIONS, intake_terms, disabled)}<small>可选择无要求，或多选第一学期、第二学期、第三学期、第四学期。</small></label>
@@ -48531,6 +48563,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         school = db.one("SELECT * FROM schools WHERE id=?", (school_id,))
         if not school:
             return self.error_page("学校不存在", HTTPStatus.NOT_FOUND)
+        language_school = self.school_is_language_school(school)
         data = {key: str(self.form.get(key, "")).strip() for key in (
             "school_name_english", "city", "state", "suburb", "postcode", "address", "website_url",
             "school_type", "notes", "accommodation_type", "accommodation_notes",
@@ -48547,7 +48580,23 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             "fee_notes", "fee_source_url",
             "better_education_gaokao_ranking", "better_education_gaokao_ranking_year", "better_education_gaokao_source_url",
         )}
+        data["school_name"] = data["school_name_english"]
         data["school_name_display"] = data["school_name_english"]
+        data["basic_info_json"] = school["basic_info_json"]
+        if language_school:
+            if data["school_name_english"] == (school["school_name_english"] or school["school_name"]):
+                data["school_name"] = school["school_name"]
+                data["school_name_display"] = school["school_name_display"] or school["school_name"]
+            if data["school_type"]:
+                sector_type = "Private" if data["school_type"].lower().startswith("private") else "Public"
+                data["school_type"] = f"{sector_type} Language School"
+                try:
+                    info = json.loads(data["basic_info_json"] or "{}")
+                except (TypeError, ValueError):
+                    info = None
+                if isinstance(info, dict):
+                    info["institution_type"] = f"{sector_type.lower()}_language_school"
+                    data["basic_info_json"] = json.dumps(info, ensure_ascii=False)
         data["phone"] = school["phone"] or ""
         data["email"] = school["email"] or ""
         if "notes" not in self.form:
@@ -48565,19 +48614,23 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         data["language_program_type"] = data["language_program_type"] or "Unknown"
         self.school_normalize_language_program(data)
         data["school_gender_type"] = data["school_gender_type"] or "Coeducational"
-        data["offers_ib"] = self.coerce_school_offers_ib(data["offers_ib"])
-        self.school_apply_exam_requirement_form_values(data)
+        if language_school:
+            for field in ("offers_ib", "aeas_required", "idat_required", "ielts_required", "interview_required"):
+                data[field] = self.school_language_requirement_value(self.form.get(field, school_fee_row_value(school, field, "Unknown")))
+        else:
+            data["offers_ib"] = self.coerce_school_offers_ib(data["offers_ib"])
+            self.school_apply_exam_requirement_form_values(data)
         data["international_tuition_fee_currency"] = data["international_tuition_fee_currency"] or "AUD"
         data["international_application_fee_currency"] = data["international_application_fee_currency"] or "AUD"
         suggested_certificate = self.school_state_certificate_for_state(data["state"])
         certificate_was_auto = False
         certificate_was_overridden = False
-        if data["state_senior_certificate"] in {"", "Unknown"} and suggested_certificate != "Unknown":
+        if not language_school and data["state_senior_certificate"] in {"", "Unknown"} and suggested_certificate != "Unknown":
             data["state_senior_certificate"] = suggested_certificate
             certificate_was_auto = True
-        elif suggested_certificate != "Unknown" and data["state_senior_certificate"] not in {"", "Unknown", suggested_certificate}:
+        elif not language_school and suggested_certificate != "Unknown" and data["state_senior_certificate"] not in {"", "Unknown", suggested_certificate}:
             certificate_was_overridden = True
-        data["state_senior_certificate"] = data["state_senior_certificate"] or "Unknown"
+        data["state_senior_certificate"] = data["state_senior_certificate"] or (school_fee_row_value(school, "state_senior_certificate", "Unknown") if language_school else "Unknown") or "Unknown"
         accepted_levels = self.school_selected_list("accepted_international_year_levels")
         if data["accepted_international_year_level_pattern"] in SCHOOL_YEAR_PATTERN_LEVELS and not accepted_levels:
             accepted_levels = self.school_levels_for_pattern(data["accepted_international_year_level_pattern"])
@@ -48607,7 +48660,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             ):
                 data[fee_key] = school[fee_key] if fee_key in school.keys() and school[fee_key] is not None else data.get(fee_key, "")
         old_value = json.dumps({key: school[key] if key in school.keys() else "" for key in (
-            "school_name", "school_name_display", "address", "website_url", "state", "suburb", "postcode", "notes",
+            "school_name", "school_name_display", "school_type", "sector_key", "basic_info_json", "address", "website_url", "state", "suburb", "postcode", "notes",
             "accommodation_type", "accommodation_notes", "international_year_level_min", "international_year_level_max",
             "accepted_international_year_levels", "accepted_international_year_level_pattern", "international_year_level_notes",
             "has_on_campus_language_program", "language_program_type", "language_program_notes", "school_gender_type",
@@ -48621,7 +48674,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         )}, ensure_ascii=False)
         stamp = now_iso()
         db.execute(
-            """UPDATE schools SET school_name=?,school_name_english=?,school_name_display=?,city_id=?,sector_key=?,school_type=?,
+            """UPDATE schools SET school_name=?,school_name_english=?,school_name_display=?,city_id=?,sector_key=?,school_type=?,basic_info_json=?,
                suburb=?,state=?,postcode=?,address=?,website_url=?,phone=?,email=?,notes=?,
                accommodation_type=?,accommodation_notes=?,international_year_level_min=?,international_year_level_max=?,
                accepted_international_year_levels=?,accepted_international_year_level_pattern=?,international_year_level_notes=?,
@@ -48636,8 +48689,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                updated_at=?,updated_by=?,last_updated_by=?,last_updated_at=?
                WHERE id=?""",
             (
-                data["school_name_english"], data["school_name_english"], data["school_name_display"], city_id, sector_key,
-                data["school_type"], data["suburb"], data["state"], data["postcode"], data["address"], data["website_url"],
+                data["school_name"], data["school_name_english"], data["school_name_display"], city_id, sector_key,
+                data["school_type"], data["basic_info_json"], data["suburb"], data["state"], data["postcode"], data["address"], data["website_url"],
                 data["phone"], data["email"], data["notes"], data["accommodation_type"], data["accommodation_notes"],
                 data["international_year_level_min"], data["international_year_level_max"], data["accepted_international_year_levels"],
                 data["accepted_international_year_level_pattern"], data["international_year_level_notes"],
