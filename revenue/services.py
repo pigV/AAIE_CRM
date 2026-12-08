@@ -443,16 +443,25 @@ class RevenueService:
         fee_kind = VISA_FEE_KINDS.get(milestone, milestone)
         milestones = {milestone, *(code for code, kind in VISA_FEE_KINDS.items() if kind == fee_kind)}
         slots = ",".join("?" for _ in milestones)
+        visa_columns = {row[1] for row in self.connection.execute('PRAGMA table_info(visa_cases)')}
+        binding_owner = 'AND v.student_id=f.student_id' if 'student_id' in visa_columns else ''
         return [dict(row) for row in self.connection.execute(
             f"""SELECT f.* FROM revenue_fee_items f
                   JOIN revenue_rule_snapshots s ON s.id=f.rule_snapshot_id
                  WHERE f.commercial_case_id=? AND f.status<>'cancelled'
                    AND f.milestone_code IN ({slots})
-                   AND EXISTS (SELECT 1 FROM json_each(s.canonical_json,'$.items') i
+                   AND (EXISTS (SELECT 1 FROM json_each(s.canonical_json,'$.items') i
                                 WHERE json_extract(i.value,'$.milestone_code')=f.milestone_code
                                   AND json_extract(i.value,'$.visa_case_id') IN (?,?))
+                        OR EXISTS (SELECT 1 FROM revenue_idempotency_receipts r
+                             JOIN visa_cases v ON v.id=json_extract(r.result_json,'$.visa_case_id')
+                             JOIN revenue_commercial_cases cc ON cc.id=f.commercial_case_id
+                            WHERE r.command_type='parent_guardian_fee_bound'
+                              AND json_extract(r.result_json,'$.aggregate_uid')=f.uid
+                              AND v.id=? {binding_owner}
+                              AND v.application_cycle_id=cc.application_cycle_id))
                  ORDER BY f.created_at,f.id""",
-            (case_id, *sorted(milestones), visa_case_id, str(visa_case_id)),
+            (case_id, *sorted(milestones), visa_case_id, str(visa_case_id), visa_case_id),
         )]
 
     @staticmethod
@@ -561,7 +570,10 @@ class RevenueService:
                     SourceAuthorityError, schema_ready,
                 )
                 definition = json.loads(case["classification_evidence_json"] or "{}")
-                if definition.get("definition") == "transfer-source-v1":
+                if len(items) == 1 and items[0].get("parent_guardian_intake"):
+                    from revenue.parent_guardian_intake import validate_guardian_intake_item
+                    validate_guardian_intake_item(self.connection, case, items[0], source_rule_uid)
+                elif definition.get("definition") == "transfer-source-v1":
                     from revenue.transfer_pricing import validate_transfer_fee_items
                     validate_transfer_fee_items(
                         self.connection, case, items, source_rule_uid

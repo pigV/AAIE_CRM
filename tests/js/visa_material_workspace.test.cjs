@@ -18,9 +18,9 @@ test('counts follow unsaved state changes without calling received reviewed', ()
   assert.ok(fs.existsSync(file), 'material workspace interaction missing');
   const { materialCounts } = require(file);
   const rows = [{status:'missing',required:'required'}, {status:'missing',required:'conditional'}, {status:'uploaded',required:'required'}, {status:'not_applicable',required:'required'}];
-  assert.deepEqual(materialCounts(rows),{all:4,required_unfinished:1,unfinished:2,uploaded:1,not_applicable:1});
+  assert.deepEqual(materialCounts(rows),{all:3,required_unfinished:1,unfinished:1,uploaded:1,conditional:1});
   rows[0].status='uploaded';
-  assert.deepEqual(materialCounts(rows),{all:4,required_unfinished:0,unfinished:1,uploaded:2,not_applicable:1});
+  assert.deepEqual(materialCounts(rows),{all:3,required_unfinished:0,unfinished:0,uploaded:2,conditional:1});
 });
 test('a successful returned item stays visible until the user changes the view', () => {
   const { materialVisible } = require(file);
@@ -30,4 +30,17 @@ test('a successful returned item stays visible until the user changes the view',
   assert.equal(materialVisible(item,state,{recent:true}),true);
   assert.equal(materialVisible(item,state,{dirty:true}),true);
   assert.equal(materialVisible(item,state,{}),false);
+});
+test('unrequested empty conditional materials stay out of the active list and pending count', () => {
+  const {matchesMaterial,materialCounts}=require(file);
+  const conditional={status:'missing',required:'conditional',category:'0',text:'Salary',requested:false,files:0};
+  assert.equal(matchesMaterial(conditional,{filter:'all',category:'',query:''}),false);
+  assert.equal(matchesMaterial(conditional,{filter:'conditional',category:'',query:''}),false);
+  assert.equal(matchesMaterial(conditional,{filter:'all',category:'',query:'Salary'}),false);
+  assert.equal(matchesMaterial({...conditional,requested:true},{filter:'all',category:'',query:''}),true);
+  assert.equal(matchesMaterial({...conditional,files:1},{filter:'all',category:'',query:''}),true);
+  const required={...conditional,required:'required'};
+  assert.equal(matchesMaterial(required,{filter:'all',category:'',query:''}),true);
+  assert.equal(materialCounts([conditional,required]).unfinished,1);
+  assert.equal(materialCounts([conditional,required]).conditional,1);
 });

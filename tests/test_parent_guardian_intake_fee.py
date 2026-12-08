@@ -1,4 +1,4 @@
-"""Parent choice must create one draft-backed receivable, with no payment."""
+"""Parent choice creates one receivable; only staff explicitly creates a Visa Case."""
 import json
 import unittest
 
@@ -66,7 +66,8 @@ class ParentGuardianIntakeFeeTests(unittest.TestCase):
         result = self.fixture.attempt()
         self.assertEqual('completed', result['status'])
         self.assertEqual([90000, 240000], [amount for _, amount in self.fee_rows()])
-        self.assertEqual('Corrected Father', self.c.execute("SELECT applicant_name FROM visa_cases WHERE student_id='S2'").fetchone()[0])
+        self.assertFalse(self.c.execute("SELECT 1 FROM visa_cases WHERE student_id='S2'").fetchone())
+        self.assertIn('Corrected Father', self.c.execute("SELECT description FROM revenue_fee_items WHERE milestone_code='guardian-590'").fetchone()[0])
 
     def test_same_second_father_mother_father_confirmation_uses_final_choice(self):
         self.submit(transfer=True)
@@ -76,7 +77,8 @@ class ParentGuardianIntakeFeeTests(unittest.TestCase):
         result = self.fixture.attempt()
         self.assertEqual('completed', result['status'])
         self.assertEqual([90000, 240000], [amount for _, amount in self.fee_rows()])
-        self.assertEqual('Parent Father', self.c.execute("SELECT applicant_name FROM visa_cases WHERE student_id='S2'").fetchone()[0])
+        self.assertFalse(self.c.execute("SELECT 1 FROM visa_cases WHERE student_id='S2'").fetchone())
+        self.assertIn('Parent Father', self.c.execute("SELECT description FROM revenue_fee_items WHERE milestone_code='guardian-590'").fetchone()[0])
 
     def test_staff_save_after_submission_creates_fee_and_prompts_for_missing_name(self):
         from revenue.parent_guardian_intake import confirm_guardian_fee_on_profile_save
@@ -95,18 +97,12 @@ class ParentGuardianIntakeFeeTests(unittest.TestCase):
             ORDER BY net_cents
         """)]
 
-    def test_actual_parent_replay_creates_one_draft_and_receivable(self):
+    def test_actual_parent_replay_creates_one_receivable_and_no_draft(self):
         from revenue.parent_guardian_intake import automatic_guardian_draft
-
-        self.submit()
-        self.submit()
+        self.submit(); self.submit()
         self.assertEqual([('guardian-590', 90000)], self.fee_rows())
-        rows = self.c.execute("SELECT applicant_name,status,application_cycle_id FROM visa_cases WHERE student_id='S2'").fetchall()
-        self.assertEqual([('Parent Father', 'Draft', 991)], [tuple(row) for row in rows])
+        self.assertEqual([], self.c.execute("SELECT * FROM visa_cases WHERE student_id='S2'").fetchall())
         self.assertEqual(0, self.c.execute("SELECT count(*) FROM revenue_payments").fetchone()[0])
-        case_id = self.c.execute("SELECT id FROM visa_cases WHERE student_id='S2'").fetchone()[0]
-        self.assertEqual(case_id, automatic_guardian_draft(self.c, 'S2', 991, 'Father Parent'))
-        self.c.execute("UPDATE visa_cases SET status='Lodged' WHERE id=?", (case_id,))
         self.assertIsNone(automatic_guardian_draft(self.c, 'S2', 991, 'Father Parent'))
 
     def test_unknown_or_mismatched_parent_does_not_create_fee(self):
@@ -123,13 +119,13 @@ class ParentGuardianIntakeFeeTests(unittest.TestCase):
         self.assertEqual('completed', result['status'], result)
         self.assertEqual(result['cycle_id'], self.fixture.attempt()['cycle_id'])
         self.assertEqual([90000, 240000], [amount for _, amount in self.fee_rows()])
-        self.assertEqual(result['cycle_id'], self.c.execute("SELECT application_cycle_id FROM visa_cases WHERE student_id='S2'").fetchone()[0])
+        self.assertFalse(self.c.execute("SELECT 1 FROM visa_cases WHERE student_id='S2'").fetchone())
 
     def test_optional_visa_failure_does_not_rollback_signed_transfer_fee(self):
         from unittest.mock import patch
 
         self.submit(transfer=True)
-        with patch('revenue.parent_guardian_intake.process_revenue_visa_change',
+        with patch('revenue.parent_guardian_intake._guardian_fee_item',
                    side_effect=ValueError('fixture policy conflict')):
             result = self.fixture.attempt()
         self.assertEqual('completed', result['status'], result)

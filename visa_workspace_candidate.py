@@ -263,7 +263,7 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
         g=self._visa_runtime();return self.send_html(g['page'](title,body,self.user,self.csrf,'visa_management',g['nas'].status()))
 
     def _visa_case_render(self,title,body,fragment_only=False):
-        return body if fragment_only else self._visa_send(title,body)
+        return self._visa_independent_urls(body) if fragment_only else self._visa_send(title,body)
 
     def _visa_fact_read_scope(self):
         return (self._visa_read_scope() if getattr(self,'business_changes_enabled',lambda:False)()
@@ -295,6 +295,7 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
             if enabled(conn):
                 from visa_business_state import formal_lodgement,retained_grant_needs_review
                 row=dict(case);row['result_status']=row['decision_status']=projection['result_status']
+                row['expiry_date']=projection.get('official_decision',{}).get('expiry_date') or row.get('expiry_date')
                 row['_business_needs_review']=retained_grant_needs_review(conn,dict(case),projection['result_status'])
                 if row['result_status'] in {'Granted','Refused','Withdrawn'}:row['status']=row['result_status']
                 elif formal_lodgement(row):
@@ -303,6 +304,7 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
                     row['status']='Documents Preparing' if projection['documents'] else 'Information Collection'
                 return row
         row=dict(case);row['result_status']=projection['result_status']
+        row['expiry_date']=projection.get('official_decision',{}).get('expiry_date') or row.get('expiry_date')
         if row.get('decision_status')=='Granted':row['decision_status']=row['result_status']
         if projection['result_status'] in {'Granted','Refused'}:row['status']=projection['result_status']
         elif row.get('status') in {'Granted','Refused'} and row['result_status'] not in {'Granted','Refused'}:
@@ -398,7 +400,76 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
         if not case or not doc:return self.error_page('Document not found',404)
         try:p=self._visa_document_path(dict(case),dict(doc))
         except ValueError as exc:return self.error_page(str(exc),409)
-        data=p.read_bytes();self.send_response(200);self.send_header('Content-Type','application/pdf' if p.suffix.lower()=='.pdf' else 'application/octet-stream');self.send_header('Content-Disposition',"inline; filename*=UTF-8''"+quote(doc['original_name']));self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+        data=p.read_bytes();self.send_response(200);self.send_header('Content-Type','application/pdf' if p.suffix.lower()=='.pdf' else 'application/octet-stream');self.send_header('Content-Disposition',("attachment" if (getattr(self,'query',{}).get('download') or [''])[0]=='1' else "inline")+"; filename*=UTF-8''"+quote(doc['original_name']));self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+
+    def visa_case_document_preview(self,method,case_id,document_id):
+        if method!='GET':return self.error_page('Method Not Allowed',405)
+        if not self._visa_allowed():return
+        g=self._visa_runtime();db=g['db']
+        case=db.one('SELECT * FROM visa_cases WHERE id=? AND archived_at IS NULL',(case_id,))
+        doc=db.one('SELECT * FROM visa_case_documents WHERE id=? AND visa_case_id=? AND archived_at IS NULL',(document_id,case_id))
+        if not case or not doc:return self.error_page('Document not found',404)
+        try:
+            data=self._visa_document_path(dict(case),dict(doc)).read_bytes();name=str(doc['original_name'])
+            number=max(1,int((self.query.get('page') or ['1'])[0]))
+            pages=max(1,g['pdf_page_count'](data,max_pages=None)) if name.lower().endswith('.pdf') else 1
+            if name.lower().endswith('.docx'):pages=max(1,g['docx_preview_page_count'](data))
+            number=min(number,pages)
+            rendered=Path(g['make_preview'](f'visa-case-{case_id}-{document_id}',name,data,
+                g['mimetypes'].guess_type(name)[0] or 'application/octet-stream',size='large',page=number)).resolve()
+            if not rendered.is_relative_to(g['PREVIEW_DIR'].resolve()):raise ValueError('Invalid preview path')
+            payload=rendered.read_bytes()
+        except (OSError,ValueError,RuntimeError):return self.error_page('Material preview unavailable',400)
+        self.send_response(200);self.send_header('Content-Type','image/png')
+        self.send_header('Cache-Control','private, no-store');self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('X-Preview-Page',str(number));self.send_header('X-Preview-Page-Count',str(pages))
+        self.send_header('Content-Length',str(len(payload)));self.end_headers();self.wfile.write(payload)
+
+    def visa_case_archive_form_html(self,case):
+        g=self._visa_runtime()
+        if not g.get('can_save_visa_record',lambda user:False)(self.user):return ''
+        from visa_case_lifecycle import archive_block_reason
+        with self._visa_fact_read_scope() as conn:blocked=archive_block_reason(conn,dict(case))
+        if blocked:return ''
+        return (f'<details class="visa-case-delete"><summary>删除误建案件</summary>'
+            '<p>从在办列表移除，附件、收费和历史记录保留。此操作不会取消收费。</p>'
+            f'<form method="post" action="/visa-management/cases/{int(case["id"])}/archive">'
+            f'<input type="hidden" name="csrf" value="{escape(self.csrf)}">'
+            '<label>删除原因<input name="reason" required maxlength="1000"></label>'
+            '<label><input type="checkbox" name="confirm_archive" value="1" required>确认删除此误建或不需要的案件</label>'
+            '<button type="submit" class="danger">删除案件</button></form></details>')
+
+    def visa_case_archive(self,method,case_id):
+        if method!='POST':return self.error_page('Method Not Allowed',405)
+        if not self._visa_allowed():return
+        g=self._visa_runtime()
+        if not g.get('can_save_visa_record',lambda user:False)(self.user):return self.error_page('无修改签证权限',403)
+        value=lambda key:g['form_text_value'](self.form,key)
+        if value('confirm_archive')!='1':return self.error_page('请明确确认删除案件。',400)
+        def authorize(conn,case):
+            from business_changes.authorization import current_staff
+            actor=current_staff(conn,self.user['id'])
+            if not g['can_save_visa_record'](actor):raise PermissionError('无修改签证权限')
+        try:
+            from visa_case_lifecycle import archive_case
+            with g['db'].transaction() as conn:
+                archive_case(conn,case_id,actor_user_id=self.user['id'],occurred_at=g['now_iso'](),
+                    reason=value('reason'),authorize=authorize)
+        except PermissionError as exc:return self.error_page(str(exc),403)
+        except ValueError as exc:return self.error_page(str(exc),409)
+        return self.flash_redirect('/visa-management','案件已删除，附件、收费及历史记录已保留。')
+
+    def visa_case_return_path(self,student_id,case_id,tab_key='',anchor='',material_filter=''):
+        location=super().visa_case_return_path(student_id,case_id,tab_key,anchor,material_filter)
+        if not student_id:
+            prefix=f'/students//visa-cases/{int(case_id)}'
+            if location.startswith(prefix):
+                return f'/visa-management/cases/{int(case_id)}/workspace'+location[len(prefix):]
+        return location
+
+    def visa_material_requested_item_ids(self,case_id):
+        from visa_material_visibility import requested_material_ids
+        with self._visa_fact_read_scope() as conn:return requested_material_ids(conn,int(case_id))
 
     def _visa_display_projection(self,case):
         """Share attachment reads only within the current database request scope."""
@@ -564,6 +635,11 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
                             from visa_legacy_document_adapter import read_legacy_letter_text
                             text=read_legacy_letter_text(path,g['PdfReader'])
                             service.save_extraction(conn,int(case_id),did,text=text,actor_user_id=actor,occurred_at=stamp)
+                    elif action=='request-material':
+                        if not g.get('can_save_visa_record',lambda user:False)(self.user):raise PermissionError('无修改签证权限')
+                        from visa_material_visibility import set_material_requested
+                        if value('requested') not in {'0','1'}:raise ValueError('请选择是否需要此条件材料')
+                        set_material_requested(conn,int(case_id),int(value('item_id')),value('requested')=='1',actor_user_id=actor,occurred_at=stamp)
                     elif action=='link-student':
                         if not case['applicant_id']:raise ValueError('This Case has no independent Visa Applicant.')
                         link_student(conn,applicant_id=case['applicant_id'],student_id=value('student_id'),actor_id=actor,stamp=stamp)
@@ -795,6 +871,7 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
               <section class="panel visa-management-detail-panel" id="case-overview">
                 <div class="panel-head"><h2>Case Overview / 案件概览</h2></div>
                 {overview}
+                {self.visa_case_archive_form_html(case)}
               </section>
               <nav class="visa-case-section-nav visa-case-tabs" aria-label="Visa Case tabs">{tabs}</nav>
               <section class="visa-case-tab-content" data-visa-active-tab="{escape(active_tab)}">{panels}</section>
@@ -889,7 +966,7 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
                 return getattr(self,name)(method,'',case_id,*args)
         return self.error_page('Applicant action not found',404)
 
-    def send_html(self,content,*args,**kwargs):
+    def _visa_independent_urls(self,content):
         cid=getattr(self,'_visa_independent_case_id',None)
         if cid and isinstance(content,str):
             # Only URL attributes for this authenticated, verified independent case.
@@ -900,7 +977,10 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
                 route='applicant' if tail.startswith('/') else 'workspace'
                 return match.group(1)+match.group(2)+f'/visa-management/cases/{int(cid)}/{route}'+tail+match.group(2)
             content=re.sub(pattern,rewrite,content)
-        return super().send_html(content,*args,**kwargs)
+        return content
+
+    def send_html(self,content,*args,**kwargs):
+        return super().send_html(self._visa_independent_urls(content),*args,**kwargs)
 
     def redirect(self,location,*args,**kwargs):
         cid=getattr(self,'_visa_independent_case_id',None)
@@ -938,12 +1018,14 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
         if student_id:
             return super().visa_material_file_area_html(student_id, case_id, item)
         files = self.visa_only_material_file_rows(case_id, item['id'])
-        links = ''.join(
-            f'<li><a href="/visa-management/cases/{case_id}/documents/{row["id"]}/file">'
-            f'{escape(row["original_name"])}</a></li>'
-            for row in files
-        )
-        return f'<ul class="visa-material-files">{links}</ul>' if links else '<p class="visa-material-file-empty">未上传材料</p>'
+        from visa_material_workspace_ui import render_visa_only_material_files
+        from visa_document_metadata import effective_metadata
+        documents=[]
+        with self._visa_fact_read_scope() as conn:
+            for row in files:
+                doc=conn.execute('SELECT * FROM visa_case_documents WHERE id=? AND visa_case_id=?',(row['id'],case_id)).fetchone()
+                if doc:documents.append(dict(doc,**effective_metadata(conn,int(case_id),int(row['id']))))
+        return render_visa_only_material_files(case_id,self.csrf,files,documents)
 
     def get_visa_required_files_for_material(self,student_id,case_id,item):
         if not student_id:

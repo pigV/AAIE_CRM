@@ -27779,6 +27779,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/visa-management/applicants/new$", self.visa_applicant_create),
                 (r"^/visa-management/cases/(\d+)/workspace$", self.visa_case_workspace),
                 (r"^/visa-management/cases/(\d+)/documents/(\d+)/file$", self.visa_case_document_file),
+                (r"^/visa-management/cases/(\d+)/documents/(\d+)/preview$", self.visa_case_document_preview),
+                (r"^/visa-management/cases/(\d+)/archive$", self.visa_case_archive),
                 (r"^/visa-management/cases/(\d+)/applicant/(.+)$", self.visa_applicant_action),
                 (r"^/students/(\d+)/visa-cases/(\d+)/information-collection/respondents/(\d+)/assignments/(\d+)/cancel$", self.student_visa_case_information_assignment_cancel),
                 (r"^/visa-management$", self.visa_management),
@@ -69008,6 +69010,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             <label>Result Status<select name="result_status">{self.visa_case_select_options(self.visa_case_result_status_options(), values.get("result_status", "Pending"))}</select></label>
             <label class="full">Notes<textarea name="notes" rows="3">{value("notes", "")}</textarea></label>
           </div>
+          <label class="visa-guardian-confirm"><input type="checkbox" name="confirm_guardian_case" value="1">我已核对，确认需要为上述家长创建 590 签证案件（选择 590 时必选）</label>
           <div class="dialog-actions visa-case-new-actions"><a class="secondary button-link" href="/students/{quote(student_id)}/visa-cases">取消</a><button class="primary">保存 Visa Case</button></div>
         </form>
         """
@@ -69223,9 +69226,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               {self.visa_case_foundation_form_html(student, {'application_cycle_id': (getattr(self, "query", {}).get("application_cycle_id") or [""])[0], **({'visa_type':'590 Guardian Visa','main_applicant':''} if (getattr(self, "query", {}).get("family") or [''])[0]=='590' else {})})}
             </div>
             """
-            return self.send_html(page("Create Visa Case", body, self.user, self.csrf, "visa_management", nas.status()))
+            message,kind=self.message()
+            return self.send_html(page("Create Visa Case", body, self.user, self.csrf, "visa_management", nas.status(),message,kind))
         if method != "POST":
             return self.error_page("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED)
+        if not can_save_visa_record(self.user):
+            return self.error_page("你没有创建签证案件的权限。", HTTPStatus.FORBIDDEN)
         form = getattr(self, "form", None)
         if form is None:
             form, _files = parse_request_body(self)
@@ -69247,6 +69253,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         student_name = f'{student["passport_first_name"] or ""} {student["passport_last_name"] or ""}'.strip()
         main_applicant = form_text_value(form, "main_applicant", student_name)
         family_visa = visa_type in {"590 Guardian Visa", "600 Visitor Visa"}
+        if visa_type == "590 Guardian Visa" and form_text_value(form,"confirm_guardian_case") != "1":
+            return self.flash_redirect(f"/students/{quote(student_id)}/visa-cases/new?family=590", "请核对家长姓名并明确确认创建 590 签证案件。", "error")
         if family_visa and (not main_applicant.strip() or main_applicant.strip().casefold() == student_name.casefold()):
             return self.flash_redirect(f"/students/{quote(student_id)}/visa-cases/new", "请填写实际家长姓名，每位家长单独建立签证案件。", "error")
         guardian_applicant = form_text_value(form, "guardian_applicant")
@@ -69308,6 +69316,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     connection.execute(
                         "UPDATE visa_cases SET application_cycle_id=? WHERE id=?", (cycle_id, case_id)
                     )
+                if visa_type == "590 Guardian Visa":
+                    from revenue.parent_guardian_intake import bind_guardian_intake_fee
+                    bind_guardian_intake_fee(connection,student_id,cycle_id,case_id,main_applicant,
+                        actor_user_id=self.user['id'],occurred_at=stamp)
         except ValueError as exc:
             return self.flash_redirect(f"/students/{quote(student_id)}/visa-cases/new", str(exc), "error")
         case = db.one("SELECT * FROM visa_cases WHERE id=? AND student_id=?", (case_id, student_id))
@@ -69744,7 +69756,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         student_name = f'{student["passport_first_name"] or ""} {student["passport_last_name"] or ""}'.strip() or student_id
         zip_export_url = f"/students/{quote(student_id)}/visa-cases/{case['id']}/materials-zip"
         material_mode = active_tab in {"material_checklist", "visa_result"}
-        overview_fields = f'<a class="button-link" href="/visa-management/cases/{case["id"]}/workspace">Prepared / IMMI Submitted / Staff Confirm</a><dl class="visa-management-detail-grid">{field_cards}</dl>'
+        overview_fields = f'<a class="button-link" href="/visa-management/cases/{case["id"]}/workspace">Prepared / IMMI Submitted / Staff Confirm</a><dl class="visa-management-detail-grid">{field_cards}</dl>{self.visa_case_archive_form_html(case)}'
         processing_entry = (f'<a class="visa-material-case-details" href="{esc(self.visa_case_return_path(student_id, case["id"], "visa_result", "visa-result-dates"))}">查看签证日期与处理信息</a>' if active_tab == "material_checklist" else "")
         applicant_name = (case["applicant_name"] if "applicant_name" in case.keys() else "") or (case["main_applicant"] if "main_applicant" in case.keys() else "")
         hero_title = applicant_name or student_name
@@ -69983,7 +69995,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if "passport" in text or "护照" in text:
             return self.visa_material_batch_suggestion(None, "Low", "generic Passport requires manual confirmation")
 
-        if has_any("bank statement salary", "salary bank statement", "工资流水", "银行流水工资"):
+        if re.search(r"\bsalary\b", text) or has_any("工资流水", "银行流水工资"):
             return choose(("Salary",), "High", "matched keyword: Bank Statement Salary")
         if has_any("bank statement deposit", "deposit bank statement", "bank statement deposit", "银行流水存款", "存款流水"):
             return choose(("Deposit",), "High", "matched keyword: Bank Statement Deposit")
@@ -69993,6 +70005,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return choose(("Business",), "High", "matched keyword: Bank Statement Business")
         if has_any("bank statement", "银行流水"):
             return self.visa_material_batch_suggestion(None, "Low", "generic Bank Statement requires manual confirmation")
+
+        if re.search(r"\bleas(?:e|ing)\b", text):
+            return choose(("Lease Agreement",), "High", "matched keyword: Lease / Leasing")
 
         ordered_rules = (
             (("Certificate of Employment and Income",), ("certificate of employment and income", "employment and income certificate", "work and income certificate", "工作收入证明", "工作与收入证明"), "Certificate of Employment and Income"),
@@ -70018,7 +70033,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             (("Assets Certificate",), ("assets certificate", "资产证明"), "Assets Certificate"),
             (("Certificate of Stocks",), ("certificate of stocks", "stock certificate", "股票证明"), "Certificate of Stocks"),
             (("Certificate of Securities",), ("certificate of securities", "securities certificate", "证券证明"), "Certificate of Securities"),
-            (("Lease Agreement",), ("lease agreement", "租赁协议"), "Lease Agreement"),
+            (("Lease Agreement",), ("lease agreement", "lease contract", "leasing contract", "租赁协议"), "Lease Agreement"),
             (("Insurance",), ("insurance policy", "insurance", "保险单"), "Insurance"),
             (("Payslip",), ("pay slip", "payslip", "工资单"), "Payslip"),
             (("Parents Statement",), ("parents statement", "parent statement", "父母声明"), "Parents Statement"),
@@ -71140,7 +71155,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             if str(value or "").strip()
         ) or "<span>未启用筛选参数</span>"
         if cases:
-            from visa_overview_ui import visa_overview_badge
+            from visa_overview_ui import visa_overview_badge, visa_case_type_label
             rows = []
             for row in cases:
                 case_detail_href = f"/visa-management/cases/{row['id']}"
@@ -71148,8 +71163,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 <tr class="visa-management-table-row">
                   <td><a href="{case_detail_href}">#{row['id']}</a></td>
                   <td><div class="visa-management-row-main"><strong>{esc(self.visa_management_student_name(row))}</strong><small>{esc(row['student_id'])}</small></div></td>
-                  <td>{visa_overview_badge(row['case_type'], 'type')}</td>
-                  <td>{visa_overview_badge(row['visa_subclass'], 'subclass')}</td>
+                  <td>{visa_overview_badge(visa_case_type_label(row), 'type')}</td>
                   <td>{visa_overview_badge(row['status'], 'status')}</td>
                   <td>{visa_overview_badge(row['decision_status'], 'decision')}</td>
                   <td>{esc(self.visa_management_text(row['expiry_date']))}</td>
@@ -71158,7 +71172,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             case_table = f"""
             <div class="visa-management-table-wrap visa-management-table-shell">
               <table class="visa-management-table">
-                <thead><tr><th>Case</th><th>学生</th><th>类型</th><th>Subclass</th><th>状态</th><th>Decision</th><th>到期日</th><th>最近记录时间</th></tr></thead>
+                <thead><tr><th>Case</th><th>学生</th><th>签证类型</th><th>办理进度</th><th>签证结果</th><th>到期日</th><th>最近记录时间</th></tr></thead>
                 <tbody>{''.join(rows)}</tbody>
               </table>
             </div>"""

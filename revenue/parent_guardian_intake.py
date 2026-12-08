@@ -83,6 +83,7 @@ def _intent(connection, student_id, token):
         return None
     return {
         'actor': int(link[0]), 'submitted_at': str(link[1]), 'intake_type': link[2],
+        'token_digest': hashlib.sha256(token.encode()).hexdigest(),
         'relationship': relationship, 'name': name,
         'aliases': {_name(name), _name(reversed_name)},
         'name_digest': hashlib.sha256(_name(name).encode()).hexdigest(),
@@ -246,26 +247,27 @@ def _ensure_fee(connection, student_id, cycle, intent, occurred_at):
                 raise _GuardianFeeUnavailable('existing guardian case has different or ambiguous applicant')
             visa_id = guardians[0]['id']
         else:
-            visa_id = connection.execute("""
-                INSERT INTO visa_cases (
-                    student_id, application_cycle_id, visa_case_name, visa_type, case_type,
-                    visa_subclass, applicant_name, main_applicant, relationship_to_student,
-                    application_type, applicant_count, status, result_status, decision_status,
-                    created_by, created_at, updated_at
-                ) VALUES (?,?,?,?,?,'590',?,?,?,'New Application',1,'Draft','Pending','Pending',?,?,?)
-            """, (
-                student_id, cycle, f'{_VISA_TYPE} - {student_id}', _VISA_TYPE, _VISA_TYPE,
-                intent['name'], intent['name'], intent['relationship'],
-                intent['actor'], occurred_at, occurred_at,
-            )).lastrowid
-        result = process_revenue_visa_change(connection, visa_id, intent['actor'], occurred_at) or {}
+            # A submitted parent form authorizes the receivable, not a Visa Case.
+            item, rule_uid, case, cycle_fact = _guardian_fee_item(
+                connection, student_id, cycle, intent, occurred_at)
+            from revenue.services import RevenueService
+            service = RevenueService(repo)
+            account = service.ensure_student_billing_account(
+                student_id, intent['actor'], f'revenue-billing-account:{student_id}',
+                cycle_fact.version[:10])
+            items = service.create_fee_items(case['uid'], account['uid'], [item], intent['actor'],
+                f'revenue-fee:guardian-intake:{cycle}', rule_uid)
+            result = {'fee_items': items}
+            visa_id = None
+        if guardians:
+            result = process_revenue_visa_change(connection, visa_id, intent['actor'], occurred_at) or {}
         items = result.get('fee_items', [])
         if (len(items) != 1 or items[0]['net_cents'] != 90000
                 or items[0]['currency_code'] != 'AUD'):
             raise _GuardianFeeUnavailable('authoritative A$900 fee unavailable')
         return {
             'aggregate_uid': items[0]['uid'], 'student_id': student_id, 'visa_case_id': visa_id,
-            'created_draft': not guardians,
+            'created_draft': False, 'awaiting_case_confirmation': visa_id is None,
             'applicant_digests': sorted(hashlib.sha256(v.encode()).hexdigest() for v in intent['aliases']),
         }
 
@@ -310,3 +312,123 @@ def automatic_guardian_draft(connection, student_id, cycle_id, applicant_name):
         if entered == current or (current in recorded and entered in recorded):
             return row[0]
     return None
+
+
+def _cycle_token(connection, student_id, cycle_id):
+    cycle = connection.execute('SELECT parent_form_token FROM application_cycles WHERE id=? AND student_id=?',
+                               (cycle_id, student_id)).fetchone()
+    token = cycle[0] if cycle else None
+    if not token and connection.execute("SELECT 1 FROM sqlite_master WHERE name='transfer_source_authorities'").fetchone():
+        row = connection.execute("""SELECT parent_form_token FROM transfer_source_authorities
+            WHERE application_cycle_id=? AND student_id=? AND lifecycle_state='consumed'""",
+            (cycle_id, student_id)).fetchone()
+        token = row[0] if row else None
+    return token
+
+
+def _guardian_fee_item(connection, student_id, cycle_id, intent, occurred_at):
+    from revenue.operational_integration import _actor_role
+    from revenue.operational_orchestrator import RevenueOperationalOrchestrator
+    from revenue.visa_fee_policy import resolve_visa_fee
+    orchestrator = RevenueOperationalOrchestrator(connection, intent['actor'],
+        _actor_role(connection, intent['actor']), trusted_authoritative_event=True)
+    cycle = orchestrator.facts.cycle(cycle_id)
+    if cycle.student_id != student_id or cycle.status != 'active':
+        raise _GuardianFeeUnavailable('guardian intake requires its active Student cycle')
+    case = orchestrator._case_for_cycle(cycle_id)
+    contracts = orchestrator._active_fully_executed_contracts(cycle_id)
+    if len(contracts) > 1:
+        raise _GuardianFeeUnavailable('ambiguous engagement contract')
+    engagement = str(contracts[0]['contract_date'] or contracts[0]['fully_executed_at'] or cycle.version)[:10] if contracts else str(occurred_at or cycle.version)[:10]
+    visa = {'visa_subclass':'590', 'case_type':_VISA_TYPE, 'application_type':'New Application'}
+    facts = orchestrator._client_fee_facts_for_visa(cycle, case, visa)
+    rule = resolve_visa_fee(orchestrator.client_fee_rules, facts, visa, contracts, student_id, engagement)
+    if rule.net_cents != 90000 or rule.milestone_code != 'guardian-590':
+        raise _GuardianFeeUnavailable('active guardian pricing conflicts with approved A$900')
+    item = {**rule.snapshot(), 'milestone_code':rule.milestone_code,
+        'description': f"{intent['name']} · 590 陪读签证服务费 · 待确认创建案件",
+        'net_cents':rule.net_cents, 'gst_cents':0, 'visa_case_id':None,
+        'application_cycle_id':cycle_id,
+        'parent_guardian_intake':{'token_digest':intent['token_digest'], 'name_digest':intent['name_digest']}}
+    return item, rule.rule_uid, case, cycle
+
+
+def validate_guardian_intake_item(connection, case, item, rule_uid):
+    """Validate the same submitted authority and active rule before a Transfer fee write."""
+    token = _cycle_token(connection, case['student_id'], case['application_cycle_id'])
+    intent = _intent(connection, case['student_id'], token) if token else None
+    if not intent:
+        raise ValueError('Guardian intake source is unavailable; HOLD')
+    expected, expected_rule, _, _ = _guardian_fee_item(connection, case['student_id'],
+        case['application_cycle_id'], intent, item.get('source_engagement_date') or intent['submitted_at'])
+    if rule_uid != expected_rule or item != expected:
+        raise ValueError('Guardian intake fee conflicts with submitted parent or active DB pricing; HOLD')
+
+
+def bind_guardian_intake_fee(connection, student_id, cycle_id, visa_case_id, applicant_name,
+                            *, actor_user_id, occurred_at):
+    """Append a staff-confirmed Case binding without rewriting an issued fee or snapshot.
+
+    Call after the explicit staff Case INSERT, in the same transaction. Repeated
+    confirmation reuses the binding; other applicants/cases cannot inherit it.
+    """
+    if (cycle_id is None or not _active_after_cutover(connection, occurred_at)
+            or not connection.execute("SELECT 1 FROM sqlite_master WHERE name='revenue_idempotency_receipts'").fetchone()):
+        return None
+    prior = connection.execute("""SELECT result_json FROM revenue_idempotency_receipts
+        WHERE idempotency_key=? AND command_type='parent_guardian_fee_created'""", (_fee_key(cycle_id),)).fetchone()
+    if not prior:
+        return None
+    receipt = json.loads(prior[0])
+    case = connection.execute('SELECT * FROM visa_cases WHERE id=?', (visa_case_id,)).fetchone()
+    if (not case or case['student_id'] != student_id or case['application_cycle_id'] != cycle_id
+            or case['archived_at'] or visa_subclass(dict(case)) != '590'
+            or _name(case['applicant_name']) != _name(applicant_name)):
+        raise ValueError('陪读收费与签证案件归属不一致，请核对。')
+    # An intake receipt covers this identified parent's new application only.
+    # Other parents and independently commissioned renewals keep their ordinary
+    # case-specific pricing; they must not claim (or be blocked by) this receipt.
+    from revenue.visa_fee_policy import visa_fee_facts
+    facts = visa_fee_facts(dict(case), education_stream='', cycle_type='', existing_aaie=False)
+    if facts.application_type != 'new' or facts.independent_service:
+        return None
+    binding = connection.execute("""SELECT result_json FROM revenue_idempotency_receipts
+        WHERE idempotency_key=? AND command_type='parent_guardian_fee_bound'""",
+        (f'parent-guardian-fee-binding:{cycle_id}',)).fetchone()
+    same_bound_case = bool(binding and json.loads(binding[0]).get('visa_case_id') == visa_case_id)
+    same_legacy_case = receipt.get('visa_case_id') == visa_case_id
+    name_digest = hashlib.sha256(_name(applicant_name).encode()).hexdigest()
+    if not (same_bound_case or same_legacy_case or name_digest in receipt.get('applicant_digests', [])):
+        return None
+    if receipt.get('visa_case_id') is not None:
+        if receipt['visa_case_id'] != visa_case_id:
+            raise ValueError('陪读收费已关联其他签证案件，请先核对已有案件。')
+        return receipt
+    repo = RevenueRepository(connection, now=lambda: occurred_at)
+    with repo.fee_write_transaction():
+        fee = connection.execute("""SELECT f.* FROM revenue_fee_items f
+            JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id
+            WHERE f.uid=? AND f.student_id=? AND c.application_cycle_id=?""",
+            (receipt['aggregate_uid'], student_id, cycle_id)).fetchone()
+        if not fee or fee['status'] == 'cancelled' or (fee['net_cents'],fee['gst_cents'],fee['currency_code']) != (90000,0,'AUD'):
+            raise ValueError('原陪读收费已变化，请先核对财务记录。')
+        if not connection.execute('SELECT 1 FROM users WHERE id=?',(actor_user_id,)).fetchone():
+            raise ValueError('Confirmed staff is missing')
+        result = {'aggregate_uid':fee['uid'], 'student_id':student_id,
+                  'application_cycle_id':cycle_id,'visa_case_id':visa_case_id,
+                  'confirmed_by':actor_user_id, 'confirmed_at':occurred_at}
+        existing = connection.execute("""SELECT result_json FROM revenue_idempotency_receipts
+            WHERE idempotency_key=? AND command_type='parent_guardian_fee_bound'""",
+            (f'parent-guardian-fee-binding:{cycle_id}',)).fetchone()
+        if existing:
+            old = json.loads(existing[0])
+            if old['visa_case_id'] != visa_case_id or old['aggregate_uid'] != fee['uid']:
+                raise ValueError('陪读收费已关联其他签证案件，请先核对已有案件。')
+            return old
+        name_digest = hashlib.sha256(_name(applicant_name).encode()).hexdigest()
+        if name_digest not in receipt.get('applicant_digests', []):
+            raise ValueError('陪读申请人与原收费记录不一致，请核对后再创建案件。')
+        return repo.command(idempotency_key=f'parent-guardian-fee-binding:{cycle_id}',
+            command_type='parent_guardian_fee_bound',aggregate_type='fee_item',
+            payload={'fee_uid':fee['uid'],'student_id':student_id,'cycle_id':cycle_id,'visa_case_id':visa_case_id},
+            actor_user_id=actor_user_id,operation=lambda:result)

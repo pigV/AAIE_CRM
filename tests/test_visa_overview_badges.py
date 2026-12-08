@@ -52,33 +52,33 @@ class VisaOverviewBadgeTests(unittest.TestCase):
 
     def test_same_name_status_and_decision_use_the_same_badge(self):
         for row,tone in zip(Cells(self.render()).rows,('green','red','gray','amber')):
-            self.assertEqual(row[4]['text'],row[5]['text'])
-            self.assertEqual(row[4]['classes'],row[5]['classes'])
+            self.assertEqual(row[3]['text'],row[4]['text'])
+            self.assertEqual(row[3]['classes'],row[4]['classes'])
             self.assertIn('visa-overview-tag--'+tone,' '.join(row[4]['classes']))
 
     def test_type_and_subclass_share_a_family_color(self):
         for kind,subclass,tone in [('Student Visa','500','blue'),('Guardian Visa','590','purple'),
                                    ('Visitor Visa','600','cyan'),('485','485','indigo')]:
             row=Cells(self.render(labels=('Draft',),kind=kind,subclass=subclass)).rows[0]
-            for column in (2,3): self.assertIn('visa-overview-tag--'+tone,' '.join(row[column]['classes']))
+            for column in (2,): self.assertIn('visa-overview-tag--'+tone,' '.join(row[column]['classes']))
 
     def test_unknown_and_empty_values_are_neutral_and_html_is_escaped(self):
         html=self.render(labels=('Unrecognised <state>',),kind='<img src=x onerror=alert(1)>',subclass=None)
         row=Cells(html).rows[0]
-        for column in (2,3,4,5): self.assertIn('visa-overview-tag--gray',' '.join(row[column]['classes']))
-        self.assertEqual(row[3]['text'],'—')
+        for column in (2,3,4): self.assertIn('visa-overview-tag--gray',' '.join(row[column]['classes']))
+        self.assertIn('签证类型',html)
         self.assertEqual(row[2]['text'],'<img src=x onerror=alert(1)>')
         self.assertNotIn('<img src=x',html)
         self.assertIn('Unrecognised &lt;state&gt;',html)
 
     def test_case_insensitive_color_preserves_the_displayed_label(self):
         row=Cells(self.render(labels=('refused',))).rows[0]
-        self.assertEqual(row[4]['text'],'refused')
+        self.assertEqual(row[3]['text'],'refused')
         self.assertIn('visa-overview-tag--red',' '.join(row[4]['classes']))
 
     def test_existing_columns_controls_links_and_empty_state_are_preserved(self):
         html=self.render()
-        self.assertEqual(len(Cells(html).rows[0]),8)
+        self.assertEqual(len(Cells(html).rows[0]),7)
         for value in ('action="/visa-management"','name="q"','value="&lt;test&gt;"',
                       'href="/visa-management/applicants/new"','href="/visa-management/cases/1"',
                       'Demo &lt;Chen&gt;','2027-01-01','2026-11-28','data-business-sync-fragment="visa-overview"'):

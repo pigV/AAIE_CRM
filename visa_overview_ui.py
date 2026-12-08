@@ -57,3 +57,15 @@ def visa_overview_badge(value, kind):
     tone = visa_state_tone(label) if kind in {'status', 'decision'} else tones.get(label.casefold(), 'gray')
     state_attr = " data-visa-state" if kind in {"status", "decision"} else ""
     return f'<span class="visa-overview-tag visa-overview-tag--{tone}"{state_attr}>{escape(label)}</span>'
+
+
+def visa_case_type_label(case):
+    """One informative type column, including a code inferred from older labels."""
+    from revenue.visa_fee_policy import visa_subclass
+    row=dict(case)
+    label=str(row.get('case_type') or row.get('visa_type') or '').strip()
+    code=str(row.get('visa_subclass') or visa_subclass({'visa_type':row.get('visa_type')}) or visa_subclass(row) or '').strip()
+    if code=='590' and ('student' in label.casefold() or not label):label='Guardian Visa'
+    if code and code not in label:
+        return f'{code} {label}'.strip()
+    return label or code or '—'

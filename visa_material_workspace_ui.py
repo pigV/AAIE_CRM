@@ -30,16 +30,23 @@ def render_material_workspace(handler, student_id, case, rows, *, panel_id, titl
     else:
         base = f'/visa-management/cases/{case_id}/applicant'
         batch_url = base + '/material-batch-upload?visa_tab=material_checklist'
+    requested = set(getattr(h, 'visa_material_requested_item_ids', lambda cid: set())(case_id))
+    file_rows = {int(item['id']): (h.visa_material_file_rows(case_id, int(item['id']), item, student_id)
+                 if student_id else h.visa_only_material_file_rows(case_id, int(item['id']))) for item in rows}
+    def active(item):
+        return (item['required_status'] != 'conditional' or int(item['id']) in requested
+                or bool(file_rows[int(item['id'])]) or item['document_status'] in {'uploaded', 'reviewed'})
+    active_rows = [item for item in rows if active(item)]
     counts = {
-        'all': len(rows),
+        'all': len(active_rows),
         'required_unfinished': sum(i['required_status'] == 'required' and not h.visa_material_is_completed(i) for i in rows),
-        'unfinished': sum(not h.visa_material_is_completed(i) for i in rows),
+        'unfinished': sum(not h.visa_material_is_completed(i) for i in active_rows),
         'uploaded': sum(i['document_status'] == 'uploaded' for i in rows),
-        'not_applicable': sum(i['document_status'] == 'not_applicable' for i in rows),
+        'conditional': sum(i['required_status'] == 'conditional' for i in rows),
     }
     quick_filters = []
     for key, label in [('required_unfinished', '必交未完成'), ('unfinished', '全部未完成'),
-                       ('all', '全部材料'), ('uploaded', '已收到'), ('not_applicable', '不适用')]:
+                       ('all', '全部材料'), ('uploaded', '已收到'), ('conditional', '条件材料')]:
         href = h.visa_case_return_path(str(student_id), case_id, 'material_checklist', panel_id, key)
         if not student_id:
             href = f'/visa-management/cases/{case_id}/workspace?visa_tab=material_checklist&material_filter={key}#{quote(panel_id)}'
@@ -54,22 +61,23 @@ def render_material_workspace(handler, student_id, case, rows, *, panel_id, titl
         groups.setdefault(item['category'], []).append(item)
     categories = ['<button type="button" data-category-choice="" aria-pressed="true">全部分类</button>']
     sections = []
+    conditional_choices = []
     for index, (category, items) in enumerate(groups.items()):
         category_label = h.visa_material_category_label(category)
         category_id = f'{panel_id}-category-{index}'
-        completed = sum(h.visa_material_is_completed(i) for i in items)
+        group_active = [item for item in items if active(item)]
+        completed = sum(h.visa_material_is_completed(i) for i in group_active)
         categories.append(
             f'<button type="button" data-category-choice="{escape(str(index))}" aria-pressed="false" '
             f'aria-controls="{escape(category_id)}"><span>{escape(category_label)}</span>'
-            f'<small data-category-count="{index}">{completed} / {len(items)}</small></button>'
+            f'<small data-category-count="{index}">{completed} / {len(group_active)}</small></button>'
         )
         item_html = []
         for item in items:
             item_id = int(item['id'])
             row_id = f'{panel_id}-item-{item_id}'
             status = h.visa_material_normalized_document_status(item['document_status'])
-            files = (h.visa_material_file_rows(case_id, item_id, item, student_id) if student_id
-                     else h.visa_only_material_file_rows(case_id, item_id))
+            files = file_rows[item_id]
             name = h.visa_material_name_label(item['material_name'])
             owner = h.visa_material_owner_type_label(item['owner_type'])
             purpose = h.visa_material_purpose_label(item['purpose'])
@@ -82,16 +90,20 @@ def render_material_workspace(handler, student_id, case, rows, *, panel_id, titl
             preview = ''
             if files:
                 first = files[0]
-                if student_id and h.visa_material_previewable_file(str(first['original_name'] or '')):
+                if h.visa_material_previewable_file(str(first['original_name'] or '')):
+                    preview_url = (f'/documents/{int(first["id"])}/preview?size=large' if student_id
+                                   else f'/visa-management/cases/{case_id}/documents/{int(first["id"])}/preview?size=large')
+                    download_url = (f'/documents/{int(first["id"])}/download' if student_id
+                                    else f'/visa-management/cases/{case_id}/documents/{int(first["id"])}/file?download=1')
                     preview = (f'<button class="secondary compact" type="button" data-preview-open '
-                               f'data-preview-src="/documents/{int(first["id"])}/preview?size=large" '
-                               f'data-download-url="/documents/{int(first["id"])}/download" '
+                               f'data-preview-src="{preview_url}" '
+                               f'data-download-url="{download_url}" '
                                f'data-preview-title="{escape(str(first["original_name"] or name))}">预览</button>')
                 elif student_id:
                     preview = f'<a class="secondary button-link compact" href="/documents/{int(first["id"])}/download">下载文件</a>'
                 else:
                     preview = (f'<a class="secondary button-link compact" data-material-resume '
-                               f'href="/visa-management/cases/{case_id}/documents/{int(first["id"])}/file">查看文件</a>')
+                               f'href="/visa-management/cases/{case_id}/documents/{int(first["id"])}/file?download=1">下载文件</a>')
             if student_id:
                 upload = f'''<details class="visa-material-upload" data-material-upload-details>
                   <summary>上传到此项</summary>
@@ -107,11 +119,22 @@ def render_material_workspace(handler, student_id, case, rows, *, panel_id, titl
             else:
                 href = batch_url + '&' + urlencode({'target_material_item':item_id})
                 upload = f'<a class="secondary button-link compact" data-item-upload data-material-resume href="{escape(href)}">上传到此项</a>'
-            hidden = '' if h.visa_material_matches_filter(item, active_filter) else ' hidden'
+            if item['required_status'] == 'conditional':
+                selected = item_id in requested
+                selection = '0' if selected else '1'
+                conditional_choices.append(f'''<form method="post" action="/visa-management/cases/{case_id}/workspace" data-conditional-selection>
+                  <input type="hidden" name="csrf" value="{escape(h.csrf)}"><input type="hidden" name="action" value="request-material">
+                  <input type="hidden" name="item_id" value="{item_id}"><input type="hidden" name="requested" value="{selection}">
+                  <input type="hidden" name="return_document_tab" value="material_checklist"><input type="hidden" name="return_anchor" value="{escape(row_id)}">
+                  <input type="hidden" name="material_filter" value="{escape(active_filter)}">
+                  <span>{escape(name)} <small>{'已加入清单' if selected else '有文件，已显示' if files else '按实际情况选择'}</small></span>
+                  <button type="submit" class="secondary compact">{'从清单收起' if selected else '加入清单'}</button></form>''')
+            visible = h.visa_material_matches_filter(item, active_filter) and active(item)
+            hidden = '' if visible else ' hidden'
             item_html.append(f'''
               <article class="visa-material-row visa-material-compact-row" id="{escape(row_id)}"
                 data-material-item="{item_id}" data-category-index="{index}" data-status="{escape(status)}"
-                data-required="{escape(item['required_status'])}" data-search="{escape(search_text)}"{hidden}>
+                data-required="{escape(item['required_status'])}" data-material-requested="{int(item_id in requested)}" data-file-count="{len(files)}" data-search="{escape(search_text)}"{hidden}>
                 <div class="visa-material-item-main">
                   <div class="visa-material-item-label visa-material-item-identity">{('<button type="button" class="visa-material-select" data-material-select="'+str(item_id)+'" aria-pressed="false">') if layout == 'split' else ''}<strong class="visa-material-item-name" data-search-label>{escape(name)}</strong>{'</button>' if layout == 'split' else ''}
                   </div>
@@ -131,9 +154,9 @@ def render_material_workspace(handler, student_id, case, rows, *, panel_id, titl
                 </details>
               </article>''')
         sections.append(f'''<details class="visa-material-category" id="{escape(category_id)}" data-material-category="{index}" open>
-          <summary class="visa-material-category-head"><h3>{escape(category_label)}</h3><span data-group-progress="{index}">{completed} / {len(items)} 已完成</span></summary>
+          <summary class="visa-material-category-head"><h3>{escape(category_label)}</h3><span data-group-progress="{index}">{completed} / {len(group_active)} 已完成</span></summary>
           <div class="visa-material-list">{''.join(item_html)}</div></details>''')
-    batch_link = (f'<a class="secondary button-link" data-material-resume href="{escape(batch_url)}">Smart Batch Upload / 智能批量上传</a>'
+    batch_link = (f'<a class="secondary button-link visa-smart-batch" data-material-resume href="{escape(batch_url)}">Smart Batch Upload / 智能批量上传</a>'
                   if show_smart_batch else '')
     initialize_link = (f'<form method="post" action="{base}/material-items/init">'
         f'<input type="hidden" name="csrf" value="{escape(h.csrf)}">'
@@ -159,12 +182,13 @@ def render_material_workspace(handler, student_id, case, rows, *, panel_id, titl
           </aside>''' if layout == 'split' else ''
     layout_assets = ('<link rel="stylesheet" href="/assets/visa-case-scheme-b.css?v=1"><script src="/assets/visa-material-split-preview.js?v=1" defer></script>' if layout == 'split' else '<link rel="stylesheet" href="/assets/visa-case-scheme-c.css?v=1">')
     return f'''
-      <link rel="stylesheet" href="/assets/visa-material-workspace.css?v=1">
-      <script src="/assets/visa-material-workspace.js?v=4" defer></script>
+      <link rel="stylesheet" href="/assets/visa-material-workspace.css?v=2">
+      <script src="/assets/visa-material-workspace.js?v=5" defer></script>
       {layout_assets}
       <section class="panel visa-material-checklist-panel visa-material-workspace {"visa-material-record" if layout != "split" else ""}" id="{panel}" data-visa-material-workspace data-case-id="{case_id}" data-initial-filter="{escape(active_filter)}">
         <div class="panel-head"><div><h2>{escape(title)}</h2><p>{escape(description)}</p></div><div class="row-actions">{initialize_link}{batch_link}</div></div>
         <div class="visa-material-quick-filters">{''.join(quick_filters)}</div>
+        <details class="visa-conditional-choices" data-conditional-choices><summary>选择需要收集的条件材料</summary><p>有文件的材料自动显示；没有文件的条件材料，加入清单后再跟进收集。必交材料始终显示。</p>{''.join(conditional_choices)}</details>
         <div class="visa-material-workspace-toolbar visa-material-compact-toolbar">
           <label class="visa-material-search-label">搜索材料<input type="search" data-material-search placeholder="护照 / Passport / 文件名" aria-label="搜索材料和文件名"></label>
           <label>材料筛选<select data-material-filter>{extra_options}</select></label>
@@ -188,3 +212,41 @@ def render_material_workspace(handler, student_id, case, rows, *, panel_id, titl
         <p class="visa-material-workspace-legend">{'紫色' if student_id else '橙色'}：未完成　蓝色：未保存修改　绿色：已收到　灰色：不适用。已收到不代表审核通过。</p>
         {('<p class="visa-material-phase-note">系统会从 Application / Offer / COE+OSHC / Homestay 等来源自动引用匹配文件；源文件仍保留在原模块。</p>' if student_id else '<p class="visa-material-phase-note">已确认的材料存放在当前签证案件中。</p>')}
       </section>'''
+
+
+def render_visa_only_material_files(case_id, csrf, files, documents):
+    """Render only the provided Case's active file IDs with standard edit forms.
+
+    The caller supplies case-scoped effective metadata, including material-item
+    choices. Physical reads remain exclusively in authenticated file endpoints.
+    """
+    from pathlib import PurePath
+    from visa_document_processing_ui import document_edit_html
+    case_id = int(case_id)
+    available = {int(row['id']): dict(row) for row in documents}
+    cards = []
+    for raw in files:
+        file = dict(raw); document = available.get(int(file['id']))
+        if not document or document.get('archived_at') or int(document.get('visa_case_id') or case_id) != case_id:
+            continue
+        did = int(document['id'])
+        name = str(document.get('display_name') or document.get('original_name') or file.get('original_name') or '')
+        preview_url = f'/visa-management/cases/{case_id}/documents/{did}/preview'
+        download_url = f'/visa-management/cases/{case_id}/documents/{did}/file?download=1'
+        previewable = PurePath(str(document.get('original_name') or name)).suffix.casefold() in {
+            '.pdf', '.docx', '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tif', '.tiff', '.heic'}
+        if previewable:
+            thumb = f'''<button type="button" class="visa-material-file-thumb" data-preview-open data-preview-src="{preview_url}?size=large"
+              data-download-url="{download_url}" data-preview-title="{escape(name)}"><img src="{preview_url}?size=thumb" alt="{escape(name)} 缩略图" loading="lazy"></button>'''
+            preview = f'''<button type="button" class="secondary" data-preview-open data-preview-src="{preview_url}?size=large"
+              data-download-url="{download_url}" data-preview-title="{escape(name)}">预览</button>'''
+        else:
+            thumb = '<div class="visa-material-file-thumb visa-material-file-thumb--empty">文件</div>'
+            preview = '<span class="visa-material-preview-unavailable">暂不支持在线预览，请下载查看</span>'
+        cards.append(f'''<div class="visa-material-file-row">{thumb}<div class="visa-material-file-info"><strong>{escape(name)}</strong>
+          <small><span class="visa-material-file-source">来源：VISA Upload</span> · VISA 补充上传</small>
+          <small>上传时间：{escape(str(document.get('created_at') or '—'))} · 版本 {int(document.get('version') or 1)}</small></div>
+          <div class="row-actions">{preview}<a class="secondary button-link" href="{download_url}">下载</a>
+          {document_edit_html(case_id, csrf, document)}</div></div>''')
+    body = ''.join(cards) if cards else '<p class="visa-material-file-empty">未上传材料</p>'
+    return f'<div class="visa-material-files"><div class="visa-material-files-head"><span>材料文件</span><strong>{len(cards)} 个文件</strong></div><div class="visa-material-file-list">{body}</div></div>'

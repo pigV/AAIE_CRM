@@ -105,6 +105,14 @@ def fee_visa_case(connection, fee_uid):
               AND visa.student_id=fee.student_id AND visa.application_cycle_id=cc.application_cycle_id
             WHERE fee.uid=?""", (fee_uid,),
     ).fetchall()
+    if not rows and connection.execute("SELECT 1 FROM sqlite_master WHERE name='revenue_idempotency_receipts'").fetchone():
+        rows = connection.execute("""SELECT visa.* FROM revenue_fee_items fee
+            JOIN revenue_commercial_cases cc ON cc.id=fee.commercial_case_id AND cc.student_id=fee.student_id
+            JOIN revenue_idempotency_receipts receipt ON receipt.command_type='parent_guardian_fee_bound'
+              AND json_extract(receipt.result_json,'$.aggregate_uid')=fee.uid
+            JOIN visa_cases visa ON visa.id=json_extract(receipt.result_json,'$.visa_case_id')
+              AND visa.student_id=fee.student_id AND visa.application_cycle_id=cc.application_cycle_id
+            WHERE fee.uid=?""", (fee_uid,)).fetchall()
     return dict(rows[0]) if len(rows) == 1 else None
 
 

@@ -3,7 +3,7 @@ from html import escape
 import re
 from urllib.parse import quote, urlencode
 
-DOCUMENT_ACTIONS = frozenset({'edit-document', 'reclassify', 'archive-document',
+DOCUMENT_ACTIONS = frozenset({'request-material', 'edit-document', 'reclassify', 'archive-document',
                               'legacy-edit', 'legacy-classify', 'legacy-delete'})
 
 

@@ -724,8 +724,7 @@ class BusinessChangeSyncMixin:
             if surface=='student_visa_case':params['student_id']=str(student_id)
             endpoint='/api/business-changes/snapshot?'+urlencode(params)
             html=(f'<div style="display:contents" data-business-sync-fragment="{name}" data-business-sync-endpoint="{g["esc"](endpoint)}">'
-                '<span data-business-sync-controls hidden><button type="button" class="secondary" data-business-sync-refresh>刷新数据</button> '
-                '<button type="button" class="ghost" data-business-sync-discard-current hidden>取消编辑并更新</button> '
+                '<span data-business-sync-controls hidden>'
                 '<span role="status" data-business-sync-status></span></span>'+body+'</div>')
             return {'fragments':{name:html}}
         return read_snapshot(g['db'],(scope,),can_read=lambda subject:subject==scope and g['can_access_module'](self.user,'visa'),

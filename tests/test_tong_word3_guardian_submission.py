@@ -21,8 +21,7 @@ class GuardianSubmissionTests(unittest.TestCase):
         self.submit()
         self.submit()
         self.assertEqual([('guardian-590', 90000)], self.fixture.fee_rows())
-        self.assertEqual([('Parent Father', 'Draft', 991)], [tuple(r) for r in self.c.execute(
-            "SELECT applicant_name,status,application_cycle_id FROM visa_cases WHERE student_id='S2'")])
+        self.assertEqual([], list(self.c.execute("SELECT * FROM visa_cases WHERE student_id='S2'")))
         self.assertEqual(0, self.c.execute('SELECT count(*) FROM revenue_payments').fetchone()[0])
 
     def test_incomplete_or_conflicting_name_never_creates_receivable(self):

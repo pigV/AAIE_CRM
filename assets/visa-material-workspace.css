@@ -141,3 +141,26 @@
 
 /* Batch confirmation uses the shared seven-column review table. */
 .ui-premium-v2 .visa-material-batch-review-page tr.visa-material-batch-review-row { display:table-row; }
+
+/* The two batch entry points share a visible blue surface. */
+.visa-material-workspace .visa-smart-batch,
+.visa-result-materials .visa-smart-batch {
+  background: #e7f0ff;
+  border: 1px solid #98b9ed;
+  color: #174a94;
+  font-weight: 700;
+}
+.visa-material-workspace .visa-smart-batch:hover,
+.visa-result-materials .visa-smart-batch:hover { background: #d7e7ff; border-color: #5d8dd4; }
+.visa-material-workspace .visa-conditional-choices { padding: 12px; border: 1px solid #d5e1ef; border-radius: 8px; background: #f7faff; }
+.visa-material-workspace .visa-conditional-choices > summary { cursor: pointer; font-weight: 700; color: #245486; }
+.visa-material-workspace .visa-conditional-choices [data-conditional-selection] { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid #dce5f0; }
+.visa-material-workspace .visa-conditional-choices [data-conditional-selection] small { display: block; color: #5d6c80; }
+@media (max-width: 600px) { .visa-material-workspace .visa-conditional-choices [data-conditional-selection] { align-items: flex-start; } }
+/* Keep the upload action visible above the case theme's generic secondary links. */
+.ui-premium-v2 .visa-management-page .panel .row-actions a.button-link.visa-smart-batch,
+.ui-premium-v2 .visa-management-page .visa-result-materials a.button-link.visa-smart-batch {
+  background: #e7f0ff;
+  border-color: #98b9ed;
+  color: #174a94;
+}

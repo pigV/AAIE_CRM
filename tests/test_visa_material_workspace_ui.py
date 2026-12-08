@@ -65,9 +65,10 @@ class WorkspaceRenderingTests(unittest.TestCase):
         html=self.render(); elements=Markup(html).elements
         counts={a['data-quick-filter']:a['data-count'] for _,a in elements if 'data-quick-filter' in a}
         self.assertEqual(counts['required_unfinished'],'1')
-        self.assertEqual(counts['unfinished'],'2')
+        self.assertEqual(counts['unfinished'],'1')
         self.assertEqual(counts['uploaded'],'1')
-        self.assertEqual(counts['all'],'4')
+        self.assertEqual(counts['all'],'3')
+        self.assertEqual(counts['conditional'],'1')
         self.assertIn('不代表审核通过',html)
 
     def test_all_editable_fields_keep_existing_save_form_ownership(self):

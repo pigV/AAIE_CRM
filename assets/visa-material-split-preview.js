@@ -4,7 +4,7 @@
     try {
       if (!value) return null;
       const url = new URL(value, origin);
-      if (url.origin !== origin || !/^https?:$/.test(url.protocol) || url.username || url.password || !/^\/documents\/\d+\/preview$/.test(url.pathname)) return null;
+      if (url.origin !== origin || !/^https?:$/.test(url.protocol) || url.username || url.password || !/^\/(?:documents\/\d+|visa-management\/cases\/\d+\/documents\/\d+)\/preview$/.test(url.pathname)) return null;
       url.searchParams.set('size', 'large');
       url.searchParams.set('page', String(Math.max(1, Math.floor(Number(page) || 1))));
       return url.href;
@@ -98,7 +98,7 @@
           full.dataset.downloadUrl = button.dataset.downloadUrl || '';
           try {
             const target = new URL(button.dataset.downloadUrl || '', location.origin);
-            if (target.origin === location.origin && /^\/documents\/\d+\/download$/.test(target.pathname)) {
+            if (target.origin === location.origin && (/^\/documents\/\d+\/download$/.test(target.pathname) || /^\/visa-management\/cases\/\d+\/documents\/\d+\/file$/.test(target.pathname) && target.searchParams.get('download') === '1')) {
               download.href = target.href; download.hidden = false;
             }
           } catch (_) { /* Preserve existing download controls in the material. */ }

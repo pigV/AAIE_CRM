@@ -285,6 +285,11 @@ class RevenueOperationalOrchestrator:
         from revenue.visa_fee_policy import visa_subclass
         if visa_subclass(dict(visa)) == "500" and blocks_repricing(self.connection, cycle.id, "student_visa", fact.id):
             return {**event, "fee_status":"HISTORICAL_REVIEW", "reason":"historical_collection_review", "visa_fee_cents":None, "fee_items":[]}
+        if visa_subclass(dict(visa)) == "590":
+            from revenue.parent_guardian_intake import bind_guardian_intake_fee
+            bind_guardian_intake_fee(self.connection, cycle.student_id, cycle.id, fact.id,
+                str(dict(visa).get("applicant_name") or dict(visa).get("main_applicant") or ""),
+                actor_user_id=self.actor_user_id, occurred_at=fact.version)
         fee_facts = self._client_fee_facts_for_visa(cycle, case, visa)
         # A separately commissioned Visitor Visa is not part of the child's
         # school contract; its own case date selects the effective fee rule.

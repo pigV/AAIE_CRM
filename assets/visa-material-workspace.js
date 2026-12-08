@@ -1,9 +1,13 @@
 (function () {
   'use strict';
+  function activeMaterial(item) {
+    return item.required !== 'conditional' || item.requested || Number(item.files || 0) > 0 || ['uploaded','reviewed'].includes(item.status);
+  }
   function matchesMaterial(item, state) {
     if (state.category && item.category !== state.category) return false;
     if (state.query && !item.text.toLocaleLowerCase().includes(state.query.trim().toLocaleLowerCase())) return false;
     const filter = state.filter || 'all';
+    if (!activeMaterial(item)) return false;
     if (filter === 'all') return true;
     if (filter === 'unfinished') return item.status === 'missing';
     if (filter === 'required_unfinished') return item.required === 'required' && item.status === 'missing';
@@ -12,17 +16,17 @@
   }
   function materialCounts(items) {
     return {
-      all: items.length,
+      all: items.filter(activeMaterial).length,
       required_unfinished: items.filter(i => i.required === 'required' && i.status === 'missing').length,
-      unfinished: items.filter(i => i.status === 'missing').length,
+      unfinished: items.filter(i => activeMaterial(i) && i.status === 'missing').length,
       uploaded: items.filter(i => i.status === 'uploaded').length,
-      not_applicable: items.filter(i => i.status === 'not_applicable').length
+      conditional: items.filter(i => i.required === 'conditional').length
     };
   }
   function materialVisible(item, state, context) {
     return Boolean(context.dirty || context.recent || matchesMaterial(item, state));
   }
-  if (typeof module !== 'undefined' && module.exports) module.exports = { matchesMaterial, materialCounts, materialVisible };
+  if (typeof module !== 'undefined' && module.exports) module.exports = { matchesMaterial, materialCounts, materialVisible, activeMaterial };
   if (typeof document === 'undefined') return;
 
   const lifecycleCleanup = new Map();
@@ -79,7 +83,7 @@
     }
     function record(row) {
       return { category: row.dataset.categoryIndex, status: row.querySelector('select').value,
-        required: row.dataset.required, text: row.dataset.search };
+        required: row.dataset.required, requested: row.dataset.materialRequested === '1', files: Number(row.dataset.fileCount || 0), text: row.dataset.search };
     }
     function remember(resume) {
       const target = rows.find(row => row.id === lastItem);
@@ -135,10 +139,11 @@
         const group = Array.from(section.querySelectorAll('[data-material-item]'));
         section.hidden = !group.some(row => !row.hidden);
         if (!section.hidden && (input.value.trim() || category || group.some(row => row.id === recentItem))) section.open = true;
-        const completed = group.filter(row => record(row).status !== 'missing').length;
+        const active = group.filter(row => activeMaterial(record(row)));
+        const completed = active.filter(row => record(row).status !== 'missing').length;
         const index = section.dataset.materialCategory;
-        one('[data-category-count="' + index + '"]').textContent = completed + ' / ' + group.length;
-        one('[data-group-progress="' + index + '"]').textContent = completed + ' / ' + group.length + ' 已完成';
+        one('[data-category-count="' + index + '"]').textContent = completed + ' / ' + active.length;
+        one('[data-group-progress="' + index + '"]').textContent = completed + ' / ' + active.length + ' 已完成';
       });
       all('[data-category-choice]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.categoryChoice === category)));
       categorySelect.value = category;
@@ -173,7 +178,10 @@
     panel.addEventListener('click', event => {
       const link = event.target.closest('[data-quick-filter]');
       if (link && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-        event.preventDefault(); recentItem = ''; filterSelect.value = link.dataset.quickFilter; render(); remember(false);
+        event.preventDefault(); recentItem = ''; filterSelect.value = link.dataset.quickFilter;
+        const choices = one('[data-conditional-choices]');
+        if (choices && link.dataset.quickFilter === 'conditional') choices.open = true;
+        render(); remember(false);
       }
       const button = event.target.closest('[data-category-choice]');
       if (button) { recentItem = ''; category = button.dataset.categoryChoice; render(); remember(false); }

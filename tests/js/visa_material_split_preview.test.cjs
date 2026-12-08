@@ -8,3 +8,8 @@ test('only authenticated same-origin document image routes can be previewed',()=
 test('page counts use server metadata within a bounded positive range',()=>{
  assert.equal(pageTotal('4'),4);assert.equal(pageTotal('no'),1);assert.equal(pageTotal('-2'),1);assert.equal(pageTotal('999999'),1000);
 });
+test('independent applicant preview uses the authenticated case document route',()=>{
+ const origin='http://127.0.0.1:19236';
+ assert.equal(previewUrl('/visa-management/cases/7/documents/12/preview?size=large',origin,2),origin+'/visa-management/cases/7/documents/12/preview?size=large&page=2');
+ assert.equal(previewUrl('/visa-management/cases/7/documents/12/file',origin,2),null);
+});

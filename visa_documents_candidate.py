@@ -493,22 +493,42 @@ def confirm_letter(conn, case_id, extraction_id, *, values, actor_user_id, occur
             project_decision = project_decision and bool(current_result and current_result['effective_result'] == label)
         if project_decision:
             if student_decision:
-                cursor = conn.execute('''INSERT INTO visas(student_id,file_path,visa_type,visa_sector,visa_grant_date,visa_start_date,
-                    visa_expiry_date,visa_conditions,visa_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)''',
-                    (case['student_id'], document['file_path'], case.get('visa_type') or '', '', effective['decision_date'],
-                     '',effective['expiry_date'],effective['length_of_stay'], 'granted' if kind=='grant' else 'refused', occurred_at))
+                from visa_retained_decision import retained_cycle_decision, is_legacy_guardian_decision
+                retained_event = retained_cycle_decision(conn, dict(case, application_cycle_id=cycle_id))
                 source_id = document['student_document_id']
                 if source_id:
                     source = _row(conn, 'SELECT document_type FROM student_documents WHERE id=?', (source_id,))
                     expected = 'VisaGrantLetter' if kind=='grant' else 'VisaRefusalLetter'
                     if not source or source['document_type'] != expected:
                         source_id = None
-                event = record_first_valid_visa_decision(conn, cycle_id, visa_case_id=case_id,
-                    student_document_id=source_id,visa_record_id=cursor.lastrowid,decision_type=kind,
-                    decision_date=effective['decision_date'],confirmed_at=occurred_at,actor_user_id=actor_user_id)
-                if not event.created:
-                    raise ValueError('Cycle already has a retained decision; no new case confirmation may replace it')
-                canonical_id = event.event.id
+                if retained_event:
+                    if is_legacy_guardian_decision(conn, dict(case, application_cycle_id=cycle_id), retained_event):
+                        # Historical 590 decisions cannot decide a Student case. Keep the
+                        # immutable cycle event and append this separate Staff review.
+                        _audit(conn,case_id,document['id'],'legacy_guardian_decision_preserved',{},
+                               {'event_id':retained_event['id'],'extraction_id':extraction_id},actor_user_id,occurred_at)
+                    elif (retained_event['visa_case_id']==case_id
+                          and retained_event['student_id']==case['student_id']
+                          and retained_event['decision_type']==kind
+                          and retained_event['decision_date']==effective['decision_date']
+                          and (not retained_event['student_document_id'] or retained_event['student_document_id']==source_id)):
+                        canonical_id=retained_event['id']
+                    else:
+                        raise ValueError('已有学生签证决定与本次确认不一致，请先完成正式结果冲突复核。')
+                    label='Granted' if kind=='grant' else 'Refused'
+                    conn.execute('UPDATE visa_cases SET status=?,result_status=?,decision_status=?,result_date=?,updated_at=? WHERE id=?',
+                                 (label,label,label,effective['decision_date'],occurred_at,case_id))
+                else:
+                    cursor = conn.execute('''INSERT INTO visas(student_id,file_path,visa_type,visa_sector,visa_grant_date,visa_start_date,
+                        visa_expiry_date,visa_conditions,visa_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)''',
+                        (case['student_id'], document['file_path'], case.get('visa_type') or '', '', effective['decision_date'],
+                         '',effective['expiry_date'],effective['length_of_stay'], 'granted' if kind=='grant' else 'refused', occurred_at))
+                    event = record_first_valid_visa_decision(conn, cycle_id, visa_case_id=case_id,
+                        student_document_id=source_id,visa_record_id=cursor.lastrowid,decision_type=kind,
+                        decision_date=effective['decision_date'],confirmed_at=occurred_at,actor_user_id=actor_user_id)
+                    if not event.created:
+                        raise ValueError('Cycle ownership changed; refresh before confirming')
+                    canonical_id = event.event.id
             elif kind:
                 label = 'Granted' if kind=='grant' else 'Refused'
                 conn.execute('''UPDATE visa_cases SET status=?,result_status=?,decision_status=?,result_date=?,updated_at=? WHERE id=?''',

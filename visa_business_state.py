@@ -199,6 +199,8 @@ def has_confirmed_current_grant(conn,case,documents):
         if retained['document_id'] not in active or retained['extraction_id'] in _retired_extraction_ids(conn,case['id']):return False
         if not retained.get('confirmed_by') or not retained.get('confirmed_at'):return False
         if not case.get('student_id') or not is_student_visa_case(case):return True
+        from visa_retained_decision import has_preserved_guardian_review
+        if has_preserved_guardian_review(conn,case,retained):return True
         return bool('visa_decision_events' in present and conn.execute('''SELECT 1 FROM visa_decision_events
             WHERE id=? AND visa_case_id=? AND student_id=? AND application_cycle_id=? AND decision_type='grant' ''',
             (retained.get('canonical_event_id'),case['id'],case['student_id'],case.get('application_cycle_id'))).fetchone())
@@ -317,13 +319,24 @@ def visa_case_kpis(conn,*,today):
     for case in cases:
         authority=resolve_case_state(conn,case)
         if authority['result']=='Pending' and str(case.get('status') or '').lower() not in {'closed','cancelled','canceled'}:active+=1
-        try:expiry=date.fromisoformat(case.get('expiry_date') or '')
+        from visa_document_lifecycle import case_projection
+        projected=case_projection(conn,case['id'],read_text=lambda document:'')
+        try:expiry=date.fromisoformat(projected.get('official_decision',{}).get('expiry_date') or case.get('expiry_date') or '')
         except (ValueError,TypeError):continue
         if today<=expiry<=today+timedelta(days=90):expiring+=1
-    checklist_open=conn.execute("""SELECT count(*) FROM visa_checklist_items item
+    from visa_material_visibility import requested_material_ids
+    requested={case['id']:requested_material_ids(conn,case['id']) for case in cases}
+    checklist_open=0
+    cursor=conn.execute("""SELECT item.* FROM visa_checklist_items item
         JOIN visa_cases visa ON visa.id=item.visa_case_id AND visa.archived_at IS NULL
         WHERE lower(coalesce(item.status,'')) NOT IN
-          ('uploaded','reviewed','not_applicable','complete','completed','done','已收到','已审核','不适用')""").fetchone()[0]
+          ('uploaded','reviewed','not_applicable','complete','completed','done','已收到','已审核','不适用')""")
+    columns=[field[0] for field in cursor.description]
+    for raw in cursor:
+        item=dict(zip(columns,raw));requirement=str(item.get('requirement_status') or '').casefold()
+        conditional=not item.get('required') and ('conditional' in requirement or '条件' in requirement)
+        if conditional and item['id'] not in requested.get(item['visa_case_id'],set()):continue
+        checklist_open+=1
     return dict(total=len(cases),active=active,expiring=expiring,checklist_open=checklist_open)
 
 

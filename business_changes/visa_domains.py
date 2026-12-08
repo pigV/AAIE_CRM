@@ -8,6 +8,7 @@ from .domain import run_domain_write
 from .runtime import enabled
 
 EVENTS={
+    'set_material_requested':'visa.material_requested',
     'register_document':'visa.document_registered',
     'mark_submitted':'visa.document_submitted',
     'set_document_archived':'visa.document_lifecycle_changed',

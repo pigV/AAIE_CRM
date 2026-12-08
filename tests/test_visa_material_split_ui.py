@@ -23,7 +23,7 @@ class MaterialSplitUITests(unittest.TestCase):
 
     def test_all_five_counts_and_original_state_wording_remain(self):
         html=self.render()
-        for value in ['required_unfinished','unfinished','all','uploaded','not_applicable']:
+        for value in ['required_unfinished','unfinished','all','uploaded','conditional']:
             self.assertIn(f'data-quick-filter="{value}"',html)
         for text in ['必交未完成','全部未完成','全部材料','已收到','不适用','已收到不代表审核通过','data-material-search','data-category-mobile','data-material-clear']:
             self.assertIn(text,html)
@@ -45,7 +45,7 @@ class MaterialRecordUITests(unittest.TestCase):
         self.assertIn('visa-material-record', html)
         for control in ['data-preview-open','data-download-url','data-material-save','data-material-search','data-material-clear','data-category-mobile','notes_1','data-material-upload']:
             self.assertIn(control, html)
-        for key in ['required_unfinished','unfinished','all','uploaded','not_applicable']:
+        for key in ['required_unfinished','unfinished','all','uploaded','conditional']:
             self.assertIn('data-quick-filter="'+key+'"', html)
 
 
