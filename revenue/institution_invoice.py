@@ -1,22 +1,26 @@
 """Issue and settle invoices from a confirmed school or higher-education contract."""
 
+from hashlib import sha256
 from urllib.parse import quote
 
 from revenue.authority_formal import DraftInvoice
-from revenue.toorak_settlement import _today
 from revenue.institution_commission_draft import INVOICE_ISSUED
 from revenue.invoice_templates import FORMAL_INVOICE_KIND, financial_profile
+from revenue.repository import canonical_json
 from revenue.services import RevenueService
+from revenue.toorak_settlement import FORMAL_DELIVERY, _today
 
 
 ISSUED = INVOICE_ISSUED
+PENINSULA_TARGET = ("school", 854)
+VALID_INVOICE_RECEIVED = "valid_invoice_received"
 
 
 class InstitutionInvoice(DraftInvoice):
     issue_action = ISSUED
     command_prefix = "institution"
     line_kind = "institution_draft_line"
-    invoice_date_terms = True
+    uses_institution_billing = True
 
     def __init__(self, workflow, draft, *, rehearsal, production=False, payer_mail=False):
         simulation = workflow.pilot.simulation
@@ -34,6 +38,29 @@ class InstitutionInvoice(DraftInvoice):
         super().__init__(RevenueService(workflow.repo), workflow.actor, "Admin",
                          formal=True, entity_id=payer["id"], simulation=simulation)
         self.workflow = "institution-commission"
+
+    def _receipt_terms(self):
+        if self.contract.target != PENINSULA_TARGET:
+            return False
+        terms = self.contract.terms() or {}
+        return (terms.get("revision") == self.draft["terms_revision"]
+                and terms.get("payment_trigger") == VALID_INVOICE_RECEIVED
+                and terms.get("payment_days") == self.draft["payment_days"] == 30)
+
+    @property
+    def invoice_date_terms(self):
+        return not self._receipt_terms()
+
+    def preview_token(self, issue_date=None):
+        token = super().preview_token(issue_date)
+        if self._receipt_terms():
+            return sha256(canonical_json([token, VALID_INVOICE_RECEIVED]).encode()).hexdigest()
+        return token
+
+    def _issue_facts(self):
+        if self._receipt_terms():
+            return {"payment_trigger": VALID_INVOICE_RECEIVED, "payment_days": self.draft["payment_days"]}
+        return super()._issue_facts()
 
     @property
     def template_entity_id(self):
@@ -70,12 +97,15 @@ class InstitutionInvoice(DraftInvoice):
 
     def invoice_row(self, invoice_uid):
         return self.connection.execute(
-            """SELECT i.*, d.uid AS document_uid, NULL AS case_uid, ? AS payment_days
+            """SELECT i.*, d.uid AS document_uid, NULL AS case_uid,
+                      coalesce(json_extract(a.after_json,'$.payment_days'),?) AS payment_days,
+                      json_extract(a.after_json,'$.payment_trigger') AS payment_trigger
                  FROM revenue_invoices i JOIN revenue_documents d ON d.id=i.document_id
+                 JOIN revenue_audit_events a ON a.aggregate_uid=i.uid AND a.action=?
                 WHERE i.uid=? AND i.revenue_entity_id=? AND i.status='issued'
                   AND i.document_kind='direct_commission_invoice'
                   AND i.currency_code='AUD' AND d.document_kind=?""",
-            (self.draft["payment_days"], invoice_uid, self.entity_id, FORMAL_INVOICE_KIND),
+            (self.draft["payment_days"], ISSUED, invoice_uid, self.entity_id, FORMAL_INVOICE_KIND),
         ).fetchone()
 
     def _payment_command_key(self, invoice, token):
@@ -121,9 +151,15 @@ def overdue_institution_invoices(repository, pilot, actor):
         """SELECT json_extract(a.after_json,'$.contract_draft_uid') AS contract_uid,
                   json_extract(a.after_json,'$.draft_uid') AS draft_uid
              FROM revenue_invoices i JOIN revenue_audit_events a ON a.aggregate_uid=i.uid
-            WHERE i.status='issued' AND i.issued_by=? AND i.due_date<?
-              AND a.action=? AND json_extract(a.after_json,'$.simulation')=?""",
-        (actor, _today(), ISSUED, int(pilot.simulation)),
+            WHERE i.status='issued' AND i.issued_by=?
+              AND a.action=? AND json_extract(a.after_json,'$.simulation')=?
+              AND coalesce(i.due_date, CASE WHEN json_extract(a.after_json,'$.payment_trigger')=?
+                  THEN (SELECT json_extract(delivery.after_json,'$.due_date')
+                          FROM revenue_audit_events delivery
+                         WHERE delivery.action=? AND delivery.aggregate_type='invoice'
+                           AND delivery.aggregate_uid=i.uid
+                         ORDER BY delivery.id DESC LIMIT 1) END)<?""",
+        (actor, ISSUED, int(pilot.simulation), VALID_INVOICE_RECEIVED, FORMAL_DELIVERY, _today()),
     )
     for row in rows:
         try:

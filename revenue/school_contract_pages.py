@@ -78,6 +78,8 @@ def reviewed_school_terms(connection, uid, profile):
 
 
 def _institution_fields(terms):
+    from revenue.act_invoice import PAYMENT_TERMS_ZH, TARGET as ACT_TARGET
+
     rcti = terms.get("payment_mode") == vic_rcti.PAYMENT
     nsw = terms.get('payment_mode') == NSW_CLAIMS_ONLY
     labels = {**TIER_LABELS, **NSW_RATE_LABELS} if nsw else vic_rcti.LABELS if rcti else TIER_LABELS
@@ -91,7 +93,8 @@ def _institution_fields(terms):
         *((("开学后可申领", f'{terms["commencement_days"]} 天'),) if "commencement_days" in terms else ()),
         *((("学校注册凭证", "需要" if terms["registration_required"] else "无需"),) if "registration_required" in terms else ()),
         *((("合同所列收票邮箱", terms["invoice_email"]),) if terms.get("invoice_email") else ()),
-        *((("结算方式", "按季度自动付款 · 教育局出具 RCTI"),) if rcti else (
+        *((("结算方式", "按季度自动付款 · 教育局出具 RCTI"),) if rcti else
+          (("付款期限", PAYMENT_TERMS_ZH),) if terms["target"] == list(ACT_TARGET) else (
             ("有效发票收件后付款期限", f'{terms["payment_days"]} 天' if terms["payment_days"] is not None else "未约定"),
         )),
     )

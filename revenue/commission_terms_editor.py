@@ -5,6 +5,7 @@ from html import escape
 from urllib.parse import quote
 
 from revenue import vic_rcti
+from revenue.act_invoice import PAYMENT_TERMS_ZH, TARGET as ACT_TARGET
 from revenue.institution_commission_draft import (
     CONFIRMED, FEE_PERIODS, GST_MODES, NSW_CLAIMS_ONLY, NSW_RATE_LABELS, TIER_LABELS, InstitutionCommissionDraft,
 )
@@ -73,7 +74,9 @@ class CommissionTermsEditor:
                 select("计佣周期", "period", terms["period"], periods)
             fields["conditions"] = ('<label>申领条件<textarea name="conditions" rows="5" maxlength="6000" required>'
                                     + escape(value("conditions", terms["conditions"])) + '</textarea></label>')
-            if mode != vic_rcti.PAYMENT:
+            if self.target == ACT_TARGET:
+                fields["payment_terms"] = f"<p>{PAYMENT_TERMS_ZH}</p>"
+            elif mode != vic_rcti.PAYMENT:
                 days = terms["payment_days"]
                 inp("付款期限（天）", "payment_days", "" if days is None else days,
                     kind="number", attrs='min="0" max="365"' + (' required' if mode != NSW_CLAIMS_ONLY else ""))

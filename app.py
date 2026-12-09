@@ -11849,7 +11849,7 @@ def parent_token_status_class(status):
     return {"Pending": "ok", "Submitted": "info", "Expired": "warn", "Revoked": "danger"}.get(status, "neutral")
 
 
-def student_management_actions_html(student, csrf, can_edit, can_delete=False, latest_token=None, compact=False):
+def student_management_actions_html(student, csrf, can_edit, can_delete=False, latest_token=None, compact=False, menu=False):
     student_id = student["student_id"]
     token_html = ""
     if latest_token:
@@ -11872,6 +11872,8 @@ def student_management_actions_html(student, csrf, can_edit, can_delete=False, l
         if can_delete else ""
     )
     if compact:
+        if menu and delete_form:
+            delete_form = f'<details class="student-row-menu" data-student-row-menu><summary aria-label="更多操作：{esc(student_display_name(student))}">更多</summary><div class="student-row-menu-content">{delete_form}</div></details>'
         return edit_link + delete_form
     quick_links = "".join(
         f'<a href="/students/{esc(student_id)}?tab={tab}">{label}</a>'
@@ -11925,7 +11927,7 @@ def student_management_table_row_html(student, uploaded_types, offer_expiry_date
 
 
 def student_management_application_row_html(student, summary, csrf, can_edit, can_delete=False, *, historical_transfer=False):
-    actions = student_management_actions_html(student, csrf, can_edit, can_delete, compact=True)
+    actions = student_management_actions_html(student, csrf, can_edit, can_delete, compact=True, menu=True)
     lifecycle_label = LIFECYCLE_LABELS.get(summary.lifecycle_type or "", "")
     lifecycle_html = (
         f'<small class="student-lifecycle-type" data-student-lifecycle-type>{esc(lifecycle_label)}</small>'
@@ -11946,7 +11948,7 @@ def student_management_application_row_html(student, summary, csrf, can_edit, ca
     historical_transfer_badge = '<span class="student-transfer-name-badge" title="已确认的历史转学">转学</span>' if historical_transfer else ''
     return f"""
     <tr class="student-management-row" data-student-application-summary-row>
-      <td data-label="选择"><input type="checkbox" name="student_ids" value="{esc(student['student_id'])}" form="student-workbench-bulk-delete" aria-label="选择 {esc(summary.student_name)}"></td>
+      <td data-label="选择" class="student-management-selection"><input type="checkbox" name="student_ids" value="{esc(student['student_id'])}" form="student-workbench-bulk-delete" aria-label="选择 {esc(summary.student_name)}" {'disabled' if not can_delete else ''}></td>
       <td data-label="学生号"><code>{esc(student['student_id'])}</code></td>
       <td data-label="学生名"><a class="student-name-link" href="/students/{esc(student['student_id'])}">{esc(summary.student_name)}</a> {student_type_badge_html(student)} {historical_transfer_badge}</td>
       <td data-label="申请阶段" aria-label="当前业务 / 申请阶段">{lifecycle_html}<span class="student-stage-badge" data-stage="{esc(stage_tone)}">{esc(stage_label)}</span></td>
@@ -31047,8 +31049,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         settlement = None
         formal_authority = None
         reminder_direct = False
+        act_archive_stale = False
         requested = (self.query.get("invoice") or [""])[0]
-        rehearsal = bool(getattr(STAGING, "mode", None) == "staging" and pilot.simulation
+        rehearsal = bool(STAGING and getattr(STAGING, "mode", "staging") == "staging" and pilot.simulation
                          and os.environ.get("AAIE_SCHOOL_COMMISSION_FORMAL_REHEARSAL") == "1")
         payer_mail_mode = school_invoice_payer_mail_mode()
         production_preview = (getattr(STAGING, "mode", None) == "production" and not pilot.simulation
@@ -31084,7 +31087,16 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 invoice = workflow.invoice(requested)
                 if not invoice:
                     return self.error_page("找不到该合同的发票草稿。", HTTPStatus.NOT_FOUND)
-                if workflow.draft_needs_repreview(invoice, terms):
+                if (invoice["target"] == ["authority", "ACT"] and (rehearsal or production_preview)
+                        and authority_payer(connection, "ACT")):
+                    formal_authority = AuthorityInvoice(workflow, invoice, rehearsal=rehearsal,
+                                                        production=production_preview, payer_mail=False)
+                stale = workflow.draft_needs_repreview(invoice, terms)
+                act_archive_stale = bool(stale and formal_authority and formal_authority.act_stage()["initial"])
+                if act_archive_stale and (method == "POST" or (self.query.get("pdf") and self.query.get("pdf") != ["act-initial"])):
+                    return self.error_page("初始发票已归档，申领资料有变更，请人工核对。",
+                                           HTTPStatus.CONFLICT)
+                if stale and not act_archive_stale:
                     if method == "POST" and operation == "invoice-repreview":
                         self._begin_school_commission_write(connection, pilot, "contract-intake")
                         workflow.repreview_invoice(requested, str(self.form.get("terms_revision") or ""),
@@ -31098,9 +31110,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                                                REVENUE_MODULE_KEY, nas.status()),
                                           headers=[("Cache-Control", "private, no-store")], presentation_surface="desktop")
                 if invoice["target"][0] == "authority":
-                    if rehearsal:
+                    if rehearsal and invoice["target"] != ["authority", "ACT"]:
                         settlement = AuthoritySettlement(repository, invoice, int(self.user["id"]), rehearsal=True)
-                    if (rehearsal or production_preview) and authority_payer(connection, invoice["target"][1]):
+                    if (not formal_authority and (rehearsal or production_preview)
+                            and authority_payer(connection, invoice["target"][1])):
                         formal_authority = AuthorityInvoice(
                             workflow, invoice, rehearsal=rehearsal, production=production_preview,
                             payer_mail=payer_mail_mode == "mock",
@@ -31210,8 +31223,24 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         raise PermissionError("当前环境未开放教育局正式单据验收。")
                     action = operation.removeprefix("authority-formal-")
                     issued = formal_authority.issued_uid()
-                    if action == "issue" and self.form.get("reviewed") == "1":
-                        if formal_production:
+                    if action in {"act-initial", "act-confirm"}:
+                        if not isinstance(formal_authority, AuthorityInvoice) or formal_authority.state != "ACT":
+                            raise PermissionError("此操作仅用于 ACT 教育局发票。")
+                        if action == "act-initial":
+                            if self.form.get("reviewed") != "1":
+                                raise ValueError("请先核对并确认初始发票。")
+                            formal_authority.issue_act_initial(self.form.get("preview_token"), key)
+                        else:
+                            amounts = {line["uid"]: aud_cents(self.form.get(f"act_gross_{index}"))
+                                       for index, line in enumerate(invoice["lines"])}
+                            reasons = {line["uid"]: self.form.get(f"act_reason_{index}") or ""
+                                       for index, line in enumerate(invoice["lines"])}
+                            formal_authority.confirm_act_amounts(
+                                amounts, self.form.get("act_reference"), reasons,
+                                self.form.get("act_agreed") == "1", key,
+                            )
+                    elif action == "issue" and self.form.get("reviewed") == "1":
+                        if formal_production and workflow.target != ("authority", "ACT"):
                             formal_authority.payer_mail = school_invoice_payer_mail_live()
                         if isinstance(formal_authority, InstitutionInvoice) and any(
                             line.get("commission_year") for line in invoice["lines"]
@@ -31348,9 +31377,14 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     next_url = billing_url(workflow.target)
                 return self.redirect(next_url)
             pdf_requested = (self.query.get("pdf") or [""])[0]
-            if invoice and pdf_requested in {"1","formal","formal-preview","proof"}:
+            if invoice and pdf_requested in {"1", "formal", "formal-preview", "proof", "act-initial"}:
                 filename = "commission-invoice-draft.pdf"
-                if pdf_requested == "proof":
+                if pdf_requested == "act-initial":
+                    if not isinstance(formal_authority, AuthorityInvoice) or formal_authority.state != "ACT":
+                        raise PermissionError("找不到 ACT 初始发票。")
+                    payload = formal_authority.act_initial_pdf()
+                    filename = "act-initial-invoice.pdf"
+                elif pdf_requested == "proof":
                     if not isinstance(formal_authority, InstitutionInvoice) or not formal_authority.issued_uid():
                         raise PermissionError("找不到该学校发票的凭证。")
                     payload = formal_authority.proof_pdf(
@@ -31406,6 +31440,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                                settlement=settlement.summary() if settlement and not formal_authority else None,
                                formal_authority=({**formal_authority.view(),
                                                   "can_issue": rehearsal or formal_production,
+                                                  "act_lines": invoice["lines"],
+                                                  "act_form_key": new_token(),
+                                                  "act_stale": act_archive_stale,
                                                   "can_settle": rehearsal or (formal_production and pilot.stage == "settlement"),
                                                   "reminder_direct": reminder_direct,
                                                   "can_send_original": can_send_original and
@@ -55947,7 +55984,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             for row in rows_data
         ) or '<tr><td colspan="10" class="empty">没有符合条件的学生</td></tr>'
         content_html = f"""<div class="table-wrap student-management-table-wrap student-management-table-mobile-fit"><table class="student-management-table">
-              <thead><tr><th><input type="checkbox" aria-label="Select all"></th><th>学生号</th><th>学生名</th><th>申请阶段</th><th>最终确认学校</th><th>申请年级</th><th>申请入学时间</th><th>Offer开学时间</th><th>下签时间</th><th class="student-actions-heading">操作</th></tr></thead>
+              <thead><tr><th class="student-management-selection"><input type="checkbox" data-student-select-all aria-label="全选当前列表学生"></th><th>学生号</th><th>学生名</th><th>申请阶段</th><th>最终确认学校</th><th>申请年级</th><th>申请入学时间</th><th>Offer开学时间</th><th>下签时间</th><th class="student-actions-heading">操作</th></tr></thead>
               <tbody>{rows_html}</tbody>
             </table></div>"""
         from student_management_filters import render_applied_filters
@@ -55974,10 +56011,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         ), selected_student_id=selected_student_id)
         body = f"""
         <link rel="stylesheet" href="/assets/student-management-application-summary-v1.css?v=7">
-        <div data-student-management-application-summary>
+        <div data-student-management-application-summary data-bulk-mode="false">
         <section class="panel student-workflow-list-panel student-management-mobile-safe">
           <div class="student-workbench-header">
             <h2>学生工作台 <span>{len(rows_data)} 名学生</span></h2>
+            <div class="student-workbench-header-actions">
+            <a class="primary button-link" href="/students/new">新建学生</a>
             <details class="student-workbench-management">
               <summary>建档与管理</summary>
               <div class="student-management-toolbar">
@@ -55992,6 +56031,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 </form>
               </div>
             </details>
+            {('<button class="secondary" type="button" data-student-bulk-toggle aria-pressed="false" aria-controls="student-workbench-bulk-delete">批量管理</button>') if can_delete else ''}
+            </div>
           </div>
           <form class="workflow-filter-bar student-management-filters" method="get" action="/students">
             <input type="hidden" name="view" value="table">
@@ -56007,7 +56048,6 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               <div class="student-workbench-primary-actions">
                 <button class="secondary" type="submit">应用筛选</button>
                 <a class="ghost button-link" href="/students">清除</a>
-                <a class="primary button-link" href="/students/new">新建学生</a>
               </div>
             </div>
             {applied_filters}
@@ -56035,17 +56075,15 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           <form id="student-workbench-bulk-delete" class="student-bulk-delete-form" data-business-sync-selection="1" method="post" action="/students/bulk-delete">
           <input type="hidden" name="csrf" value="{esc(self.csrf)}">
           <div class="bulk-action-bar">
-            <span>批量操作</span>
-            <button class="secondary compact" disabled>分配顾问</button>
-            <button class="secondary compact" disabled>导出选中</button>
-            <button class="secondary compact" disabled>标记等待/提醒</button>
-            <button class="secondary compact" disabled>批量生成家长链接</button>
-            {f'''<button class="danger compact" type="submit" onclick="const n=document.querySelectorAll('input[name=student_ids]:checked').length; if(!n){{alert('请先选择要删除的学生。'); return false;}} return confirm('确认批量删除 '+n+' 个学生？系统会保留记录，可在已删除学生中恢复。');">批量删除</button>''' if can_delete else '<button class="danger compact" disabled>批量删除</button>'}
-            <small>Admin / Manager 可批量软删除；删除后可在已删除学生中恢复。</small>
+            <span data-student-selected-count role="status" aria-live="polite">已选择 0 名学生</span>
+            <button class="secondary compact student-mobile-select-all" data-student-select-all-action type="button">全选当前列表</button>
+            {f'''<button class="danger compact" data-student-bulk-submit type="submit" disabled onclick="const n=document.querySelectorAll('input[name=student_ids]:checked').length; if(!n){{alert('请先选择要删除的学生。'); return false;}} return confirm('确认批量删除 '+n+' 个学生？系统会保留记录，可在已删除学生中恢复。');">批量删除</button>''' if can_delete else ''}
+            <small>删除后可在已删除学生中恢复。</small>
           </div>
           </form>
           {content_html}
-        </section></div>"""
+        </section></div>
+        <script src="/assets/student-management-layout.js?v=1" defer></script>"""
         if fragment_only:
             return body
         message, kind = self.message()

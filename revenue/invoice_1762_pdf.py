@@ -58,7 +58,7 @@ def render_invoice_1762(snapshot, layout, canvas_class):
     pay_card=ParagraphStyle("ReferencePay",parent=card,textColor=colors.white)
     block={b["kind"]:b for b in layout["blocks"]}
     values=dict(snapshot)
-    values.update(invoice_title="Tax Invoice",please_pay="A$" + _number(snapshot["gross_cents"]),
+    values.update(invoice_title=snapshot.get("invoice_title", "Tax Invoice"),please_pay="A$" + _number(snapshot["gross_cents"]),
                   total_due="A$" + _number(snapshot["gross_cents"]),
                   due_date=(date.fromisoformat(snapshot["due_date"]).strftime("%d/%m/%Y") if snapshot.get("due_date")
                             else "Pending receipt confirmation"),

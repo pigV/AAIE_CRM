@@ -156,6 +156,17 @@ def render_toorak_invoice_pdf(snapshot: dict) -> bytes:
 
 
 def render_configured_commission_invoice(snapshot: dict, layout: dict) -> bytes:
+    if snapshot.get("assessment_only"):
+        hidden = {"please_pay", "total_due", "due_date", "account_name", "bank_address", "bank_name",
+                  "bsb", "account_number", "swift", "payment_terms"}
+        layout = {**layout, "footer": "", "blocks": [
+            {**block, "heading": "", "fields": [{"key": "payment_terms", "label": ""}]}
+            if block["kind"] == "payment"
+            else {**block, "heading": "" if block["kind"] == "footer" else block["heading"],
+                  "fields": [field for field in block["fields"] if field["key"] not in hidden]}
+            for block in layout["blocks"]
+        ]}
+        snapshot = {**snapshot, "customer_note": ""}
     if layout.get("preset")=="invoice_1762":
         from revenue.invoice_1762_pdf import render_invoice_1762
         reference=render_invoice_1762(snapshot,layout,_InvariantCanvas)
@@ -190,7 +201,7 @@ def render_configured_commission_invoice(snapshot: dict, layout: dict) -> bytes:
     document=SimpleDocTemplate(output,pagesize=A4,leftMargin=margin,rightMargin=margin,topMargin=margin,
                                bottomMargin=margin,title=f"{mark} Commission invoice {snapshot['document_number']}".strip())
     values=dict(snapshot)
-    values.update(invoice_title="Tax Invoice",please_pay=_currency_money(snapshot["gross_cents"],"AUD"),
+    values.update(invoice_title=snapshot.get("invoice_title", "Tax Invoice"),please_pay=_currency_money(snapshot["gross_cents"],"AUD"),
                   total_due=_currency_money(snapshot["gross_cents"],"AUD"),
                   due_date=snapshot.get("due_date") or "Pending school receipt confirmation",
                   payment_terms=snapshot.get("payment_terms") or "Payment within 30 days of school receipt of a valid invoice.")

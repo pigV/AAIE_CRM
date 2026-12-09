@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from revenue import vic_rcti
 from revenue.money import apply_basis_points, aud_cents, commission_gst_amounts
 from revenue.repository import canonical_json, new_uid
+from revenue.act_invoice import INITIAL_TERMS, TARGET as ACT_TARGET
 from revenue.school_commission_pilot import FORMAL_CONTRACT
 from revenue.school_contract_extract import (
     NSW_SCHEDULE_CONFIRM_BLOCK, NSW_SCHEDULE_PROFILE, add_onboarding_findings,
@@ -128,6 +129,8 @@ def extract_draft_terms(pages, institution, *, authority=None):
                     tuition_rates.update(re.findall(r"(\d+(?:\.\d+)?)\s*%", clause))
         profile = "unsupported" if len(tuition_rates) > 1 else "standard"
         fields["standard"] = fields["rate"]
+    if authority == ACT_TARGET[1]:
+        fields.pop("payment_days", None)
     return profile, fields
 
 
@@ -219,7 +222,14 @@ class InstitutionCommissionDraft:
             """SELECT after_json FROM revenue_audit_events WHERE action=? AND aggregate_uid=?
                 ORDER BY id DESC LIMIT 1""", (CONFIRMED, self.uid),
         ).fetchone()
-        return json.loads(row[0]) if row else None
+        if not row:
+            return None
+        terms = json.loads(row[0])
+        if self.target == ACT_TARGET:
+            terms["payment_days"] = None
+            terms["findings"] = {key: value for key, value in terms.get("findings", {}).items()
+                                 if key != "payment_days"}
+        return terms
 
     def nsw_review(self):
         if self.target != ("authority", "NSW"):
@@ -336,7 +346,7 @@ class InstitutionCommissionDraft:
             if period not in FEE_PERIODS or (current["profile"] == "recruitment_matrix" and period != "whole_course"):
                 raise ValueError("请选择合同支持的计佣学费周期。")
             days = _value(form, "payment_days")
-            if mode != vic_rcti.PAYMENT and (days or mode != NSW_CLAIMS_ONLY):
+            if self.target != ACT_TARGET and mode != vic_rcti.PAYMENT and (days or mode != NSW_CLAIMS_ONLY):
                 days = int(normalize_value("payment_days", days))
             else:
                 days = None
@@ -484,15 +494,18 @@ class InstitutionCommissionDraft:
         conditions = _value(form, "conditions")
         payer = _value(form, "school_name")
         payment_days = _value(form, "payment_days")
+        fixed_days = not (rcti or self.target == ACT_TARGET)
         if (not payer or len(payer) > 200 or not conditions or len(conditions) > 6000
-                or (not rcti and (not re.fullmatch(r"\d{1,3}", payment_days) or int(payment_days) > 365))):
+                or (fixed_days and (not re.fullmatch(r"\d{1,3}", payment_days) or int(payment_days) > 365))):
             raise ValueError("请核对付款主体、申领条件和付款天数。")
         if _value(form, "reviewed") != "1":
             raise ValueError("请确认已核对合同原件。")
         result = {"uid": self.uid, "revision": new_uid("terms"), "target": list(self.target), "profile": profile,
                   "payer": payer, "rates": rates, "gst": gst, "period": period, "conditions": conditions,
-                  "start": start, "end": end, "payment_days": None if rcti else int(payment_days),
+                  "start": start, "end": end, "payment_days": int(payment_days) if fixed_days else None,
                   "pdf_sha256": self.document["sha256"], "findings": analysis["fields"]}
+        if self.target == ACT_TARGET:
+            result["findings"] = {key: value for key, value in analysis["fields"].items() if key != "payment_days"}
         if rcti:
             result["payment_mode"] = vic_rcti.PAYMENT
         if self.target[0] == "school":
@@ -649,6 +662,12 @@ class InstitutionCommissionDraft:
 
     @staticmethod
     def invoice_line_gst(line, gst_mode):
+        if line.get("instalment_no"):
+            from revenue.k12_annual import instalment_amount
+
+            return {**line, **instalment_amount(line["tuition_source"]["cents"],
+                       line["instalment_prior_portion"], line["instalment_portion"],
+                       line["rate_basis_points"], gst_mode)}
         commission = apply_basis_points(line["tuition_cents"], line["rate_basis_points"])
         return {**line, **commission_gst_amounts(commission, gst_mode)}
 
@@ -972,6 +991,10 @@ class InstitutionCommissionDraft:
             if not all(uid in candidates for uid in ids):
                 raise ValueError("所选记录已生成草稿或资料已变更，请刷新后复核。")
             rows = [candidates[uid] for uid in ids]
+            instalments = [(row["student_id"], row["school_id"], row["commission_year"])
+                           for row in rows if row.get("instalment_no")]
+            if len(instalments) != len(set(instalments)):
+                raise ValueError("同一学生的两期佣金须分期开具，请分开建立草稿。")
             if _digest(sorted(row["revision"] for row in candidates.values())) != revision:
                 raise ValueError("学生资料或佣金金额已变更，请刷新后复核。")
             return {"uid":new_uid("commission-draft"),"target":list(self.target),
@@ -1004,6 +1027,8 @@ class InstitutionCommissionDraft:
                       **{field:row[field] for field in ("net_cents","gst_cents","gross_cents")}}
                      for row in invoice["lines"]],
         }
+        if self.target == ACT_TARGET:
+            data.update(invoice_title="Initial Invoice", assessment_only=True, payment_terms=INITIAL_TERMS)
         context = invoice_template_context(self.pilot, self.target)
         layout = default_layout()
         if context["library_entity_id"]:

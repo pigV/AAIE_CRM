@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from revenue import vic_rcti
+from revenue.act_invoice import FINAL_ISSUED, INITIAL_TERMS, PAYMENT_TERMS, commencement_deadline, final_receipt_terms
 from revenue.data_invoice_storage import configured_invoice_store
 from revenue.invoice_templates import (
     FORMAL_INVOICE_KIND, current_invoice_template_revisions, invoice_template_context, render_with_active_template,
@@ -17,7 +18,7 @@ from revenue.state_school_commission import STATE_AUTHORITIES
 from revenue.toorak_settlement import ToorakSettlement, _today
 
 
-ISSUED = "authority_commission_invoice_issued"
+ISSUED = FINAL_ISSUED
 
 
 def authority_schema_ready(connection):
@@ -81,6 +82,7 @@ def addressee_ready(connection, entity_id, simulation):
 
 
 class DraftInvoice(ToorakSettlement):
+    uses_institution_billing = False
     invoice_date_terms = False
 
     @property
@@ -101,15 +103,36 @@ class DraftInvoice(ToorakSettlement):
         billing = billing_details(self.connection, self.entity_id, self.simulation)
         return sha256(canonical_json([self.draft, self.entity_id, self.payer, revisions,
                                       billing["revision"], billing["settings_revision"],
-                                      (issue_date or _today()) if self.invoice_date_terms else None]).encode()).hexdigest()
+                                      (issue_date or _today()) if self.uses_institution_billing else None]).encode()).hexdigest()
+
+    def _payable_draft(self):
+        return self.draft
+
+    def _final_ready(self):
+        pass
+
+    def _issue_facts(self):
+        return {}
+
+    def _presentation(self):
+        return {}
 
     def _render(self, number, issue_date, *, invoice_bill_to=None):
         from revenue.k12_annual import line_description
-        draft = self.draft
+        draft = self._payable_draft()
         totals = {key:draft[key] for key in ("net_cents","gst_cents","gross_cents")}
-        lines = [{**line,"description":line_description(line, self.payer) or " | ".join((line["student_name"],line["student_id"],
-                                                   line.get("school_name") or self.payer,line["academic_period"]))}
-                 for line in draft["lines"]]
+        presentation = self._presentation()
+        lines = []
+        for line in draft["lines"]:
+            description = line_description(line, self.payer)
+            if not description:
+                description = " | ".join((line["student_name"], line["student_id"],
+                                           line.get("school_name") or self.payer, line["academic_period"]))
+                if presentation:
+                    description += f" | Commission {line['rate_basis_points'] / 100:g}%"
+            if line.get("act_adjustment_reason"):
+                description += " | ACT agreed adjustment: " + line["act_adjustment_reason"]
+            lines.append({**line, "description": description})
         due = self.invoice_due_date(issue_date)
         payment_terms = f'Within {draft["payment_days"]} days of valid invoice receipt'
         if self.invoice_date_terms:
@@ -118,8 +141,8 @@ class DraftInvoice(ToorakSettlement):
                     "customer_note":draft.get("customer_note", ""), "draft_notice":number == "DRAFT",
                     "test_only":self.simulation,"payment_terms":payment_terms,
                     "gst_mode":draft.get("gst_mode") or (self.contract.terms() or {}).get("gst"),
-                    **totals,"lines":lines,"invoice_bill_to":invoice_bill_to}
-        if self.invoice_date_terms and invoice_bill_to is None:
+                    **totals,"lines":lines,"invoice_bill_to":invoice_bill_to, **presentation}
+        if self.uses_institution_billing and invoice_bill_to is None:
             from revenue.invoice_billing_details import bill_to_fields
 
             snapshot["invoice_bill_to"] = bill_to_fields(self.connection, self.entity_id, self.simulation)
@@ -133,30 +156,51 @@ class DraftInvoice(ToorakSettlement):
     def preview_pdf(self):
         return self._render("DRAFT",_today())[2][0]
 
+    def _validate_draft(self, token, issue_date):
+        if token != self.preview_token(issue_date):
+            raise ValueError("发票草稿、模板或正式财务资料已更新，请重新预览。")
+        self._validate_live_draft()
+
+    def _validate_live_draft(self):
+        draft = self.draft
+        if self.contract.invoice(draft["uid"]) != draft:
+            raise ValueError("发票草稿、模板或正式财务资料已更新，请重新预览。")
+        terms = self.contract.terms()
+        if (terms or {}).get("payment_mode") == vic_rcti.PAYMENT:
+            raise PermissionError(vic_rcti.BLOCK_INVOICE)
+        if not terms or terms["revision"] != draft["terms_revision"] or draft["payer"] != self.payer:
+            raise ValueError("合同版本或法定付款主体不一致。")
+        current = {row["uid"]:row for row in self.contract.candidates(terms, excluding_draft=draft["uid"])
+                   if row.get("uid")}
+        if self.uses_institution_billing and "gst_mode" in draft:
+            current = {uid: self.contract.invoice_line_gst(line, draft["gst_mode"])
+                       for uid, line in current.items()}
+        if not draft["lines"] or any(current.get(line["uid"]) != line for line in draft["lines"]):
+            raise ValueError("学生归属、凭证或佣金金额已变更，请重新复核。")
+        if self.uses_institution_billing and not addressee_ready(self.connection, self.entity_id, self.simulation):
+            raise ValueError("请先保存并核对学校开票资料。")
+        return terms
+
+    def _archive_pdf(self, document_kind, pdf, key):
+        store = configured_invoice_store()
+        if store is None:
+            raise StorageUnavailable()
+        return self.service.register_document(
+            document_kind, str(store.write(pdf)), sha256(pdf).hexdigest(), "application/pdf", len(pdf),
+            "generated", self.actor, key,
+        )
+
     def issue(self, token):
         draft = self.draft
         payload = {"draft_uid":draft["uid"],"preview":token,**self.issue_scope()}
 
         def operation():
             issue_date = _today()
-            if self.contract.invoice(draft["uid"]) != draft or token != self.preview_token(issue_date):
-                raise ValueError("发票草稿、模板或正式财务资料已更新，请重新预览。")
-            terms = self.contract.terms()
-            if (terms or {}).get("payment_mode") == vic_rcti.PAYMENT:
-                raise PermissionError(vic_rcti.BLOCK_INVOICE)
-            if not terms or terms["revision"] != draft["terms_revision"] or draft["payer"] != self.payer:
-                raise ValueError("合同版本或法定付款主体不一致。")
-            current = {row["uid"]:row for row in self.contract.candidates(terms, excluding_draft=draft["uid"])
-                       if row.get("uid")}
-            if self.invoice_date_terms and "gst_mode" in draft:
-                current = {uid: self.contract.invoice_line_gst(line, draft["gst_mode"])
-                           for uid, line in current.items()}
-            if not draft["lines"] or any(current.get(line["uid"]) != line for line in draft["lines"]):
-                raise ValueError("学生归属、凭证或佣金金额已变更，请重新复核。")
-            if self.invoice_date_terms and not addressee_ready(self.connection, self.entity_id, self.simulation):
-                raise ValueError("请先保存并核对学校开票资料。")
+            self._validate_draft(token, issue_date)
+            self._final_ready()
             if self.issued_uid():
                 raise ValueError("这张草稿已经签发。")
+            issue_facts = self._issue_facts()
             uid = new_uid("invoice")
             number = self.service._next_number("school_commission_invoice","COM",int(issue_date[:4]))
             while self.connection.execute("SELECT 1 FROM revenue_invoices WHERE invoice_number=?", (number,)).fetchone():
@@ -165,12 +209,8 @@ class DraftInvoice(ToorakSettlement):
 
             addressee = bill_to_fields(self.connection, self.entity_id, self.simulation)
             totals, lines, (pdf, template_uid, profile_uid) = self._render(number, issue_date, invoice_bill_to=addressee)
-            store = configured_invoice_store()
-            if store is None:
-                raise StorageUnavailable()
-            document = self.service.register_document(
-                FORMAL_INVOICE_KIND,str(store.write(pdf)),sha256(pdf).hexdigest(),"application/pdf",len(pdf),
-                "generated",self.actor,f"{self.command_prefix}-invoice-pdf:{draft['uid']}",
+            document = self._archive_pdf(
+                FORMAL_INVOICE_KIND, pdf, f"{self.command_prefix}-invoice-pdf:{draft['uid']}",
             )
             now = self.repository.now()
             invoice_id = self.connection.execute(
@@ -198,7 +238,8 @@ class DraftInvoice(ToorakSettlement):
                 enqueue_mail(self.repository, invoice, document, self.entity_id, self.actor,
                              payer_routing=True, simulation=self.simulation,
                              **{self.command_prefix + "_draft": [self.contract.uid, draft["uid"]]})
-            return {"uid":uid,**self.issue_scope(),"draft_uid":draft["uid"],"simulation":self.simulation,"number":number,
+            return {"uid":uid,**self.issue_scope(),**issue_facts,
+                    "draft_uid":draft["uid"],"simulation":self.simulation,"number":number,
                     "document_uid":document["uid"],"sha256":document["sha256"],"template_uid":template_uid,
                     "profile_uid":profile_uid,"terms_revision":draft["terms_revision"],
                     "invoice_bill_to":addressee,**totals}
@@ -220,7 +261,7 @@ class DraftInvoice(ToorakSettlement):
                 FROM revenue_invoice_lines WHERE invoice_id=? AND source_kind=?
                 ORDER BY sort_order,id""", (row["id"],self.line_kind),
         )]
-        expected = self.draft["lines"]
+        expected = self._payable_draft()["lines"]
         if (len(lines) != len(expected) or not all(
                 line["source_uid"] == original["uid"] and all(line[key] == original[key]
                     for key in ("student_id","net_cents","gst_cents","gross_cents"))
@@ -324,6 +365,80 @@ class AuthorityInvoice(DraftInvoice):
                          formal=True, entity_id=payer["id"], simulation=simulation)
         self.workflow = "authority-commission"
 
+    def _act(self):
+        from revenue.act_invoice import ActInvoiceStages
+
+        return ActInvoiceStages(self) if self.state == "ACT" else None
+
+    def act_stage(self):
+        act = self._act()
+        return act.stage() if act else None
+
+    def issue_act_initial(self, preview_token, key):
+        act = self._act()
+        if act is None:
+            raise PermissionError("ACT 初始发票仅用于 ACT 教育局。")
+        return act.record_initial(preview_token, key, _today())
+
+    def act_initial_pdf(self):
+        stage = self.act_stage()
+        if not stage or not stage["initial"]:
+            raise PermissionError("找不到该合同的 ACT 初始发票。")
+        return self._document_pdf(stage["initial"]["document_uid"])
+
+    def confirm_act_amounts(self, lines, reference, reason, agreed, key):
+        act = self._act()
+        if act is None:
+            raise PermissionError("ACT 核定金额仅用于 ACT 教育局。")
+        return act.confirm_amounts(lines, reference, reason, agreed, key)
+
+    def preview_token(self, issue_date=None):
+        base = super().preview_token(issue_date)
+        stage = self.act_stage()
+        if stage and stage["confirmation"]:
+            return sha256(canonical_json([base, stage["confirmation"]["revision"]]).encode()).hexdigest()
+        return base
+
+    def _payable_draft(self):
+        act = self._act()
+        return (act.final_draft() if act else None) or self.draft
+
+    def _final_ready(self):
+        if act := self._act():
+            act.require_final()
+
+    def _issue_facts(self):
+        if self.state != "ACT":
+            return super()._issue_facts()
+        components = (line["component_uid"] for line in self._payable_draft()["lines"] if line["gross_cents"])
+        deadline = commencement_deadline(self.connection, components)
+        if not deadline:
+            raise ValueError("缺少已确认的学生实际开学日，无法计算 ACT 最迟付款日。")
+        return {"act_commencement_deadline": deadline}
+
+    def _delivery_due_date(self, invoice, received_on, term_days):
+        if self.state == "ACT":
+            terms = final_receipt_terms(self.connection, invoice["uid"], received_on)
+            if terms is not None:
+                return terms["due_date"]
+        return super()._delivery_due_date(invoice, received_on, term_days)
+
+    def _presentation(self):
+        stage = self.act_stage()
+        if stage is None:
+            return {}
+        if confirmation := stage["confirmation"]:
+            linked = f"ACT confirmation {confirmation['reference']} · Initial Invoice {confirmation['initial_number']}"
+            note = self.draft.get("customer_note", "")
+            return {"invoice_title": "Final Tax Invoice",
+                    "payment_terms": PAYMENT_TERMS,
+                    "customer_note": " | ".join(filter(None, (linked, note)))}
+        return {"invoice_title": "Initial Invoice",
+                "assessment_only": True, "payment_terms": INITIAL_TERMS}
+
+    def view(self):
+        return {**super().view(), "act_stage": self.act_stage()}
+
     def issued_uid(self):
         row = self.connection.execute(
             """SELECT i.uid FROM revenue_authority_invoices a JOIN revenue_invoices i ON i.id=a.invoice_id
@@ -334,14 +449,22 @@ class AuthorityInvoice(DraftInvoice):
         return row[0] if row else None
 
     def issue_scope(self):
+        stage = self.act_stage()
+        confirmation = stage["confirmation"] if stage else None
+        if confirmation:
+            return {"state": self.state, "act_initial_number": confirmation["initial_number"],
+                    "act_confirmation_revision": confirmation["revision"]}
         return {"state": self.state}
 
     def link_invoice(self, invoice_id):
         draft = self.draft
+        # The link schema requires an integer. ACT calculates its deadline from
+        # confirmed receipt/commencement, independently of this field.
+        days = 0 if self.state == "ACT" else draft["payment_days"]
         self.connection.execute(
             """INSERT INTO revenue_authority_invoices(draft_uid,invoice_id,state_code,contract_draft_uid,
                       terms_revision,payment_days) VALUES(?,?,?,?,?,?)""",
-            (draft["uid"],invoice_id,self.state,self.contract.uid,draft["terms_revision"],draft["payment_days"]),
+            (draft["uid"],invoice_id,self.state,self.contract.uid,draft["terms_revision"],days),
         )
 
     def invoice_row(self, invoice_uid):

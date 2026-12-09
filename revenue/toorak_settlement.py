@@ -56,6 +56,13 @@ def settlement_summary(connection, invoice_uid, invoice_line_id, gross_cents, *,
     received = sum(payment["invoice_cents"] for payment in payments)
     outstanding = gross_cents-received
     due = due_date or (delivery["due_date"] if delivery else None)
+    act_terms = None
+    if formal:
+        from revenue.act_invoice import final_receipt_terms
+
+        act_terms = final_receipt_terms(connection, invoice_uid, delivery["received_on"] if delivery else None)
+        if act_terms is not None:
+            due = act_terms["due_date"]
     full_date = payments[-1]["received_date"] if payments and outstanding == 0 else None
     if reconciliation:
         status = "reconciled"
@@ -75,7 +82,8 @@ def settlement_summary(connection, invoice_uid, invoice_line_id, gross_cents, *,
             timing = "overdue"
     return {"delivery":delivery,"reconciliation":reconciliation,"payments":payments,
             "received_cents":received,"outstanding_cents":outstanding,"status":status,
-            "timing":timing,"fully_received_on":full_date,"overdue_days":overdue_days,"due_date":due}
+            "timing":timing,"fully_received_on":full_date,"overdue_days":overdue_days,"due_date":due,
+            **(act_terms or {})}
 
 
 class ToorakSettlement:
@@ -220,6 +228,9 @@ class ToorakSettlement:
             [(line["commission_line_id"],) for line in lines if line["instalment_id"] is not None],
         )
 
+    def _delivery_due_date(self, invoice, received_on, term_days):
+        return invoice.get("due_date") or (date.fromisoformat(received_on)+timedelta(days=term_days)).isoformat()
+
     def delivery(self, case_uid, invoice_uid, received_on, staged, term_days=30):
         received_on = self._date(received_on)
         if not self._valid_payment_days(term_days):
@@ -238,7 +249,7 @@ class ToorakSettlement:
                 raise ValueError("付款期限必须与已签发发票引用的学校合同一致。")
             document = self._document(staged,self.delivery_kind,f"{self.workflow}-delivery-document:{invoice_uid}")
             return {"uid":invoice_uid,"invoice_uid":invoice_uid,"received_on":received_on,
-                    "due_date":invoice.get("due_date") or (date.fromisoformat(received_on)+timedelta(days=term_days)).isoformat(),
+                    "due_date":self._delivery_due_date(invoice, received_on, term_days),
                     "term_days":term_days,"document_uid":document["uid"],
                     **({"simulation":self.simulation} if self.formal else {})}
 

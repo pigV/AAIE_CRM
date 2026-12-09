@@ -3,9 +3,11 @@
 from html import escape
 from urllib.parse import quote, urlencode
 
+from revenue.act_invoice import PAYMENT_TERMS_ZH, TARGET as ACT_TARGET
 from revenue.state_school_commission import STATE_AUTHORITIES
 from revenue import vic_rcti
 from revenue.institution_commission_draft import FEE_PERIODS, GST_MODES, NSW_CLAIMS_ONLY, TIER_LABELS, _digest
+from revenue.institution_invoice import VALID_INVOICE_RECEIVED
 from revenue.school_contract_extract import NSW_SCHEDULE_PROFILE
 
 
@@ -125,6 +127,41 @@ def _formal_authority_panel(formal, action, csrf):
     header = f"<h3>{label}" + (" · 仅隔离验收" if simulation else "") + "</h3>"
     detail = formal["detail"]
     reviewed = '<label><input type="checkbox" name="reviewed" value="1" required>已核对</label>'
+    act = formal.get("act_stage")
+    if act is not None:
+        header = "<h3>ACT 初始和最终发票</h3>" + (" · 仅隔离验收" if simulation else "")
+        initial = act.get("initial")
+        confirmation = act.get("confirmation")
+        can_issue = formal.get("can_issue", simulation) and not formal.get("act_stale")
+        token = _hidden("preview_token", formal["preview_token"])
+        key = _hidden("idempotency_key", formal.get("act_form_key", ""))
+        preview = f'<p><a href="{action}&amp;pdf=formal-preview&amp;view=html">预览{"最终" if confirmation else "初始"}发票</a></p>'
+        if not initial and not detail:
+            return header + preview + (controls("act-initial", "确认签发初始发票", token + key + reviewed)
+                                       if can_issue else "")
+        if initial:
+            header += f'<p><a href="{action}&amp;pdf=act-initial">查看已归档初始发票 PDF</a></p>'
+        if not detail and formal.get("act_stale"):
+            return header + "<p>初始发票已保留。合同或申领资料有变更，发票暂不能继续签发。</p>"
+        if not detail and not confirmation:
+            fields = ""
+            for index, row in enumerate(formal.get("act_lines") or ()):
+                name = escape(row.get("student_name") or row.get("student_id") or str(index + 1))
+                fields += (f'<label>{name} · 初始金额 {_aud(row["gross_cents"])}'
+                           f'<input name="act_gross_{index}" inputmode="decimal" required '
+                           'aria-label="教育局确认含税金额（AUD）"></label>'
+                           f'<label>{name} · 金额变动原因<input name="act_reason_{index}" maxlength="600"></label>')
+            fields += ('<label>教育局确认凭证编号或来源<input name="act_reference" maxlength="240" required></label>'
+                       '<label><input type="checkbox" name="act_agreed" value="1" required>同意教育局确认的金额</label>')
+            return header + "<p>等待教育局书面确认金额。</p>" + (
+                controls("act-confirm", "保存教育局确认金额", key + fields) if can_issue else "")
+        if confirmation:
+            header += f'<p>教育局确认凭证 {escape(confirmation.get("reference") or "")}</p>'
+            if not detail and confirmation.get("gross_cents") == 0:
+                return header + "<p>教育局确认金额为零，无需签发最终发票。</p>"
+        if not detail:
+            return header + preview + (controls("issue", "确认签发最终发票", token + reviewed)
+                                       if can_issue else "")
     if not detail:
         preview = f'<p><a href="{action}&amp;pdf=formal-preview&amp;view=html">预览正式版式及财务资料</a></p>'
         if school:
@@ -168,8 +205,17 @@ def _formal_authority_panel(formal, action, csrf):
     date = '<label>日期<input name="received_on" type="date" required></label>'
     delivery = summary["delivery"]
     can_settle = formal.get("can_settle", simulation)
+    act_final = "act_commencement_deadline" in summary
+    if deadline := summary.get("act_commencement_deadline"):
+        html += f'<p>合同最迟付款日 {escape(deadline)}</p>'
+    elif act_final:
+        html += '<p>缺少签发时已确认的实际开学日，请核对合同最迟付款日。</p>'
+    if summary.get("act_receipt_after_deadline"):
+        html += '<p>最终发票收件时已超过合同最迟付款日。</p>'
     if summary.get("due_date"):
         html += f'<p>到期 {escape(summary["due_date"])}</p>'
+    elif detail.get("payment_trigger") == VALID_INVOICE_RECEIVED:
+        html += f'<p>到期日待确认，学校收到有效发票后 {detail["payment_days"]} 天到期。</p>'
     if formal.get("reminder_direct") and summary["overdue_days"]:
         html += controls("reminder-preview", "提醒学校 · 预览邮件")
     elif reminder := formal.get("reminder"):
@@ -192,7 +238,8 @@ def _formal_authority_panel(formal, action, csrf):
         link = f'{action}&amp;pdf=proof&amp;document={quote(document_uid, safe="")}'
         return f' · <a href="{link}" target="_blank" rel="noopener">查看凭证</a>'
 
-    html += f'<p>学校收件 {escape(delivery["received_on"])}{evidence(delivery["document_uid"])}</p>'
+    receipt_label = "教育局收到最终发票" if act_final else "学校收件"
+    html += f'<p>{receipt_label} {escape(delivery["received_on"])}{evidence(delivery["document_uid"])}</p>'
     if summary["fully_received_on"]:
         html += f'<p>付清日期 {escape(summary["fully_received_on"])}</p>'
     for row in summary["payments"]:
@@ -402,7 +449,9 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
             labels.update(standard="基础佣金（%）", english_bonus="强化英语课程额外奖励（%）", payment_mode="结算方式")
             names += ["standard", "english_bonus", "payment_mode", "conditions"]
         else:
-            names += ["payment_days", "conditions"]
+            if workflow.target != ACT_TARGET:
+                names += ["payment_days"]
+            names += ["conditions"]
             if workflow.target[0] == "school":
                 names += ["invoice_email", "commencement_days", "registration_required"]
             names += [key for key in TIER_LABELS if (key == "standard") == (analysis["profile"] == "standard")]
@@ -428,6 +477,8 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
                 kind = "date" if name in {"start","end"} else "text"
                 control = f'<input type="{kind}" name="{name}" value="{escape(value,quote=True)}" placeholder="待确认" required>'
             rows.append(f'<div><label>{labels[name]}{control}</label>{_finding_source(finding, document)}</div>')
+        if workflow.target == ACT_TARGET:
+            rows.append(f"<p>{PAYMENT_TERMS_ZH}</p>")
         notice = "已提取条款，请对照原文核对，空白内容需要填写。"
         if analysis["status"] != "read":
             notice += " 部分 PDF 内容未能识别。"
@@ -459,10 +510,12 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
         name = row["student_name"]
         student = escape(name if name and name != "姓名待关联" else row["student_id"]) + _student_school(row)
         if row.get("uid"):
+            instalment = f' · 第 {escape(str(row["instalment_no"]))} 期' if row.get("instalment_no") else ""
+            automatic = " · 已自动核对" if row.get("automatic") else ""
             items.append(f'<label><input type="checkbox" name="selection" value="{escape(row["uid"],quote=True)}">'
                          f'{student} · {escape(str(row.get("commission_year") or row["academic_period"]))}'
                          f'{" · " + escape(row["grade"]) if row.get("grade") else ""}'
-                         f' · {_aud(row["gross_cents"])}</label>')
+                         f'{instalment}{automatic} · {_aud(row["gross_cents"])}</label>')
             continue
         evidence_form = ""
         if row.get("annual_review"):
@@ -496,8 +549,9 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
         f'{_aud(row["gross_cents"])} · {INVOICE_STATUS_LABELS[row["settlement_status"]]}</a></li>'
         for row in workflow.invoice_history()
     )
+    payment_terms = f"<p>{PAYMENT_TERMS_ZH}</p>" if workflow.target == ACT_TARGET else ""
     return (header + f'<h3>合同条款已确认</h3><p>{escape(terms["start"])} 至 {escape(terms["end"])} · '
-            f'{FEE_PERIODS[terms["period"]]} · {GST_MODES[terms["gst"]]}</p><h3>可申领学生</h3>{selectable}'
+            f'{FEE_PERIODS[terms["period"]]} · {GST_MODES[terms["gst"]]}</p>{payment_terms}<h3>可申领学生</h3>{selectable}'
             f'<h3>待补资料或已开草稿</h3><ul>{"".join(blockers)}</ul><h3>发票记录</h3><ul>{history}</ul></section>')
 
 
@@ -507,10 +561,25 @@ def _annual_review_form(row, terms, url, security):
     grades = {grade: grade for grade in ("Prep / Foundation", *(f"Year {level}" for level in range(1, 13)))}
     registration = ('<label>已核对的学校注册凭证编号或来源<input name="registration_reference" maxlength="240" required></label>'
                     if terms.get("registration_required") else "")
+    instalment = row.get("instalment_no")
+    review_key = "annual-review:" + row["component_uid"]
+    instalment_fields = ""
+    if row.get("split_instalments"):
+        if instalment in (1, 2):
+            review_key += f":{instalment}"
+            instalment_fields = _hidden("instalment_no", instalment) + f"<p>第 {instalment} 期申领</p>"
+        else:
+            instalment_fields = ('<label>申领期次<select name="instalment_no" required>'
+                                 '<option value="">请选择</option><option value="1">第 1 期</option>'
+                                 '<option value="2">第 2 期</option></select></label>')
+        claimable_on = escape(str(row.get("claimable_on") or ""), quote=True)
+        instalment_fields += (f'<label>合同允许申领日期<input type="date" name="claimable_on" value="{claimable_on}" required></label>'
+                              '<p>按已核对的合同凭证填写该期日期及占全年学费比例。</p>')
     return f"""<details><summary>核对年度申领</summary><p>{escape(terms["conditions"])}</p>
       <form action="{url}" method="post" class="revenue-action-form">
-        {security("annual-review:" + row["component_uid"])}{_hidden("operation","annual-review")}
+        {security(review_key)}{_hidden("operation","annual-review")}
         {_hidden("component",row["component_uid"])}{_hidden("terms_revision",terms["revision"])}
+        {instalment_fields}
         <label>适用合同的年度在读日期<input name="annual_day" type="date" required></label>
         <label>已确认年级<select name="grade" required><option value="">请选择</option>{_options(grades, row.get("grade",""))}</select></label>
         <label>计佣档位<select name="tier" required>{_options(tiers,"standard")}</select></label>
