@@ -27730,6 +27730,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/revenue$", self.revenue_workspace),
                 (r"^/revenue/initialization$", self.revenue_initialization),
                 (r"^/revenue/(contracts/upload|contracts/manual-extraction|contracts/extraction/review|contracts/activate|contracts/school/(?:bind|register|mail-recipient|upload|preview|activate|toorak-draft|toorak-preview|toorak-activate|toorak-analyze|toorak-review|configurable-draft|configurable-analyze|configurable-review|configurable-preview|configurable-activate|stage)|master-agent/import|master-agent/match/confirm|master-agent/invoice|master-agent/payment|direct-commission/claim|direct-commission/invoice|direct-commission/payment|billing/(?:payment|receipt|refund)|historical/(?:save|confirm|cancel|evidence)|cases/tuition|cases/commencement)$", self.revenue_action),
+                (r"^/revenue/contracts/refresh-tuition$", self.revenue_refresh_school_tuition),
                 (r"^/revenue/contracts/upload-school$", self.revenue_school_contract_upload),
                 (r"^/revenue/institution-commission-drafts/([^/]+)$", self.revenue_institution_commission_draft),
                 (r"^/revenue/vic-rcti/([a-z0-9-]+)(?:/([a-z0-9-]+))?$", self.revenue_vic_rcti),
@@ -29151,6 +29152,40 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return self.error_page("州／领地教育局合同入口尚未开放。", HTTPStatus.FORBIDDEN)
         return self._revenue_school_contract_page(intake, upload=True)
 
+    def revenue_refresh_school_tuition(self, method):
+        from revenue.k12_tuition_requests import enqueue, request_year
+        from revenue.state_school_commission import school_commission_assignment
+
+        if method != "POST":
+            return self.error_page("不支持此请求方式。", HTTPStatus.METHOD_NOT_ALLOWED)
+        intake = school_commission_authority(self.user, "contract-intake")
+        if not intake or not intake.allows(self.user, "reminders"):
+            return self.error_page("当前账号无权更新学校官网学费。", HTTPStatus.FORBIDDEN)
+        try:
+            school_id = int(self.form.get("school_id", ""))
+            year = request_year(self.form.get("year", ""))
+            connection = db.connect()
+            try:
+                self._begin_school_commission_write(connection, intake, "contract-intake")
+                sector, state = school_commission_assignment(connection).get(school_id, ("", ""))
+                if sector == "public" and state in intake.education_authorities:
+                    target = {"education_authority": state, "authority_school_id": school_id}
+                elif sector == "private":
+                    target = {"school_id": school_id}
+                else:
+                    raise ValueError("所选学校不在佣金合同范围。")
+                enqueue(STAGING.root, school_id, year, int(self.user["id"]))
+                connection.commit()
+            finally:
+                db._release_connection(connection)
+        except ValueError as error:
+            message = str(error)
+            return self.error_page(message if re.search(r"[\u4e00-\u9fff]", message) else "请选择学校和学费年度。",
+                                   HTTPStatus.BAD_REQUEST)
+        except OSError:
+            return self.error_page("暂时无法提交官网学费更新，请稍后重试。", HTTPStatus.SERVICE_UNAVAILABLE)
+        return self.redirect("/revenue/contracts?" + urlencode({**target, "students": "history", "year": year}))
+
     def _school_commission_formal_overview(self, connection, school_id):
         from revenue.school_claim_candidates import SchoolClaimCandidates
 
@@ -29168,7 +29203,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
     def _revenue_school_contract_page(self, intake, *, upload, method="GET"):
         from html import escape
         from revenue.school_commission_overview import SchoolCommissionOverview
-        from revenue.school_contract_pages import render_school_commission_students
+        from revenue.school_contract_pages import render_k12_register, render_school_commission_students
         from revenue.views import render_contract_analysis
 
         pilot = school_commission_authority(self.user, "contracts")
@@ -29267,6 +29302,44 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         connection, intake, int(self.user["id"]),
                         can_view_claims=can_perform_revenue_action(self.user, "contracts/school/register"),
                         formal_candidates=lambda school_id: self._school_commission_formal_overview(connection, school_id),
+                    )
+                if student_view == "history":
+                    from revenue.k12_register import read_annual_register, read_register
+
+                    if method != "GET" or billing_step or target is None or (
+                        target[0] != "school" and authority_school_id is None
+                    ):
+                        return self.error_page("请选择要查询的学校。", HTTPStatus.BAD_REQUEST)
+                    if authority_school_id is not None and overview.assignment.get(authority_school_id) != ("public", target[1]):
+                        return self.error_page("该学校不在此教育局的公校范围内。", HTTPStatus.NOT_FOUND)
+                    school_id = authority_school_id if authority_school_id is not None else target[1]
+                    year, start, end = ((self.query.get(key) or [""])[0] for key in ("year", "from", "to"))
+                    try:
+                        if year and (start or end):
+                            raise ValueError("请选择年度或日期范围。")
+                        today = datetime.now(ZoneInfo("Australia/Melbourne")).date()
+                        if year:
+                            register = read_annual_register(connection, school_id, year=int(year), today=today)
+                        else:
+                            from_date = date.fromisoformat(start) if start else None
+                            to_date = date.fromisoformat(end) if end else None
+                            register = read_register(connection, school_id, today=today, start=from_date, end=to_date)
+                    except ValueError:
+                        return self.error_page("请选择有效的年度或日期范围。", HTTPStatus.BAD_REQUEST)
+                    name = connection.execute("SELECT school_name FROM schools WHERE id=?", (school_id,)).fetchone()[0]
+                    tuition_refresh = None
+                    if year and 2000 <= int(year) <= 2099 and intake.allows(self.user, "reminders"):
+                        from revenue.k12_tuition_requests import latest
+
+                        tuition_refresh = (school_id, self.csrf, latest(STAGING.root, school_id, int(year)))
+                    body = render_k12_register(
+                        target, name, register, overview.model._student_display_name,
+                        school_id=authority_school_id, year=year, start=start, end=end,
+                        tuition_refresh=tuition_refresh,
+                    )
+                    return self.send_html(
+                        page(title, body, self.user, self.csrf, REVENUE_MODULE_KEY, nas.status()),
+                        headers=[("Cache-Control", "private, no-store")], presentation_surface="desktop",
                     )
                 if student_view:
                     if method != "GET" or billing_step or target is None or student_view not in {"all", "claimable"}:
@@ -30981,6 +31054,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         production_preview = (getattr(STAGING, "mode", None) == "production" and not pilot.simulation
                               and pilot.enabled and pilot.stage in {"preview", "invoicing", "settlement"})
         formal_production = production_preview and pilot.stage in {"invoicing", "settlement"}
+        can_send_original = ((rehearsal and payer_mail_mode == "mock")
+                             or (formal_production and school_invoice_payer_mail_live()))
         url = f"{root}/{quote(draft_uid, safe='')}"
         contract_only = self.query.get("contract_only") == ["1"]
 
@@ -31017,7 +31092,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         connection.commit()
                         return self.redirect(url + "?invoice=" + quote(requested, safe=""))
                     if method == "POST" or self.query.get("pdf"):
-                        return self.error_page("合同条款已更新，请返回草稿重新预览。", HTTPStatus.CONFLICT)
+                        return self.error_page("合同条款、学费或申领资料已变更，请返回草稿重新预览。", HTTPStatus.CONFLICT)
                     body = render_workflow(workflow, self.csrf, new_token(), terms=terms, invoice=invoice)
                     return self.send_html(page("重新预览佣金发票草稿", body, self.user, self.csrf,
                                                REVENUE_MODULE_KEY, nas.status()),
@@ -31047,6 +31122,23 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             reminder_direct = (getattr(pilot, "stage", None) == "settlement" and (
                 rehearsal and payer_mail_mode == "mock" or formal_production and school_invoice_payer_mail_live()
             ))
+            if operation == "authority-formal-invoice-mail-preview":
+                if (not can_send_original or workflow.target[0] != "school"
+                        or not isinstance(formal_authority, InstitutionInvoice)):
+                    raise PermissionError("当前环境未开放学校发票投递。")
+                issued = formal_authority.issued_uid()
+                if not issued:
+                    raise ValueError("请先核对并签发学校发票。")
+                from revenue.school_invoice_mail import preview_invoice_mail
+                from revenue.school_invoice_views import render_invoice_mail_preview
+
+                formal_authority.detail(issued)
+                draft = preview_invoice_mail(connection, issued, pilot.simulation)
+                back = url + "?invoice=" + quote(invoice["uid"], safe="")
+                body = render_invoice_mail_preview(draft, self.csrf, new_token(), back)
+                return self.send_html(page("学校发票邮件预览", body, self.user, self.csrf, REVENUE_MODULE_KEY,
+                                           nas.status()), headers=[("Cache-Control", "no-store")],
+                                      presentation_surface="desktop")
             if operation == "authority-formal-reminder-preview":
                 if not reminder_direct or not formal_authority or not formal_authority.issued_uid():
                     raise PermissionError("请选择已签发、可发送催款邮件的发票。")
@@ -31121,9 +31213,28 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     if action == "issue" and self.form.get("reviewed") == "1":
                         if formal_production:
                             formal_authority.payer_mail = school_invoice_payer_mail_live()
+                        if isinstance(formal_authority, InstitutionInvoice) and any(
+                            line.get("commission_year") for line in invoice["lines"]
+                        ):
+                            if self.form.get("send_invoice") == "1":
+                                if not formal_authority.view()["auto_mail"]:
+                                    raise PermissionError("请先核对学校收票邮箱及发信权限。")
+                            else:
+                                formal_authority.payer_mail = False
                         formal_authority.issue(self.form.get("preview_token"))
                     elif not issued:
                         raise ValueError("请先核对并签发隔离测试发票。")
+                    elif action == "invoice-mail-send":
+                        if (not can_send_original or workflow.target[0] != "school"
+                                or not isinstance(formal_authority, InstitutionInvoice)):
+                            raise PermissionError("当前环境未开放学校发票投递。")
+                        if self.form.get("reviewed") != "1":
+                            raise ValueError("请先核对实际收件地址和原版发票附件。")
+                        from revenue.school_invoice_mail import queue_invoice_mail
+
+                        formal_authority.detail(issued)
+                        queue_invoice_mail(repository, issued, int(self.user["id"]), pilot.simulation,
+                                           self.form.get("digest"), key)
                     elif action in {"reminder-send", "reminder-retry"}:
                         if not reminder_direct:
                             raise PermissionError("当前环境未开启学校催款邮件。")
@@ -31211,6 +31322,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         workflow.confirm_student_evidence(self.form, terms, key)
                         if reconciliation:
                             reconciliation.remember_differences()
+                    elif operation == "annual-review":
+                        from revenue.k12_annual import save_review
+                        save_review(workflow, self.form, terms, key)
                     elif operation == "invoice":
                         invoice = workflow.create_invoice_draft(
                             self.form.get("selection"), self.form.get("selection_revision"), terms, key,
@@ -31294,6 +31408,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                                                   "can_issue": rehearsal or formal_production,
                                                   "can_settle": rehearsal or (formal_production and pilot.stage == "settlement"),
                                                   "reminder_direct": reminder_direct,
+                                                  "can_send_original": can_send_original and
+                                                  isinstance(formal_authority, InstitutionInvoice) and
+                                                  workflow.target[0] == "school",
                                                   "reminder_token": new_token(),
                                                   "reminder_mails": reminder_mail_history(connection, formal_authority.issued_uid())}
                                                  if formal_authority else None))
@@ -55051,37 +55168,60 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           <div class="row-actions">{complete_button}{snooze_form}{copy_button}{related_button}{dismiss_button}{cancel_button}</div>
         </article>"""
 
+    def _k12_commission_reminders(self, connection, pilot):
+        intake = school_commission_authority(self.user, "contract-intake")
+        if not intake:
+            return ""
+        from revenue.k12_contract_notices import claim_notices, expiry_notices
+        from revenue.k12_fee_refresh import pending_fee_sources
+        from revenue.school_commission_overview import SchoolCommissionOverview
+        from revenue.school_contract_pages import (
+            confirmed_contracts, render_claim_notices, render_contract_expiry_notices, render_fee_source_notices,
+        )
+
+        bound = {}
+        for school_id, _ in school_configuration_data(connection, pilot, None, "")["schools"]:
+            info = school_configuration_data(connection, pilot, school_id, "")
+            if info["scope"]:
+                bound[school_id] = info
+        schools = confirmed_contracts(connection, intake, int(self.user["id"]), active_schools=bound)
+        today = datetime.now(ZoneInfo("Australia/Melbourne")).date()
+        overview = SchoolCommissionOverview(
+            connection, intake, int(self.user["id"]),
+            can_view_claims=can_perform_revenue_action(self.user, "contracts/school/register"),
+            formal_candidates=lambda school_id: self._school_commission_formal_overview(connection, school_id),
+        )
+        return (render_contract_expiry_notices(expiry_notices(schools, today))
+                + render_claim_notices(claim_notices(schools, overview.read))
+                + render_fee_source_notices(pending_fee_sources(connection, today=today, simulation=pilot.simulation)))
+
     def _school_commission_reminder_center(self):
         if self.request_view_mode()==MOBILE_MODE:
             return ""
         pilot = school_commission_authority(self.user,"read")
-        if pilot is False:
+        if not pilot or not pilot.allows(self.user, "reminders"):
             return ""
         connection = db.connect()
         try:
             owner_id = int(self.user["id"])
             overdue = []
-            for scope in list_school_pilot_scopes(connection,pilot) if pilot else [None]:
-                if scope and not scope.allows(self.user,"read"):
+            for scope in list_school_pilot_scopes(connection,pilot):
+                if not scope.allows(self.user,"read"):
                     continue
                 actions = RevenueUIActions(connection,None,owner_id,self.user["role_name"],school_pilot=scope)
                 issuer = actions._toorak_claims()
                 settlement = actions._toorak_settlement()
-                entities = [scope.entity_id] if scope else [
-                    entity_id for entity_id, _ in issuer.invoice_candidates()["entities"]
-                ]
-                for entity_id in entities:
-                    overdue.extend(
-                        invoice for invoice in invoice_overviews(issuer,settlement,entity_id,issued_by=owner_id)
-                        if invoice["settlement"] and invoice["settlement"]["overdue_days"]
-                    )
+                overdue.extend(
+                    invoice for invoice in invoice_overviews(issuer,settlement,scope.entity_id,issued_by=owner_id)
+                    if invoice["settlement"] and invoice["settlement"]["overdue_days"]
+                )
             intake = school_commission_authority(self.user, "contract-intake")
             if intake:
                 from revenue.institution_invoice import overdue_institution_invoices
 
                 overdue.extend(overdue_institution_invoices(RevenueRepository(connection), intake, owner_id))
             overdue.sort(key=lambda invoice: invoice["settlement"]["due_date"])
-            return render_school_reminder_center(overdue)
+            return self._k12_commission_reminders(connection, pilot) + render_school_reminder_center(overdue)
         finally:
             db._release_connection(connection)
 

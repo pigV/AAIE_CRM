@@ -58,6 +58,8 @@ class CommissionBillingTarget:
         return None
 
     def settings(self):
+        if self.workflow:
+            return self.workflow.invoice_billing_settings()
         payer = self.payer_id()
         if payer:
             return billing_details(self.connection, payer, self.intake.simulation)

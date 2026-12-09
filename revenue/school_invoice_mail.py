@@ -166,6 +166,82 @@ def enqueue_mail(repository, invoice, document, entity_id, actor, *, release=Non
     )
 
 
+def preview_invoice_mail(connection, invoice_uid, simulation):
+    """Preview a manually requested first send of an issued school invoice."""
+    if mail_status(connection, invoice_uid):
+        raise ValueError("这张发票已有邮件记录，请查看发送状态。")
+    invoice = connection.execute(
+        """SELECT i.revenue_entity_id,i.invoice_number,i.gross_cents,d.uid AS document_uid,
+                  d.sha256,e.legal_name,a.after_json
+             FROM revenue_invoices i JOIN revenue_documents d ON d.id=i.document_id
+             JOIN revenue_entities e ON e.id=i.revenue_entity_id
+             JOIN revenue_audit_events a ON a.aggregate_uid=i.uid
+            WHERE i.uid=? AND i.status='issued' AND d.document_kind=?
+              AND a.action=? AND json_extract(a.after_json,'$.simulation')=?
+              AND json_extract(a.after_json,'$.target[0]')='school'
+              AND json_extract(a.after_json,'$.document_uid')=d.uid
+              AND json_extract(a.after_json,'$.sha256')=d.sha256
+            ORDER BY a.id DESC LIMIT 1""",
+        (invoice_uid, FORMAL_INVOICE_KIND, ISSUE_ACTIONS[2], int(simulation)),
+    ).fetchone()
+    if not invoice:
+        raise ValueError("请选择本环境已签发且原版附件可核对的学校佣金发票。")
+    entity = invoice["revenue_entity_id"]
+    settings = mail_settings(connection, entity)
+    mode = "mock" if simulation else "production"
+    if not (settings["verified"] and settings.get("routing") == "payer" and settings.get("transport") == mode):
+        raise ValueError("请先核对付款主体的学校收票邮箱。")
+    recipient = ", ".join(payer_mail_addresses(settings["recipient"], simulation=simulation))
+    cc, bcc = payer_copy_addresses(recipient, settings.get("cc", ""), settings.get("bcc", ""),
+                                   simulation=simulation)
+    issuance = json.loads(invoice["after_json"])
+    event = {
+        "mail_kind": "manual_invoice", "uid": invoice_uid, "entity_id": entity,
+        "invoice_number": invoice["invoice_number"], "gross_cents": invoice["gross_cents"],
+        "payer_name": " ".join(invoice["legal_name"].split()), "recipient": recipient,
+        "cc": ", ".join([FINANCE_COPY_ADDRESS, *cc]), "bcc": ", ".join(bcc),
+        "settings_revision": settings["revision"], "routing": "payer", "transport": mode,
+        "document_uid": invoice["document_uid"], "attachment_sha256": invoice["sha256"],
+        "institution_draft": [issuance["contract_draft_uid"], issuance["draft_uid"]],
+    }
+    event["message"] = _message_fields(event, SENDER)
+    if not payer_invoice_approved(connection, event, simulation):
+        raise ValueError("发票的付款主体或原版附件无法核对。")
+    return {**event, "digest": hashlib.sha256(canonical_json(event).encode()).hexdigest()}
+
+
+def queue_invoice_mail(repository, invoice_uid, actor, simulation, digest, key):
+    if not key or not digest:
+        raise ValueError("请先预览并确认发票邮件。")
+    connection = repository.connection
+    owns_transaction = not connection.in_transaction
+    if owns_transaction:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        existing = mail_status(connection, invoice_uid)
+        if existing:
+            if (existing.get("mail_kind") != "manual_invoice" or existing.get("digest") != digest
+                    or existing["transport"] != ("mock" if simulation else "production")):
+                raise ValueError("这张发票已有邮件记录，请查看发送状态。")
+            result = existing
+        else:
+            draft = preview_invoice_mail(connection, invoice_uid, simulation)
+            if draft["digest"] != digest:
+                raise ValueError("收票邮箱或发票资料已变更，请重新预览。")
+            result = repository.command(
+                idempotency_key=f"manual-invoice-mail:{invoice_uid}:{key}", command_type=QUEUED,
+                aggregate_type="invoice", payload={"invoice_uid": invoice_uid, "digest": digest},
+                actor_user_id=actor, operation=lambda: {**draft, "actor": actor},
+            )
+        if owns_transaction:
+            connection.commit()
+        return result
+    except BaseException:
+        if owns_transaction:
+            connection.rollback()
+        raise
+
+
 def preview_reminder_mail(connection, invoice_uid, simulation):
     from revenue.toorak_settlement import settlement_summary
 
@@ -514,7 +590,9 @@ def _dispatch(repository, root, row, event, *, mock_writable_mount=None):
 
 def _settings_match(connection, event):
     settings = mail_settings(connection, event["entity_id"])
-    return ((settings["enabled"] or event.get("mail_kind") == "reminder") and settings["verified"]
+    confirmed_mail = (event.get("routing") == "payer"
+                      and event.get("mail_kind") in {"reminder", "manual_invoice"})
+    return ((settings["enabled"] or confirmed_mail) and settings["verified"]
             and settings["revision"] == event["settings_revision"]
             and settings.get("delivery_recipient",settings["recipient"]) == event["recipient"]
             and settings.get("transport", "mock") == event.get("transport", "mock")

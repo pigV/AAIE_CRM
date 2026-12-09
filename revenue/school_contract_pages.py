@@ -88,6 +88,9 @@ def _institution_fields(terms):
         ("计佣学费周期", "普通课程首年，短于 12 个月按全程；IEC 另计，最多两学期、20 周"
          if nsw else FEE_PERIODS[terms["period"]]), ("GST", GST_MODES[terms["gst"]]),
         ("申领条件", terms["conditions"]),
+        *((("开学后可申领", f'{terms["commencement_days"]} 天'),) if "commencement_days" in terms else ()),
+        *((("学校注册凭证", "需要" if terms["registration_required"] else "无需"),) if "registration_required" in terms else ()),
+        *((("合同所列收票邮箱", terms["invoice_email"]),) if terms.get("invoice_email") else ()),
         *((("结算方式", "按季度自动付款 · 教育局出具 RCTI"),) if rcti else (
             ("有效发票收件后付款期限", f'{terms["payment_days"]} 天' if terms["payment_days"] is not None else "未约定"),
         )),
@@ -104,6 +107,7 @@ def confirmed_contracts(connection, scope, actor, *, active_schools=None):
         if school["active_contract_rules"] or reviewed:
             schools[("school", key)] = {
                 "name": school["school_name"], "active": school["active_contract_rules"], "confirmed": reviewed,
+                "periods": [(row[2], row[3]) for row in school["active_contract_rules"]],
             }
     confirmed = connection.execute(
         """SELECT a.aggregate_uid,a.after_json FROM revenue_audit_events a
@@ -123,9 +127,46 @@ def confirmed_contracts(connection, scope, actor, *, active_schools=None):
         school = schools.setdefault(workflow.target, {"name": workflow.name, "active": [], "confirmed": []})
         terms = json.loads(payload)
         school["confirmed"].append((workflow.document["uid"], _institution_fields(terms), uid))
+        school.setdefault("periods", []).append((terms["start"], terms["end"]))
         if terms.get("payment_mode") == NSW_CLAIMS_ONLY:
             school.setdefault("nsw_claims", set()).add(uid)
     return schools
+
+
+def render_contract_expiry_notices(rows):
+    if not rows:
+        return ""
+    entries = []
+    for row in rows:
+        status = "已过期，待续约" if row["days"] < 0 else "今天到期" if row["days"] == 0 else f'还有 {row["days"]} 天到期'
+        link = confirmed_url(row["target"])
+        entries.append(f'<li><a href="{escape(link, quote=True)}">{escape(row["school"])}</a>'
+                       f' · {escape(row["expires"])} · {escape(status)}</li>')
+    return f'<section class="panel"><h2>佣金合同到期（{len(entries)}）</h2><ul>{"".join(entries)}</ul></section>'
+
+
+def render_fee_source_notices(rows):
+    if not rows:
+        return ""
+    entries = []
+    for row in rows:
+        status = {
+            "missing_source": "尚无已核实的官网学费来源",
+            "pending_publication": "官网暂未公布或需要核对",
+        }.get(row["status"], "官网获取未成功")
+        entries.append(f'<li>{escape(row["school"])} · {row["year"]} 年 · {status}，请核对手动录入学费</li>')
+    return f'<section class="panel"><h2>学校佣金学费待核对</h2><ul>{"".join(entries)}</ul></section>'
+
+
+def render_claim_notices(rows):
+    if not rows:
+        return ""
+    entries = []
+    for row in rows:
+        link = confirmed_url(row["target"]) + "&students=claimable"
+        entries.append(f'<li><a href="{escape(link, quote=True)}">{escape(row["school"])}</a>'
+                       f' · {row["students"]} 名学生可申领，请审核并开票</li>')
+    return f'<section class="panel"><h2>学校佣金待申领</h2><ul>{"".join(entries)}</ul></section>'
 
 
 def reviewed_nsw_contracts(connection, scope, actor):
@@ -225,6 +266,10 @@ def render_payer_billing_details(action, fields, settings, csrf, token, *, simul
         f'<span id="payer-{field}-error" class="notice error" aria-live="polite" hidden></span></label>'
         for field in ("cc", "bcc")
     )
+    contract_address = settings.get("contract_recipient", "")
+    recipient = settings["recipient"] or contract_address
+    contract_note = (f'<p>合同所列收票邮箱：{escape(contract_address)}。请核对后保存实际收票地址。</p>'
+                     if contract_address else "")
     form = f'''
       <form method="post" action="{escape(action, quote=True)}" class="revenue-action-form">
         {_hidden_security(csrf, token, "payer-billing-details")}{hidden}
@@ -235,11 +280,12 @@ def render_payer_billing_details(action, fields, settings, csrf, token, *, simul
         {address_fields}
         <label>联系电话（选填）<input name="billing_phone" type="tel" maxlength="60"
                value="{escape(settings['phone'], quote=True)}"></label>
+        {contract_note}
         <label>收票邮箱（多个地址用逗号分隔）<input name="recipient" type="text" inputmode="email"
                spellcheck="false" maxlength="2048" required aria-describedby="payer-email-error"
                data-payer-email-pattern="{escape(EMAIL.pattern, quote=True)}"
                data-payer-test-recipient="{escape(REHEARSAL_RECIPIENT.casefold(), quote=True)}"
-               value="{escape(settings["recipient"], quote=True)}">
+               value="{escape(recipient, quote=True)}">
           <span id="payer-email-error" class="notice error" aria-live="polite" hidden></span>
         </label>
         {copy_fields}
@@ -317,6 +363,94 @@ def _contract_list_item(href, name, category, state, *, pending=False, summary=N
     )
 
 
+def _history_link(href):
+    return f'<a href="{escape(href + "&students=history", quote=True)}">历史注册学生</a>'
+
+
+def render_k12_register(target, name, register, display_name, *, school_id=None, year="", start="", end="",
+                        tuition_refresh=None):
+    fields = {TARGET_FIELDS[target[0]]: target[1], "students": "history"}
+    if school_id is not None:
+        fields["authority_school_id"] = school_id
+    hidden = "".join(f'<input type="hidden" name="{key}" value="{escape(str(value), quote=True)}">'
+                     for key, value in fields.items())
+    reset_href = CONFIRMED_ROOT + "?" + urlencode(fields)
+    form = f"""
+        <form method="get" action="{CONFIRMED_ROOT}">
+          {hidden}
+          <label>年度 <input type="number" name="year" min="1" max="9999" value="{escape(year, quote=True)}"></label>
+          <label>开始日期 <input type="date" name="from" value="{escape(start, quote=True)}"></label>
+          <label>结束日期 <input type="date" name="to" value="{escape(end, quote=True)}"></label>
+          <button type="submit">查询</button>
+          <a href="{escape(reset_href, quote=True)}">查看全部</a>
+        </form>"""
+
+    tuition_form = ""
+    if tuition_refresh:
+        selected_school, csrf, result = tuition_refresh
+        status = (result or {}).get("status")
+        messages = {
+            "pending": "已提交更新，等待学费任务处理。",
+            "updated": "已更新 {count} 条官网学费。",
+            "unchanged": "已核对官网，现有学费没有变化。",
+            "pending_publication": "官网未提供可核实的该年度学费，保留现有学费。",
+            "fetch_failed": "暂时无法读取官网，保留现有学费。可以稍后重试。",
+            "missing_source": "该学校、学年暂无可用的官网学费来源，保留现有学费。",
+            "forbidden": "更新请求的授权已失效，请核对佣金提醒账号设置。",
+        }
+        message = messages.get(status, "").format(count=(result or {}).get("changed_count", 0))
+        refresh_href = reset_href + "&" + urlencode({"year": year})
+        if status == "pending":
+            tuition_form = f'<p role="status">{escape(message)} <a href="{escape(refresh_href, quote=True)}">查看更新结果</a></p>'
+        else:
+            note = f'<p role="status">{escape(message)}</p>' if message else ""
+            tuition_form = f"""{note}<form method="post" action="/revenue/contracts/refresh-tuition">
+              <input type="hidden" name="csrf" value="{escape(str(csrf), quote=True)}">
+              <input type="hidden" name="school_id" value="{selected_school}">
+              <input type="hidden" name="year" value="{escape(year, quote=True)}">
+              <button type="submit">更新官网学费</button>
+            </form>"""
+
+    def student_link(sid):
+        href = "/revenue/cases?" + urlencode({"q": sid})
+        return f'<a href="{escape(href, quote=True)}">{escape(display_name(sid))}</a> <span>{escape(sid)}</span>'
+
+    students, pending = [], []
+    for sid, periods in register["registered"].items():
+        details = []
+        for period in periods:
+            status = "在读" if period["status"] == "active" else "已结束在读"
+            dates = f'{period["start"] or "开始日期待核对"} 至 {period["end"] or ("今" if period["status"] == "active" else "结束日期待核对")}'
+            grade = period["year_level"] or "年级待核对"
+            fee_label = ""
+            if fee := period.get("tuition"):
+                fee_label = {
+                    "grade_required": "该年度年级待确认", "missing": "该年度学费待补充",
+                    "conflict": "该年度学费有冲突，待核对",
+                }.get(fee["status"], "")
+                if fee["status"] == "resolved":
+                    source = "官网" if fee["source_type"] == "official_school_website" else "系统录入"
+                    fee_label = f'{_aud_money(fee["cents"])} 年学费（{source}）'
+                fee_label = f" · {escape(fee_label)}"
+            details.append(f'<li>{escape(status)} · {escape(dates)} · 入读年级 {escape(grade)}{fee_label}</li>')
+        students.append(f'<li>{student_link(sid)}<ul>{"".join(details)}</ul></li>')
+    for sid, records in register["unregistered"].items():
+        details = "、".join(" ".join(filter(None, (row["source"], row["date"]))) for row in records)
+        pending.append(f'<li>{student_link(sid)} · {escape(details)}</li>')
+
+    undated = register["undated"]
+    note = f"<p>{undated} 名学生有入读日期待核对。按日期筛选时仅统计日期明确的记录。</p>" if undated else ""
+    back = _authority_register_href(target[1]) if school_id is not None else confirmed_url(target)
+    body = (
+        f'<section class="revenue-panel"><h2>{escape(name)}</h2>{form}{tuition_form}'
+        f'<h3>注册学生 {len(students)} 人</h3>{note}'
+        f'<ul class="revenue-school-student-results">{"".join(students)}</ul>'
+        f'<h3>申请或 Offer 未确认注册 {len(pending)} 人</h3>'
+        f'<ul class="revenue-school-student-results">{"".join(pending)}</ul></section>'
+    )
+    return _page("历史注册学生", body, back_href=back, back_label=f"返回{CONFIRMED_TITLE}")
+
+
 def _school_student_count_links(href, summary):
     count = summary["claimable"]
     claimable = (
@@ -388,7 +522,7 @@ def _authority_school_breakdown(target, state_name, rows, *, include_empty):
         total, claimable = _school_student_count_links(href, school)
         items.append(
             f'<tr role="row"><th scope="row" role="rowheader">{escape(school["name"])}</th>'
-            f'<td role="cell"><div class="revenue-school-student-statistics">{total}</div></td>'
+            f'<td role="cell"><div class="revenue-school-student-statistics">{total}{_history_link(href)}</div></td>'
             f'<td role="cell"><div class="revenue-school-student-statistics">{claimable}</div></td></tr>'
         )
     listing = (
@@ -491,6 +625,8 @@ def render_confirmed_contracts(schools, target=None, *, mail_form="", authority_
     if billing_href:
         label = "返回学校佣金" if mail_form else "学校开票资料"
         content += f'<p><a class="button-link secondary" href="{escape(billing_href, quote=True)}">{label}</a></p>'
+    if target[0] == "school":
+        content += f"<p>{_history_link(confirmed_url(target))}</p>"
     if claim_href:
         content += f'<p><a class="button-link primary" href="{escape(claim_href, quote=True)}">选学生并生成发票草稿</a></p>'
     content += "</div>"

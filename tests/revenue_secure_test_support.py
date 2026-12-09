@@ -22,6 +22,18 @@ def secure_directory(testcase):
         raise RuntimeError('Synthetic directory does not support exact 0700')
     return directory
 
+def managed_secure_directory(testcase):
+    """Give this test's private directory the same configured mount boundary."""
+    directory = secure_directory(testcase)
+    from revenue import secure_storage
+
+    if directory.is_relative_to(secure_storage._DATA_MOUNT):
+        boundary = patch.object(secure_storage, "_PRODUCTION_REVENUE_ROOT", directory)
+        boundary.start()
+        testcase.addCleanup(boundary.stop)
+    return directory
+
+
 def configure_secure_directory(testcase):
     directory = secure_directory(testcase)
     configuration = patch.dict(os.environ, {'REVENUE_SECURE_STORAGE_ROOT': str(directory)})

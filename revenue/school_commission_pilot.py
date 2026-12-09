@@ -29,6 +29,7 @@ class PilotPolicy:
     education_authorities: tuple[str, ...] = ()
     template_library_entity_id: int = 0
     issuer_profile_entity_id: int | None = None
+    reminder_user_id: int | None = None
 
     @property
     def toorak_draft_release(self):
@@ -42,6 +43,8 @@ class PilotPolicy:
     def allows(self, user, stage):
         if not user or user["role_name"] != "Admin" or user["id"] not in self.admin_ids:
             return False
+        if stage == "reminders":
+            return self.enabled and self.reminder_user_id == user["id"]
         if stage == "read":
             return True
         if stage == "setup":
@@ -122,7 +125,7 @@ def read_pilot_policy(root, mode, override=None):
             return closed
         value = json.loads(path.read_text(encoding="utf-8"))
         if (not isinstance(value,dict)
-                or set(value)-{"self_service","contract_intake","education_authorities"}!={"mode","enabled","stage","school_id","entity_id","admin_ids"}
+                or set(value)-{"self_service","contract_intake","education_authorities","reminder_user_id"}!={"mode","enabled","stage","school_id","entity_id","admin_ids"}
                 or type(value.get("self_service",False)) is not bool
                 or type(value.get("contract_intake",False)) is not bool
                 or value["mode"]!=mode or type(value["enabled"]) is not bool
@@ -130,6 +133,9 @@ def read_pilot_policy(root, mode, override=None):
             return closed
         admins = value["admin_ids"]
         if not isinstance(admins,list) or not 1<=len(admins)<=25:
+            return closed
+        assignee = value.get("reminder_user_id")
+        if assignee is not None and (type(assignee) is not int or assignee not in admins):
             return closed
         ids = (value["school_id"],value["entity_id"],*admins)
         if any(type(item) is not int or item<=0 for item in ids) or len(set(admins))!=len(admins):
@@ -143,7 +149,7 @@ def read_pilot_policy(root, mode, override=None):
         return PilotPolicy(value["school_id"],value["entity_id"],tuple(admins),value["enabled"],
                            value["stage"],mode=="rehearsal",value.get("self_service",False),
                            contract_intake=value.get("contract_intake",False),
-                           education_authorities=tuple(sorted(states)))
+                           education_authorities=tuple(sorted(states)), reminder_user_id=assignee)
     except (OSError,ValueError,RuntimeError):
         return closed
 

@@ -122,6 +122,121 @@ class InstitutionInvoiceTests(RevenueDatabaseFixture, unittest.TestCase):
             "SELECT count(*) FROM revenue_outbox_events WHERE event_type='school_invoice_test_mail_queued'"
         ).fetchone()[0])
 
+    def issue_for_manual_mail(self):
+        workflow, terms = self.seed_school()
+        billing = workflow.save_invoice_billing({
+            "billing_name": "TEST School Accounts", "address_line_1": "20 Sample Street",
+            "recipient": "ap@school.example.test", "cc": "finance@school.example.test",
+            "bcc": "archive@school.example.test", "verified": "1",
+            "billing_revision": "", "settings_revision": "",
+        }, "billing")
+        self.assertFalse(billing["enabled"])
+        workflow.confirm_student_evidence({
+            "component": "state-component-123", "tier": "standard", "reference": "TEST enrolment", "eligible": "1",
+        }, terms, "eligible")
+        row, = (item for item in workflow.candidates(terms) if item.get("uid"))
+        draft = workflow.create_invoice_draft([row["uid"]], _digest([row["revision"]]), terms, "draft")
+        formal = InstitutionInvoice(workflow, draft, rehearsal=True, payer_mail=False)
+        folder = self.database_path.parent / "invoices"
+        folder.mkdir(mode=0o700)
+        info = folder.stat()
+        store = InvoicePDFStore(folder, info.st_dev, info.st_ino, b"t"*32)
+        with patch("revenue.authority_formal.configured_invoice_store", return_value=store):
+            invoice = formal.issue(formal.preview_token())
+            original = formal.pdf(invoice["uid"])
+        workflow.db.commit()
+        self.assertIsNone(mail_status(workflow.db, invoice["uid"]))
+        return workflow, invoice, store, original
+
+    def test_manual_send_after_issuance_without_autosend_delivers_original_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import closing
+        import sqlite3
+
+        from revenue.school_invoice_mail import (
+            invoice_mail_history, preview_invoice_mail, queue_invoice_mail, retry_mail,
+        )
+
+        workflow, invoice, store, original = self.issue_for_manual_mail()
+        uid = invoice["uid"]
+        preview = preview_invoice_mail(workflow.db, uid, True)
+        self.assertEqual("ap@school.example.test", preview["recipient"])
+        self.assertEqual("accounts@aaie.com.hk, finance@school.example.test", preview["cc"])
+        self.assertEqual("archive@school.example.test", preview["bcc"])
+        self.assertEqual(invoice["sha256"], preview["attachment_sha256"])
+        self.assertEqual(invoice["number"] + ".pdf", preview["message"]["attachment_name"])
+        self.assertIsNone(mail_status(workflow.db, uid))
+
+        def confirm(key):
+            with closing(sqlite3.connect(self.database_path, timeout=20)) as connection:
+                return queue_invoice_mail(RevenueRepository(connection), uid, 1, True, preview["digest"], key)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            queued = list(workers.map(confirm, ("manual-send", "double-click")))
+        self.assertEqual([uid, uid], [event["uid"] for event in queued])
+        self.assertEqual("pending", mail_status(workflow.db, uid)["status"])
+        self.assertEqual("failed", dispatch_next(workflow.repo, None, lambda _: True)["result"])
+        retry_mail(workflow.repo, uid, invoice["entity_id"], 1, "retry-manual", 1)
+        mailbox = self.database_path.parent
+        mount = Path("/Volumes/Data") if mailbox.is_relative_to("/Volumes/Data") else None
+        with patch("revenue.school_invoice_mail.read_invoice_pdf", side_effect=store.read):
+            self.assertEqual("sent", dispatch_next(workflow.repo, mailbox, lambda _: True,
+                                                  mock_writable_mount=mount)["result"])
+        self.assertEqual(uid, confirm("already-sent")["uid"])
+        self.assertIsNone(dispatch_next(workflow.repo, mailbox, lambda _: True))
+        messages = list((mailbox / "school-invoice-test-mailbox").glob("*.eml"))
+        self.assertEqual(1, len(messages))
+        email = BytesParser(policy=policy.default).parsebytes(messages[0].read_bytes())
+        self.assertEqual("ap@school.example.test", str(email["To"]))
+        self.assertIsNone(email["Bcc"])
+        self.assertEqual(original, next(email.iter_attachments()).get_payload(decode=True))
+        history, _ = invoice_mail_history(workflow.db, [invoice["entity_id"]], True, number=invoice["number"])
+        self.assertEqual(["failed", "sent"], [item["result"] for item in history[0]["attempts"]])
+        self.assertEqual(1, len(history))
+
+    def test_manual_send_rejects_wrong_environment_stale_recipients_and_inactive_payer_binding(self):
+        from revenue.school_invoice_mail import (
+            mail_settings, preview_invoice_mail, queue_invoice_mail, save_mail_settings,
+        )
+
+        workflow, invoice, _, _ = self.issue_for_manual_mail()
+        uid, entity = invoice["uid"], invoice["entity_id"]
+        with self.assertRaises(ValueError):
+            preview_invoice_mail(workflow.db, uid, False)
+        preview = preview_invoice_mail(workflow.db, uid, True)
+        with self.assertRaises(ValueError):
+            queue_invoice_mail(workflow.repo, uid, 1, True, "", "missing-preview")
+        settings = mail_settings(workflow.db, entity)
+        save_mail_settings(workflow.repo, entity, 1, "change-contact", "new@school.example.test",
+                           False, True, settings["revision"], payer_routing=True)
+        with self.assertRaisesRegex(ValueError, "重新预览"):
+            queue_invoice_mail(workflow.repo, uid, 1, True, preview["digest"], "stale-preview")
+        preview = preview_invoice_mail(workflow.db, uid, True)
+        workflow.db.execute(
+            "UPDATE revenue_entity_provider_links SET effective_to='2030-01-01' WHERE revenue_entity_id=?",
+            (entity,),
+        )
+        with self.assertRaises(ValueError):
+            queue_invoice_mail(workflow.repo, uid, 1, True, preview["digest"], "withdrawn-payer")
+        self.assertIsNone(mail_status(workflow.db, uid))
+
+    def test_manual_send_is_cancelled_if_verified_recipients_change_after_queueing(self):
+        from revenue.school_invoice_mail import (
+            mail_settings, preview_invoice_mail, queue_invoice_mail, save_mail_settings,
+        )
+
+        workflow, invoice, _, _ = self.issue_for_manual_mail()
+        uid, entity = invoice["uid"], invoice["entity_id"]
+        preview = preview_invoice_mail(workflow.db, uid, True)
+        queue_invoice_mail(workflow.repo, uid, 1, True, preview["digest"], "manual-send")
+        settings = mail_settings(workflow.db, entity)
+        save_mail_settings(workflow.repo, entity, 1, "change-contact", "new@school.example.test",
+                           False, True, settings["revision"], payer_routing=True)
+        mailbox = self.database_path.parent
+        self.assertEqual("cancelled", dispatch_next(workflow.repo, mailbox, lambda _: True)["result"])
+        self.assertEqual("cancelled", mail_status(workflow.db, uid)["status"])
+        self.assertFalse((mailbox / "school-invoice-test-mailbox").exists())
+
     def test_school_with_shared_template_collects_20_then_80_and_preserves_bcc(self):
         workflow, terms = self.seed_school()
         repo, connection = workflow.repo, workflow.db

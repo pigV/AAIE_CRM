@@ -104,9 +104,10 @@ class DraftInvoice(ToorakSettlement):
                                       (issue_date or _today()) if self.invoice_date_terms else None]).encode()).hexdigest()
 
     def _render(self, number, issue_date, *, invoice_bill_to=None):
+        from revenue.k12_annual import line_description
         draft = self.draft
         totals = {key:draft[key] for key in ("net_cents","gst_cents","gross_cents")}
-        lines = [{**line,"description":" | ".join((line["student_name"],line["student_id"],
+        lines = [{**line,"description":line_description(line, self.payer) or " | ".join((line["student_name"],line["student_id"],
                                                    line.get("school_name") or self.payer,line["academic_period"]))}
                  for line in draft["lines"]]
         due = self.invoice_due_date(issue_date)

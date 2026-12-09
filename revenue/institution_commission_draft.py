@@ -409,11 +409,18 @@ class InstitutionCommissionDraft:
     def invoice_billing_settings(self):
         from revenue.invoice_billing_details import billing_details
 
+        terms = self.terms()
         payer = self._billing_payer()
         if payer:
-            return billing_details(self.db, payer["id"], self.pilot.simulation)
-        return dict(name=self.terms()["payer"], address="", phone="", recipient="", revision="",
-                    settings_revision="", enabled=False, verified=False)
+            settings = billing_details(self.db, payer["id"], self.pilot.simulation)
+        else:
+            settings = dict(name=terms["payer"], address="", phone="", recipient="", revision="",
+                            settings_revision="", enabled=False, verified=False)
+        if self.target[0] == "school":
+            finding = terms.get("findings", {}).get("invoice_email", {}).get("value", "")
+            # The contract suggestion never changes an approved billing recipient.
+            settings["contract_recipient"] = terms.get("invoice_email", finding)
+        return settings
 
     def save_invoice_billing(self, form, key, *, allow_auto_mail=False):
         from revenue.invoice_billing_details import billing_details, save_billing_details
@@ -488,6 +495,17 @@ class InstitutionCommissionDraft:
                   "pdf_sha256": self.document["sha256"], "findings": analysis["fields"]}
         if rcti:
             result["payment_mode"] = vic_rcti.PAYMENT
+        if self.target[0] == "school":
+            if "invoice_email" in form:
+                email = _value(form, "invoice_email")
+                result["invoice_email"] = normalize_value("invoice_email", email) if email else ""
+            days = _value(form, "commencement_days")
+            if days:
+                result["commencement_days"] = int(normalize_value("commencement_days", days))
+            registration = _value(form, "registration_required")
+            if registration:
+                result["registration_required"] = normalize_value("registration_required", registration) == "1"
+
         def operation():
             if discarded_contract_upload(self.db, self.uid):
                 raise ValueError("该合同上传已删除。")
@@ -503,13 +521,13 @@ class InstitutionCommissionDraft:
         from revenue.course_commissions import language_components
         return self._main_components()+language_components(self)
 
-    def _main_components(self):
+    def _main_components(self, *, historical=False):
         from revenue.read_models import RevenueReadModels
 
         model = RevenueReadModels(self.db)
         kind, target_id = self.target
         if kind == "school":
-            rows = model.school_claim_components(target_id)
+            rows = model.school_claim_components(target_id, historical=historical)
             assignment = school_commission_assignment(self.db)
             if target_id in assignment:
                 sector, state = assignment[target_id]
@@ -525,7 +543,7 @@ class InstitutionCommissionDraft:
             return [
                 {**row, "assignment_reason": "请补齐学校公私立分类。"}
                 if not assignment[row["school_id"]][0] else row
-                for row in model.school_claim_components(None, authority_school_ids=school_ids)
+                for row in model.school_claim_components(None, authority_school_ids=school_ids, historical=historical)
             ]
         rows = self.db.execute(
             """SELECT a.id AS application_id,a.course_name,a.course_type,a.submission_channel,
@@ -561,6 +579,54 @@ class InstitutionCommissionDraft:
         )
         return [json.loads(row[0]) for row in rows]
 
+    def invoice_history(self, *, draft_uid=None):
+        """Return this contract's drafts with the state of each linked formal invoice."""
+        drafts = [row for row in self._drafts_for_target()
+                  if row["contract_draft_uid"] == self.uid and (draft_uid is None or row["uid"] == draft_uid)]
+        if not drafts:
+            return []
+
+        from revenue.invoice_templates import FORMAL_INVOICE_KIND
+        from revenue.toorak_settlement import settlement_summary
+
+        if self.target[0] == "authority":
+            links = self.db.execute(
+                """SELECT a.draft_uid,a.terms_revision,i.id,i.uid,i.gross_cents
+                     FROM revenue_authority_invoices a
+                     JOIN revenue_invoices i ON i.id=a.invoice_id
+                     JOIN revenue_documents d ON d.id=i.document_id
+                    WHERE a.contract_draft_uid=? AND a.state_code=?
+                      AND i.status='issued' AND i.document_kind='direct_commission_invoice'
+                      AND i.currency_code='AUD' AND d.document_kind=?""",
+                (self.uid, self.target[1], FORMAL_INVOICE_KIND),
+            )
+        else:
+            links = self.db.execute(
+                """SELECT json_extract(a.after_json,'$.draft_uid'),
+                          json_extract(a.after_json,'$.terms_revision'),i.id,i.uid,i.gross_cents
+                     FROM revenue_audit_events a
+                     JOIN revenue_invoices i ON i.uid=a.aggregate_uid
+                     JOIN revenue_documents d ON d.id=i.document_id
+                    WHERE a.action=? AND json_extract(a.after_json,'$.contract_draft_uid')=?
+                      AND json_extract(a.after_json,'$.simulation')=?
+                      AND i.status='issued' AND i.document_kind='direct_commission_invoice'
+                      AND i.currency_code='AUD' AND d.document_kind=?""",
+                (INVOICE_ISSUED, self.uid, int(self.pilot.simulation), FORMAL_INVOICE_KIND),
+            )
+        issued = {(linked_draft_uid, revision): (invoice_id, invoice_uid, gross_cents)
+                  for linked_draft_uid, revision, invoice_id, invoice_uid, gross_cents in links}
+        history = []
+        for draft in drafts:
+            state = None
+            amount = draft["gross_cents"]
+            if linked := issued.get((draft["uid"], draft["terms_revision"])):
+                invoice_id, invoice_uid, amount = linked
+                line_ids = [line_id for line_id, in self.db.execute(
+                    "SELECT id FROM revenue_invoice_lines WHERE invoice_id=?", (invoice_id,))]
+                state = settlement_summary(self.db, invoice_uid, line_ids, amount, formal=True)["status"]
+            history.append({**draft, "gross_cents": amount, "settlement_status": state})
+        return history
+
     def invoice(self, uid):
         return next((row for row in self._drafts_for_target()
                      if row["uid"] == uid and row["contract_draft_uid"] == self.uid), None)
@@ -587,7 +653,16 @@ class InstitutionCommissionDraft:
         return {**line, **commission_gst_amounts(commission, gst_mode)}
 
     def draft_needs_repreview(self, invoice, terms):
-        return bool(terms and invoice["terms_revision"] != terms["revision"] and not self.invoice_issued(invoice["uid"]))
+        if not terms or self.invoice_issued(invoice["uid"]):
+            return False
+        if invoice["terms_revision"] != terms["revision"]:
+            return True
+        annual = [line for line in invoice["lines"] if line.get("commission_year")]
+        if not annual:
+            return False
+        current = {row["uid"]: row["revision"] for row in self.candidates(terms, excluding_draft=invoice["uid"])
+                   if row.get("uid")}
+        return any(current.get(line["uid"]) != line["revision"] for line in annual)
 
     def repreview_invoice(self, draft_uid, revision, key):
         def operation():
@@ -599,7 +674,7 @@ class InstitutionCommissionDraft:
             for old in invoice["lines"]:
                 choices = [row for row in available if row["component_uid"] == old["component_uid"]]
                 exact = next((row for row in choices if row["academic_period"] == old["academic_period"]), None)
-                if not exact and len(choices) != 1:
+                if not exact and (old.get("commission_year") or len(choices) != 1):
                     raise ValueError("学生学费或申领条件已变更，请先核对学生资料，再重新预览。")
                 lines.append(exact or choices[0])
             if len({line["uid"] for line in lines}) != len(lines):
@@ -734,6 +809,7 @@ class InstitutionCommissionDraft:
 
     def candidates(self, terms, *, excluding_draft=None):
         from revenue.course_commissions import language_candidates
+        from revenue.k12_annual import candidates_for_component, supports
         facts = self._facts(terms)
         if terms.get("payment_mode") == vic_rcti.PAYMENT:
             yield from self._vic_estimates(terms, facts)
@@ -748,9 +824,9 @@ class InstitutionCommissionDraft:
             if start > terms["start"]
         ), default="") if self.target[0] == "authority" else ""
         today = datetime.now(ZoneInfo("Australia/Melbourne")).date().isoformat()
-        for student in self._components():
-            if student.get('course_kind')=='language':
-                continue
+        annual_supported = supports(self, terms)
+        components = self._main_components(historical=True) if annual_supported else self._main_components()
+        for student in components:
             component = student["component_uid"]
             base = {"student_id":student["student_id"],"student_name":student["student_name"],
                     "component_uid":component,"course":student.get("course_name","")}
@@ -759,6 +835,11 @@ class InstitutionCommissionDraft:
             if student.get("assignment_reason"):
                 yield {**base, "reason": student["assignment_reason"]}
                 continue
+            if annual_supported:
+                annual = candidates_for_component(self, terms, student, base, drafts, excluding_draft=excluding_draft)
+                if annual is not None:
+                    yield from annual
+                    continue
             if self.target[0] == "provider" and (
                 not student["accepted"] or student["component_status"] != "active"
                 or student["submission_channel"] != "Direct"
@@ -908,6 +989,7 @@ class InstitutionCommissionDraft:
         from revenue.invoice_templates import _bill_to_layout, _version, default_layout, invoice_layout_selection, invoice_template_context
         from revenue.invoice_billing_details import bill_to_fields
         from revenue.pdf import render_configured_commission_invoice
+        from revenue.k12_annual import line_description
 
         data = {
             "bill_to":invoice["payer"],"document_number":"DRAFT",
@@ -916,7 +998,7 @@ class InstitutionCommissionDraft:
             "gst_mode":invoice.get("gst_mode") or (self.terms() or {}).get("gst"),
             "payment_terms":f'Within {invoice["payment_days"]} days of receipt of a valid invoice',
             **{field:invoice[field] for field in ("net_cents","gst_cents","gross_cents")},
-            "lines":[{"description":" | ".join(filter(None, (
+            "lines":[{"description":line_description(row, invoice["payer"]) or " | ".join(filter(None, (
                          row["student_name"], row["student_id"], row.get("school_name"), row.get('course'), row["academic_period"],
                      ))),
                       **{field:row[field] for field in ("net_cents","gst_cents","gross_cents")}}

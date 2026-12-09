@@ -560,6 +560,27 @@ def render_school_reminder_preview(invoice, draft, csrf, token, *, simulation):
       </section>"""
 
 
+def render_invoice_mail_preview(draft, csrf, token, back):
+    message = draft["message"]
+    title = "TEST ONLY · 学校发票邮件预览" if draft["transport"] == "mock" else "学校发票邮件预览"
+    attachment = back + "&pdf=formal"
+    return f"""<section class="revenue-panel">
+      <h1>{title}</h1>
+      <p>发票 {escape(draft["invoice_number"])} · {_aud_money(draft["gross_cents"])}</p>
+      <p>收件人 {escape(draft["recipient"])} · 抄送 {escape(draft["cc"] or "—")}</p>
+      <p>密送 {escape(draft["bcc"] or "—")}</p>
+      <p>主题 {escape(message["subject"])}</p><pre>{escape(message["body"])}</pre>
+      <p>附件 <a href="{escape(attachment, quote=True)}">{escape(message["attachment_name"])}</a></p>
+      <form method="post" action="{escape(back, quote=True)}">
+        {_hidden_security(csrf,token,"invoice-mail-send")}
+        {_hidden("operation","authority-formal-invoice-mail-send")}{_hidden("digest",draft["digest"])}
+        <label><input type="checkbox" name="reviewed" value="1" required>已核对收件地址和签发原件</label>
+        <button type="submit">确认投递</button>
+      </form>
+      <a href="{escape(back, quote=True)}">返回发票</a>
+    </section>"""
+
+
 def render_queued_reminder_preview(draft, csrf, token, send_action, back_href, *, operation="", attachment_href=None):
     message = draft["message"]
     document = quote(draft["document_uid"], safe="")

@@ -4,7 +4,7 @@ from revenue.institution_commission_draft_views import render_workflow
 
 class FinanceLayoutTests(TestCase):
     def test_standard_review_keeps_form_and_source_side_by_side(self):
-        workflow=SimpleNamespace(uid='draft',name='Synthetic School',document={'uid':'owned-doc'})
+        workflow=SimpleNamespace(uid='draft',name='Synthetic School',document={'uid':'owned-doc'},target=('school', 1))
         html=render_workflow(workflow,'csrf','token',analysis={'profile':'standard','status':'read','fields':{}},contract_only=True,form={'school_name':'Unsaved correction'})
         self.assertIn('finance-contract-review',html)
         self.assertLess(html.index('upload-review-file-meta'),html.index('data-review-preview-root'))

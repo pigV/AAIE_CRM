@@ -7,7 +7,7 @@ import unittest
 from pypdf import PdfWriter
 
 from revenue.ui_actions import RevenueUIActions
-from tests.revenue_secure_test_support import secure_directory
+from tests.revenue_secure_test_support import managed_secure_directory
 from tests.revenue_test_support import RevenueDatabaseFixture
 
 
@@ -18,7 +18,7 @@ class ToorakContractTests(RevenueDatabaseFixture, unittest.TestCase):
         self.c.execute("ALTER TABLE schools ADD COLUMN school_name TEXT")
         self.c.execute("ALTER TABLE schools ADD COLUMN deleted_at TEXT")
         self.c.execute("UPDATE schools SET school_name='Toorak College' WHERE id=10")
-        self.actions = RevenueUIActions(self.c, secure_directory(self), 1, "Admin")
+        self.actions = RevenueUIActions(self.c, managed_secure_directory(self), 1, "Admin")
         stream = BytesIO()
         writer = PdfWriter()
         writer.add_blank_page(width=200, height=200)

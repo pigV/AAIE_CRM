@@ -146,6 +146,33 @@ class SchoolStudentOverviewTests(unittest.TestCase):
             self.assertEqual((denied["students"], denied["claimable"], denied["rows"]), (1, None, []))
             workflow.assert_not_called()
 
+    def test_authority_includes_claimable_history_at_the_assigned_school(self):
+        self.connection.executescript("""
+            ALTER TABLE schools ADD COLUMN school_name TEXT;
+            UPDATE schools SET school_name='Current Public School' WHERE id=3;
+            INSERT INTO schools VALUES(4,'NSW','Government','Former Public School');
+            INSERT INTO student_school_enrolments VALUES('QA-05',4,'ended','historical','2026-02-01');
+        """)
+        target = ("authority", "NSW")
+        contract = {**self.school, "confirmed": [("document", [], "nsw-annual-terms")]}
+        overview = SchoolCommissionOverview(self.connection, self.intake, 1, can_view_claims=True)
+        annual = {"student_id": "QA-05", "school_id": 4, "component_uid": "annual-component",
+                  "uid": "annual-component:annual_2026", "annual_review": True,
+                  "academic_period": "annual_2026", "gross_cents": 25000}
+        with patch("revenue.school_commission_overview.InstitutionCommissionDraft") as workflow:
+            workflow.return_value.terms.return_value = {"period": "each_year"}
+            workflow.return_value.candidates.return_value = [
+                annual, annual, {**annual, "student_id": "QA-06", "school_id": 2},
+            ]
+            rows = overview.authority_schools(target, contract)
+            self.assertEqual([(r["id"], r["students"], r["claimable"]) for r in rows], [(3, 1, 0), (4, 0, 1)])
+            claims = overview.read(target, contract, view="claimable", authority_school_id=4)
+            student, = claims["rows"]
+            self.assertEqual(student["id"], "QA-05")
+            self.assertEqual(len(student["projects"]), 1)
+            self.assertEqual(overview.read(target, contract)["claimable"], 1)
+            self.assertEqual(overview.read(target, contract, view="claimable", authority_school_id=3)["rows"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

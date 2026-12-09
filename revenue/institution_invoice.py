@@ -101,7 +101,8 @@ class InstitutionInvoice(DraftInvoice):
 
         view = super().view()
         details = billing_details(self.connection, self.entity_id, self.simulation)
-        view.update(school=True, recipient=details["recipient"], cc=details["cc"], bcc=details["bcc"],
+        view.update(school=True, annual=any(line.get("commission_year") for line in self.draft["lines"]),
+                    recipient=details["recipient"], cc=details["cc"], bcc=details["bcc"],
                     verified=details["verified"], auto_mail=details["enabled"] and self.payer_mail)
         if invoice := view["detail"]:
             invoice["legal_name"] = self.payer

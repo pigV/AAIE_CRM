@@ -11,6 +11,14 @@ from revenue.school_contract_extract import NSW_SCHEDULE_PROFILE
 
 ROOT = "/revenue/institution-commission-drafts"
 
+INVOICE_STATUS_LABELS = {
+    None: "草稿",
+    "unpaid": "已签发",
+    "partial": "部分到账",
+    "awaiting_reconciliation": "已付清",
+    "reconciled": "已付清",
+}
+
 
 def _hidden(name, value):
     return f'<input type="hidden" name="{name}" value="{escape(str(value),quote=True)}">'
@@ -129,19 +137,25 @@ def _formal_authority_panel(formal, action, csrf):
                 return header + preview + "<p>请先保存开票资料并核对学校收票邮箱。</p>"
         button = "确认签发测试 COM 发票" if simulation else "确认签发 COM 发票"
         if school and formal["auto_mail"]:
-            button += "并发送"
+            if formal.get("annual"):
+                reviewed += '<label><input type="checkbox" name="send_invoice" value="1">签发后发送到上方已核对邮箱</label>'
+            else:
+                button += "并发送"
         return header + preview + (controls(
             "issue", button, _hidden("preview_token",formal["preview_token"])+reviewed,
         ) if formal.get("can_issue", simulation) else "")
     summary = detail["settlement"]
-    status = {"unpaid":"未到账","partial":"部分到账","awaiting_reconciliation":"待核销","reconciled":"已核销"}
+    status = {"unpaid":"未到账","partial":"部分到账","awaiting_reconciliation":"已付清 · 待核销","reconciled":"已付清 · 已核销"}
     html = (f'{header}<p>{escape(detail["invoice_number"])} · {status[summary["status"]]} · '
             f'应收 {_aud(detail["gross_cents"])} · '
             f'已收 {_aud(summary["received_cents"])} · 未收 {_aud(summary["outstanding_cents"])}</p>'
             f'<p><a href="{action}&amp;pdf=formal" target="_blank" rel="noopener">查看签发原版 PDF</a></p>')
     mail = formal["mail"]
     if not mail:
-        html += "<p>未安排发信，请核对签发时的收票邮箱和发信设置。</p>"
+        if formal.get("can_send_original") and formal.get("verified"):
+            html += controls("invoice-mail-preview", "预览发票邮件")
+        else:
+            html += "<p>未安排发信，请核对学校收票邮箱和发信设置。</p>"
     else:
         from revenue.school_invoice_views import render_school_mail_status
         html += render_school_mail_status(detail["uid"], mail, csrf, "", False,
@@ -179,6 +193,8 @@ def _formal_authority_panel(formal, action, csrf):
         return f' · <a href="{link}" target="_blank" rel="noopener">查看凭证</a>'
 
     html += f'<p>学校收件 {escape(delivery["received_on"])}{evidence(delivery["document_uid"])}</p>'
+    if summary["fully_received_on"]:
+        html += f'<p>付清日期 {escape(summary["fully_received_on"])}</p>'
     for row in summary["payments"]:
         html += (f'<p>{escape(row["received_date"])} · {escape(row["external_reference"])} · '
                  f'{_aud(row["invoice_cents"])} · 明细 {escape(row["invoice_line_uid"][-8:])}'
@@ -316,7 +332,7 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
     base = _hidden("csrf",csrf)
     security = lambda suffix: base + _hidden("idempotency_key",f"institution-commission:{token}:{suffix}")
     nsw_claims = (terms or {}).get("payment_mode") == NSW_CLAIMS_ONLY
-    title = "NSW 学生与预计佣金" if nsw_claims else "核对佣金合同" if contract_only else "佣金合同与发票草稿"
+    title = "NSW 学生与预计佣金" if nsw_claims else "核对佣金合同" if contract_only else "佣金合同与发票"
     back_href = "/revenue/contracts/upload-school" if contract_only else "/revenue/contracts"
     back_label = "返回上传页" if contract_only else "返回学校佣金合同"
     header = (f'<section class="revenue-panel"><h2>{escape(workflow.name)} · {title}</h2>'
@@ -326,14 +342,23 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
     if invoice:
         if workflow.draft_needs_repreview(invoice, terms):
             action = f'{url}?invoice={quote(invoice["uid"], safe="")}'
-            return (header + '<p role="status">合同条款已更新，请重新预览此草稿。</p>'
+            return (header + '<h3>发票状态：草稿</h3><p role="status">合同条款、学费或申领资料已变化，请重新预览此草稿。</p>'
                     + f'<form method="post" action="{action}">{security("invoice-repreview")}'
                     + _hidden("operation", "invoice-repreview") + _hidden("terms_revision", terms["revision"])
-                    + '<button type="submit">按最新条款重新预览</button></form></section>')
+                    + '<button type="submit">按最新资料重新预览</button></form></section>')
         lines = "".join(
-            f'<li>{escape(row["student_name"])}{_student_school(row)} · {escape(row["academic_period"])} · {_aud(row["gross_cents"])}</li>'
+            f'<li>{escape(row["student_name"])}{_student_school(row)}'
+            f' · {escape(str(row.get("commission_year") or row["academic_period"]))}'
+            f'{" · " + escape(row["grade"]) if row.get("grade") else ""} · {_aud(row["gross_cents"])}</li>'
             for row in invoice["lines"]
         )
+        detail = (formal_authority or {}).get("detail")
+        if detail:
+            settlement_status = detail["settlement"]["status"]
+        else:
+            saved, = workflow.invoice_history(draft_uid=invoice["uid"])
+            settlement_status = saved["settlement_status"]
+        invoice_status = INVOICE_STATUS_LABELS[settlement_status]
         gst_control = ""
         if workflow.target[0] in {"school", "provider"}:
             mode = invoice.get("gst_mode", terms["gst"])
@@ -347,10 +372,12 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
                     '<button type="submit">更新 GST 并重新预览</button></form>'
                 )
             gst_control += f'<p>GST 方式：{GST_MODES[mode]} · 未税 {_aud(invoice["net_cents"])} · GST {_aud(invoice["gst_cents"])}</p>'
-        return (header + f'<h3>发票草稿已生成</h3><p>付款主体 {escape(invoice["payer"])}</p><ul>{lines}</ul>'
-                + gst_control + f'<p>含税合计 {_aud(invoice["gross_cents"])}</p>'
-                f'<p><a href="{url}?invoice={quote(invoice["uid"],safe="")}&amp;pdf=1&amp;view=html">'
-                '预览发票草稿 PDF</a></p>'
+        draft_preview = ""
+        if settlement_status is None:
+            draft_preview = (f'<p><a href="{url}?invoice={quote(invoice["uid"],safe="")}&amp;pdf=1&amp;view=html">'
+                             '预览发票草稿 PDF</a></p>')
+        return (header + f'<h3>发票状态：{invoice_status}</h3><p>付款主体 {escape(invoice["payer"])}</p><ul>{lines}</ul>'
+                + gst_control + f'<p>含税合计 {_aud(invoice["gross_cents"])}</p>' + draft_preview
                 + _settlement_panel(invoice, settlement, f'{url}?invoice={quote(invoice["uid"], safe="")}', csrf)
                 + _formal_authority_panel(formal_authority, f'{url}?invoice={quote(invoice["uid"], safe="")}', csrf)
                 + '</section>')
@@ -364,6 +391,8 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
             "school_name":"合同付款主体", "start":"合同生效日", "end":"合同到期日",
             "conditions":"申领条件", "payment_days":"收到有效发票后付款天数",
             "gst":"GST", "tuition_period":"计佣学费周期",
+            "invoice_email":"合同所列收票邮箱", "commencement_days":"开学后满几天可申领",
+            "registration_required":"是否需要学校注册凭证",
             **{name:label+"佣金（%）" for name,label in TIER_LABELS.items()},
         }
         fields = analysis["fields"]
@@ -374,6 +403,8 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
             names += ["standard", "english_bonus", "payment_mode", "conditions"]
         else:
             names += ["payment_days", "conditions"]
+            if workflow.target[0] == "school":
+                names += ["invoice_email", "commencement_days", "registration_required"]
             names += [key for key in TIER_LABELS if (key == "standard") == (analysis["profile"] == "standard")]
         rows = []
         for name in names:
@@ -385,6 +416,12 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
                 control = f'<p>{escape(value)}</p>'
             elif name in {"gst","tuition_period"}:
                 control = f'<select name="{name}" required>{_options(GST_MODES if name=="gst" else FEE_PERIODS,value)}</select>'
+            elif name == "registration_required":
+                control = f'<select name="{name}">{_options({"1": "需要", "0": "无需"}, value)}</select>'
+            elif name == "commencement_days":
+                control = f'<input type="number" name="{name}" min="0" max="365" value="{escape(value, quote=True)}" placeholder="待确认">'
+            elif name == "invoice_email":
+                control = f'<input type="email" name="{name}" maxlength="254" value="{escape(value, quote=True)}" placeholder="待确认">'
             elif name == "conditions":
                 control = f'<textarea name="{name}" rows="5" maxlength="6000" required>{escape(value)}</textarea>'
             else:
@@ -423,10 +460,14 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
         student = escape(name if name and name != "姓名待关联" else row["student_id"]) + _student_school(row)
         if row.get("uid"):
             items.append(f'<label><input type="checkbox" name="selection" value="{escape(row["uid"],quote=True)}">'
-                         f'{student} · {escape(row["academic_period"])} · {_aud(row["gross_cents"])}</label>')
+                         f'{student} · {escape(str(row.get("commission_year") or row["academic_period"]))}'
+                         f'{" · " + escape(row["grade"]) if row.get("grade") else ""}'
+                         f' · {_aud(row["gross_cents"])}</label>')
             continue
         evidence_form = ""
-        if row.get('needs_evidence') and row.get('course_kind')=='language':
+        if row.get("annual_review"):
+            evidence_form = _annual_review_form(row, terms, url, security)
+        elif row.get('needs_evidence') and row.get('course_kind')=='language':
             evidence_form=_language_evidence_form(row,terms,url,security)
         elif row.get("needs_evidence"):
             tiers = {key:TIER_LABELS[key] for key in terms["rates"]}
@@ -450,12 +491,39 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
            <button class="primary" type="submit">生成发票草稿</button></form>'''
     else:
         selectable = "<p>暂无可勾选的学生。</p>" if candidates else "<p>CRM 暂无与该机构关联的学生入学资料。</p>"
-    history = "".join(f'<li><a href="{url}?invoice={quote(row["uid"],safe="")}">{escape(row["created_on"])} · {_aud(row["gross_cents"])} · 发票草稿</a></li>'
-                      for row in workflow._drafts_for_target() if row["contract_draft_uid"]==workflow.uid)
+    history = "".join(
+        f'<li><a href="{url}?invoice={quote(row["uid"],safe="")}">{escape(row["created_on"])} · '
+        f'{_aud(row["gross_cents"])} · {INVOICE_STATUS_LABELS[row["settlement_status"]]}</a></li>'
+        for row in workflow.invoice_history()
+    )
     return (header + f'<h3>合同条款已确认</h3><p>{escape(terms["start"])} 至 {escape(terms["end"])} · '
             f'{FEE_PERIODS[terms["period"]]} · {GST_MODES[terms["gst"]]}</p><h3>可申领学生</h3>{selectable}'
-            f'<h3>待补资料或已开草稿</h3><ul>{"".join(blockers)}</ul><h3>已生成的发票草稿</h3><ul>{history}</ul></section>')
+            f'<h3>待补资料或已开草稿</h3><ul>{"".join(blockers)}</ul><h3>发票记录</h3><ul>{history}</ul></section>')
 
+
+
+def _annual_review_form(row, terms, url, security):
+    tiers = {key: TIER_LABELS[key] for key in terms["rates"]}
+    grades = {grade: grade for grade in ("Prep / Foundation", *(f"Year {level}" for level in range(1, 13)))}
+    registration = ('<label>已核对的学校注册凭证编号或来源<input name="registration_reference" maxlength="240" required></label>'
+                    if terms.get("registration_required") else "")
+    return f"""<details><summary>核对年度申领</summary><p>{escape(terms["conditions"])}</p>
+      <form action="{url}" method="post" class="revenue-action-form">
+        {security("annual-review:" + row["component_uid"])}{_hidden("operation","annual-review")}
+        {_hidden("component",row["component_uid"])}{_hidden("terms_revision",terms["revision"])}
+        <label>适用合同的年度在读日期<input name="annual_day" type="date" required></label>
+        <label>已确认年级<select name="grade" required><option value="">请选择</option>{_options(grades, row.get("grade",""))}</select></label>
+        <label>计佣档位<select name="tier" required>{_options(tiers,"standard")}</select></label>
+        <label>计佣学费占全年的比例（%）<input name="portion" type="number" min="0.01" max="100" step="0.01" required></label>
+        <label>该年度申领记录<select name="history"><option value="">待核对或本年度</option>
+          <option value="unclaimed">已核对，未申领</option><option value="claimed">已申领</option>
+          <option value="paid">已收款</option></select></label>
+        <label>在读、申领及历史核对凭证编号或来源<input name="reference" maxlength="240" required></label>
+        {registration}
+        <label><input type="checkbox" name="eligible" value="1" required>已核对年级、计佣比例和合同申领条件</label>
+        <label><input type="checkbox" name="contract_reviewed" value="1">如合同日期重叠，已核对本份合同适用</label>
+        <button type="submit">保存年度核对</button>
+      </form></details>"""
 
 
 def _nsw_estimate_panel(rows, terms, url, security):

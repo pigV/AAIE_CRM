@@ -21,9 +21,14 @@ class SchoolCommissionOverview:
         self.formal_candidates = formal_candidates
         self.assignment = school_commission_assignment(connection)
 
-    def _authority_school_ids(self, state):
+    def _school_ids(self, target):
+        kind, key = target
+        if kind == "school":
+            return [key]
+        if kind != "authority":
+            return []
         return [school_id for school_id, assignment in self.assignment.items()
-                if assignment == ("public", state)]
+                if assignment == ("public", key)]
 
     def _memberships(self, target, *, authority_school_id=None):
         kind, key = target
@@ -42,9 +47,7 @@ class SchoolCommissionOverview:
                       AND {visible}
                     ORDER BY c.student_id,c.id DESC""", (key,),
             ).fetchall()
-        school_ids = [key] if kind == "school" else self._authority_school_ids(key)
-        if authority_school_id is not None:
-            school_ids = [authority_school_id]
+        school_ids = [authority_school_id] if authority_school_id is not None else self._school_ids(target)
         if not school_ids:
             return []
         placeholders = ",".join("?" for _ in school_ids)
@@ -100,7 +103,7 @@ class SchoolCommissionOverview:
         return ("" if available else "暂未开放申领"), candidates
 
     def authority_schools(self, target, contract, *, include_empty=False):
-        school_ids = self._authority_school_ids(target[1])
+        school_ids = self._school_ids(target)
         if not school_ids:
             return []
         members = defaultdict(set)
@@ -110,7 +113,8 @@ class SchoolCommissionOverview:
         eligible = defaultdict(set)
         for row in candidates:
             school_id = row.get("school_id")
-            if row.get("uid") and row["student_id"] in members.get(school_id, ()):
+            if row.get("uid") and (row["student_id"] in members.get(school_id, ())
+                                   or (row.get("annual_review") and school_id in school_ids)):
                 eligible[school_id].add(row["student_id"])
         placeholders = ",".join("?" for _ in school_ids)
         schools = self.connection.execute(
@@ -119,7 +123,7 @@ class SchoolCommissionOverview:
         rows = [
             {"id": sid, "name": name, "students": len(members[sid]),
              "claimable": None if status else len(eligible[sid]), "status": status}
-            for sid, name in schools if include_empty or sid in members
+            for sid, name in schools if include_empty or sid in members or sid in eligible
         ]
         return sorted(rows, key=lambda row: (not row["students"], row["name"].casefold(), row["id"]))
 
@@ -132,13 +136,17 @@ class SchoolCommissionOverview:
         for row in self._memberships(target, authority_school_id=authority_school_id):
             members[row["student_id"]].append(row)
         status, candidates = self._candidates(target, school)
+        annual_school_ids = set(self._school_ids(target))
         projects = defaultdict(dict)
         blocked = defaultdict(list)
         for row in candidates:
             sid = row["student_id"]
-            if sid not in members or (
-                authority_school_id is not None and row.get("school_id") != authority_school_id
-            ):
+            school_id = row.get("school_id")
+            if authority_school_id is not None and school_id != authority_school_id:
+                continue
+            # A confirmed annual claim can outlast the student's current school membership.
+            if sid not in members and not (row.get("uid") and row.get("annual_review")
+                                           and school_id in annual_school_ids):
                 continue
             if row.get("uid"):
                 period = row.get("academic_period")
@@ -155,9 +163,8 @@ class SchoolCommissionOverview:
                 "SELECT school_name FROM schools WHERE id=?", (authority_school_id,),
             ).fetchone()[0]
         rows = []
-        for sid, memberships in members.items():
-            if view == "claimable" and sid not in projects:
-                continue
+        for sid in sorted(projects) if view == "claimable" else members:
+            memberships = members.get(sid, ())
             sources = dict.fromkeys(row["source"] for row in memberships)
             intakes = {}
             for row in memberships:
@@ -169,7 +176,7 @@ class SchoolCommissionOverview:
             rows.append({
                 "id": sid, "name": self.model._student_display_name(sid),
                 "href": "/revenue/cases?" + urlencode({"q": sid}),
-                "sources": "、".join(sources), "intake": " · ".join(intakes),
+                "sources": "、".join(sources) or "历史在读", "intake": " · ".join(intakes),
                 "projects": list(projects.get(sid, {}).values()), "reasons": blocked.get(sid, []),
             })
         return {**result, "rows": rows}

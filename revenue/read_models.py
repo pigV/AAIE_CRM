@@ -2326,7 +2326,7 @@ class RevenueReadModels:
             "href": case_url(uid, self.case_surface),
         }
 
-    def school_claim_components(self, school_id, component_uids=None, *, authority_school_ids=None):
+    def school_claim_components(self, school_id, component_uids=None, *, authority_school_ids=None, historical=False):
         """Use the accepted school and the same current Student visibility as Revenue."""
         if not {"school_id", "student_id", "acceptance_status"} <= self._columns("cycle_final_acceptances"):
             return []
@@ -2344,6 +2344,14 @@ class RevenueReadModels:
         if component_uids is not None:
             selected = " AND ec.uid IN (" + ",".join("?" for _ in component_uids) + ")"
             params.extend(component_uids)
+        status = "a.acceptance_status='active' AND ec.status='active'"
+        historical_columns = {"status", "enrolment_role", "student_id", "school_id", "application_cycle_id"}
+        if historical and historical_columns <= self._columns("student_school_enrolments"):
+            status += """ OR (ec.status IN ('active','completed') AND EXISTS(
+                SELECT 1 FROM student_school_enrolments e WHERE e.school_id=a.school_id
+                  AND e.student_id=a.student_id AND e.status='ended'
+                  AND (e.id=ec.school_enrolment_id OR e.application_cycle_id=c.application_cycle_id)
+            ))"""
         rows = self.connection.execute(
             f"""SELECT ec.id AS component_id, ec.uid AS component_uid, c.id AS case_id,
                        c.uid AS case_uid, c.student_id{school_fields}
@@ -2351,9 +2359,9 @@ class RevenueReadModels:
                  JOIN revenue_commercial_cases c ON c.id=ec.commercial_case_id
                  JOIN cycle_final_acceptances a ON a.id=ec.final_acceptance_id
                  {school_join}
-                WHERE {school_filter} AND a.acceptance_status='active'
+                WHERE {school_filter} AND ({status})
                   AND a.application_cycle_id=c.application_cycle_id AND a.student_id=c.student_id
-                  AND ec.component_kind='school' AND ec.status='active' AND """
+                  AND ec.component_kind='school' AND """
             + self.visibility.case_predicate("c") + selected + " ORDER BY c.student_id, ec.id",
             params,
         )

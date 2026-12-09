@@ -45,6 +45,24 @@ class SchoolCommissionPilotTests(unittest.TestCase):
         self.assertTrue(policy.allows(self.admin,"read"))
         self.assertFalse(policy.allows(self.admin,"contracts"))
 
+    def test_configured_reminder_owner_does_not_inherit_other_admins(self):
+        other_admin = {"id": 2, "role_name": "Admin"}
+        for changes, expected in (
+            ({}, (False, False)),
+            ({"reminder_user_id": 1}, (True, False)),
+            ({"reminder_user_id": 2}, (False, True)),
+            ({"reminder_user_id": True}, (False, False)),
+            ({"reminder_user_id": 99}, (False, False)),
+            ({"reminder_user_id": 1, "enabled": False}, (False, False)),
+        ):
+            with self.subTest(changes=changes):
+                self.path.write_text(json.dumps({**self.data, **changes}))
+                policy = self.read()
+                self.assertEqual(
+                    tuple(policy.allows(user, "reminders") for user in (self.admin, other_admin)),
+                    expected,
+                )
+
     def test_rehearsal_override_cannot_escape_config_root(self):
         outside = self.root / "outside.json"
         outside.write_text(json.dumps(self.data))
