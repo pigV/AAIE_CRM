@@ -40,6 +40,13 @@ def archive_block_reason(conn, case):
                            (case['id'],)).fetchone()
         if row and str(row[0] or '').strip().lower() in _FINAL_RESULTS:
             return '该案件已有签证结果，不能直接删除。'
+    # Staff-confirmed active outcome files can be authoritative before legacy
+    # case fields catch up. Read saved ownership/classification, never file/OCR.
+    if 'visa_case_documents' in tables:
+        from visa_document_lifecycle import active_documents
+        if any(doc['authority_category'] in {'grant_letter', 'refusal_letter', 'withdrawal_confirmation'}
+               for doc in active_documents(conn, case['id'])):
+            return '该案件已有工作人员确认的签证结果材料，不能直接删除。'
     return ''
 
 

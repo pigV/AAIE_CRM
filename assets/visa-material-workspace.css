@@ -164,3 +164,13 @@
   border-color: #98b9ed;
   color: #174a94;
 }
+/* This action must keep its blue surface inside the current case theme. */
+.ui-premium-v2 .visa-management-page.visa-case-scheme-c.visa-case-figma .visa-result-materials a.secondary.button-link.visa-smart-batch {
+  background: #e7f0ff;
+  border-color: #98b9ed;
+  color: #174a94;
+}
+.ui-premium-v2 .visa-management-page.visa-case-scheme-c.visa-case-figma .visa-result-materials a.secondary.button-link.visa-smart-batch:hover {
+  background: #d7e7ff;
+  border-color: #5d8dd4;
+}

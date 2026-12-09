@@ -2,6 +2,56 @@
 from html import escape
 
 
+def visa_overview_sort(query):
+    key = (query.get('sort') or ['recent'])[0]
+    if key not in {'student', 'expiry', 'recent'}:
+        key = 'recent'
+    order = (query.get('order') or [''])[0]
+    if order not in {'asc', 'desc'}:
+        order = 'desc' if key == 'recent' else 'asc'
+    return key, order
+
+
+def sort_visa_overview(rows, query):
+    """Sort displayed facts before limiting; missing values stay last both ways."""
+    from datetime import datetime, timezone
+    key, order = visa_overview_sort(query)
+    def value(row):
+        if key == 'student':
+            name = ' '.join(str(row.get(k) or '').strip() for k in
+                            ('passport_first_name', 'passport_last_name')).strip()
+            return (name or str(row.get('applicant_name') or row.get('student_id') or '')).casefold()
+        raw = str((row.get('expiry_date') if key == 'expiry' else
+                   row.get('updated_at') or row.get('created_at')) or '').strip()
+        if not raw:
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw[:10] if key == 'expiry' else raw)
+            return parsed.replace(tzinfo=timezone.utc).timestamp() if parsed.tzinfo is None else parsed.timestamp()
+        except ValueError:
+            return None
+    # A deterministic Case tie-breaker prevents rows jumping between refreshes.
+    pairs = [(dict(row), value(dict(row))) for row in rows]
+    pairs.sort(key=lambda pair: int(pair[0]['id']), reverse=True)
+    present = sorted((pair for pair in pairs if pair[1] not in (None, '')),
+                     key=lambda pair: pair[1], reverse=order == 'desc')
+    return [row for row, _ in present + [pair for pair in pairs if pair[1] in (None, '')]][:200]
+
+
+def visa_overview_sort_header(label, key, query):
+    from urllib.parse import urlencode
+    selected, order = visa_overview_sort(query)
+    active = selected == key
+    next_order = ('desc' if order == 'asc' else 'asc') if active else ('desc' if key == 'recent' else 'asc')
+    params = {name: (query.get(name) or [''])[0] for name in ('q', 'status', 'subclass', 'case_type')}
+    params = {name: value for name, value in params.items() if value}
+    params.update(sort=key, order=next_order)
+    aria = f' aria-sort="{"ascending" if order == "asc" else "descending"}"' if active else ''
+    marker = (' ↑' if order == 'asc' else ' ↓') if active else ' ↕'
+    return (f'<th{aria}><a data-visa-sort="{key}" href="/visa-management?{escape(urlencode(params))}" '
+            f'aria-label="{escape(label)}：点击按{"升序" if next_order == "asc" else "降序"}排序">{escape(label)}{marker}</a></th>')
+
+
 _STATE_TONES = {
     'draft': 'gray',
     'information collection': 'blue',

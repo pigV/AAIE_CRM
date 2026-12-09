@@ -343,15 +343,15 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
         if q:
             where.append("(COALESCE(vc.student_id,'')||' '||COALESCE(s.passport_first_name,'')||' '||COALESCE(s.passport_last_name,'')||' '||COALESCE(a.name,'')||' '||COALESCE(vc.applicant_name,'')||' '||COALESCE(a.email,'')) LIKE ? ESCAPE '\\'")
             params.append('%'+q.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%')
-        rows=db.all("SELECT vc.*,COALESCE(s.passport_first_name,a.name,vc.applicant_name) passport_first_name,s.passport_last_name,s.current_status student_status FROM visa_cases vc LEFT JOIN students s ON s.student_id=vc.student_id LEFT JOIN visa_applicants a ON a.id=vc.applicant_id WHERE "+' AND '.join(where)+' ORDER BY vc.updated_at DESC,vc.id DESC'+('' if (query.get('status') or [''])[0].strip() else ' LIMIT 200'),params)
+        rows=db.all("SELECT vc.*,COALESCE(s.passport_first_name,a.name,vc.applicant_name) passport_first_name,s.passport_last_name,s.current_status student_status FROM visa_cases vc LEFT JOIN students s ON s.student_id=vc.student_id LEFT JOIN visa_applicants a ON a.id=vc.applicant_id WHERE "+' AND '.join(where),params)
         selected_status=(query.get('status') or [''])[0].strip()
         displayed=[]
         for row in rows:
             projected=self._visa_display_case(row)
             if selected_status and projected['status']!=selected_status:continue
             displayed.append(projected)
-            if len(displayed)==200:break
-        return displayed
+        from visa_overview_ui import sort_visa_overview
+        return sort_visa_overview(displayed,query)
 
     def visa_applicant_create(self,method):
         if not self._visa_allowed():return
@@ -429,9 +429,12 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
         g=self._visa_runtime()
         if not g.get('can_save_visa_record',lambda user:False)(self.user):return ''
         from visa_case_lifecycle import archive_block_reason
-        with self._visa_fact_read_scope() as conn:blocked=archive_block_reason(conn,dict(case))
+        with self._visa_fact_read_scope() as conn:
+            current=conn.execute('SELECT * FROM visa_cases WHERE id=?',(int(case['id']),)).fetchone()
+            if current is None or current['archived_at']:return ''
+            blocked=archive_block_reason(conn,dict(current))
         if blocked:return ''
-        return (f'<details class="visa-case-delete"><summary>删除误建案件</summary>'
+        return (f'<details class="visa-case-delete" data-business-sync-key="delete-case-{int(case["id"])}"><summary>删除误建案件</summary>'
             '<p>从在办列表移除，附件、收费和历史记录保留。此操作不会取消收费。</p>'
             f'<form method="post" action="/visa-management/cases/{int(case["id"])}/archive">'
             f'<input type="hidden" name="csrf" value="{escape(self.csrf)}">'

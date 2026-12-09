@@ -78,7 +78,7 @@ class VisaOverviewBadgeTests(unittest.TestCase):
 
     def test_existing_columns_controls_links_and_empty_state_are_preserved(self):
         html=self.render()
-        self.assertEqual(len(Cells(html).rows[0]),7)
+        self.assertEqual(len(Cells(html).rows[0]),8)
         for value in ('action="/visa-management"','name="q"','value="&lt;test&gt;"',
                       'href="/visa-management/applicants/new"','href="/visa-management/cases/1"',
                       'Demo &lt;Chen&gt;','2027-01-01','2026-11-28','data-business-sync-fragment="visa-overview"'):

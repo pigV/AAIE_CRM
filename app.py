@@ -70357,7 +70357,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 <label>Unknown result document type<select name="result_type_{esc(doc['id'])}"><option value="">Use recognized type</option><option value="grant_letter">IMMI Grant Letter</option><option value="refusal_letter">IMMI Refusal Letter</option></select></label>
               </td><td><span class="visa-material-batch-skip-note">确认或留空跳过</span></td></tr>''')
         return f"""
-        <link rel="stylesheet" href="/assets/visa-material-workspace.css?v=3">
+        <link rel="stylesheet" href="/assets/visa-material-workspace.css?v=4">
         <div class="visa-management-page visa-material-batch-review-page upload-review upload-review-page">
           <section class="panel visa-management-hero visa-material-batch-header">
             <div><span class="eyebrow">Review / 确认页面</span><h2>文件已上传，正在确认材料归类</h2><p>系统建议仅用于辅助判断。请为每个文件确认最终材料项；留空跳过的文件仍会保留为 pending，不会显示到正式 Material Checklist。</p></div>
@@ -70896,15 +70896,16 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 "s.passport_first_name LIKE ? OR s.passport_last_name LIKE ?)"
             )
             params.extend([like, like, like, like])
-        return db.all(
+        rows = db.all(
             f"""SELECT vc.*,s.passport_first_name,s.passport_last_name,s.current_status student_status
                 FROM visa_cases vc
                 LEFT JOIN students s ON s.student_id=vc.student_id
-                WHERE {' AND '.join(where)}
-                ORDER BY COALESCE(vc.updated_at,vc.created_at) DESC,vc.id DESC
-                LIMIT 200""",
+                WHERE {' AND '.join(where)}""",
             params,
         )
+
+        from visa_overview_ui import sort_visa_overview
+        return sort_visa_overview(rows, self.query)
 
     def visa_management_kpis(self):
         total = db.one("SELECT COUNT(*) total FROM visa_cases WHERE archived_at IS NULL")["total"]
@@ -71366,6 +71367,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return self.error_page("你没有访问 Visa Management 的权限。", HTTPStatus.FORBIDDEN)
         if not fragment_only and getattr(self,'business_changes_enabled',lambda:False)():
             return self.business_change_visa_overview_page()
+        from visa_overview_ui import visa_overview_sort, visa_overview_sort_header
+        sort, order = visa_overview_sort(self.query)
         cases = self.visa_management_case_rows()
         kpi_cards = "".join(
             f"""<article class="visa-management-card visa-management-kpi">
@@ -71386,6 +71389,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             for label, value in filter_summary
             if str(value or "").strip()
         ) or "<span>未启用筛选参数</span>"
+        search_filters = "".join(
+            f'<input type="hidden" name="{key}" value="{esc((self.query.get(key) or [""])[0])}">'
+            for key in ('status', 'subclass', 'case_type')
+            if (self.query.get(key) or [''])[0]
+        )
         if cases:
             from visa_overview_ui import visa_overview_badge, visa_case_type_label
             rows = []
@@ -71400,11 +71408,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                   <td>{visa_overview_badge(row['decision_status'], 'decision')}</td>
                   <td>{esc(self.visa_management_text(row['expiry_date']))}</td>
                   <td>{esc(display_datetime(row['updated_at'] or row['created_at']))}</td>
+                  <td>{getattr(self, 'visa_case_archive_form_html', lambda case: '')(row) or '—'}</td>
                 </tr>""")
             case_table = f"""
             <div class="visa-management-table-wrap visa-management-table-shell">
               <table class="visa-management-table">
-                <thead><tr><th>Case</th><th>学生</th><th>签证类型</th><th>办理进度</th><th>签证结果</th><th>到期日</th><th>最近记录时间</th></tr></thead>
+                <thead><tr><th>Case</th>{visa_overview_sort_header('学生', 'student', self.query)}<th>签证类型</th><th>办理进度</th><th>签证结果</th>{visa_overview_sort_header('到期日', 'expiry', self.query)}{visa_overview_sort_header('最近记录时间', 'recent', self.query)}<th>操作</th></tr></thead>
                 <tbody>{''.join(rows)}</tbody>
               </table>
             </div>"""
@@ -71419,19 +71428,20 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         <div class="visa-management-page visa-management-compact">
           <p class="visa-management-intro">搜索申请人或学生，进入案件管理材料、递交记录和签证结果。</p>
           <section class="panel visa-applicant-search" aria-label="Visa applicant search">
-            <form method="get" action="/visa-management"><label>Search Applicant / Student<input type="search" name="q" value="{esc((self.query.get('q') or [''])[0])}" placeholder="Name / Student ID / Email"></label><button>Search</button></form><a class="button-link" href="/visa-management/applicants/new">Create Visa-only Applicant</a>
+            <form method="get" action="/visa-management">{search_filters}<input type="hidden" name="sort" value="{esc(sort)}"><input type="hidden" name="order" value="{esc(order)}"><label>Search Applicant / Student<input type="search" name="q" value="{esc((self.query.get('q') or [''])[0])}" placeholder="Name / Student ID / Email"></label><button>Search</button></form><a class="button-link" href="/visa-management/applicants/new">Create Visa-only Applicant</a>
             <div>{active_filters}</div>
 
           </section>
           <section class="visa-management-kpi-grid">{kpi_cards}</section>
           {self.business_change_visa_consistency_html(compact=True)}
           <section class="panel visa-management-list-panel">
-            <div class="panel-head"><div><h2>Visa Cases</h2><p>最多显示最近 200 条未归档 case。</p></div></div>
+            <div class="panel-head"><div><h2>Visa Cases</h2><p>按当前排序显示前 200 条未归档 case。点击学生、到期日或最近记录时间切换排序。</p></div></div>
             {case_table}
           </section>
         </div>"""
         from urllib.parse import urlencode
         filters={key:(self.query.get(key) or [''])[0] for key in ('status','subclass','case_type','q')}
+        filters.update(sort=sort, order=order)
         endpoint='/api/business-changes/snapshot?'+urlencode({'surface':'visa_overview',**filters})
         body=body.replace('<div class="visa-management-page visa-management-compact">',
             f'<div class="visa-management-page visa-management-compact" data-business-sync-fragment="visa-overview" data-business-sync-endpoint="{esc(endpoint)}">',1)
