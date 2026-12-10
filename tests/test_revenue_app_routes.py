@@ -9,6 +9,29 @@ import app
 
 
 class RevenueAppRouteTests(unittest.TestCase):
+    def test_new_student_intake_choice_is_validated_and_passed_to_creation(self):
+        handler = object.__new__(app.CRMHandler)
+        handler.user = {"id": 1}
+        handler.csrf = "csrf"
+        handler.require = lambda permission: True
+        handler.send_html = lambda html, status: (html, status)
+        handler.flash_redirect = lambda href, message: href
+        with (
+            patch("app.nas.status", return_value={}),
+            patch("app.page", side_effect=lambda title, body, *args: body),
+            patch("app.missing_student_fields", return_value=[]),
+            patch("app.create_student_from_form", return_value="123") as create,
+            patch("app.db.audit"),
+        ):
+            handler.form = {"manual_application_intent": "progression"}
+            html, status = handler.student_new("POST")
+            self.assertEqual(422, status)
+            self.assertIn('value="transfer"', html)
+            create.assert_not_called()
+            handler.form = {"manual_application_intent": "transfer"}
+            self.assertEqual("/students/123", handler.student_new("POST"))
+            self.assertEqual("transfer", create.call_args.args[0]["manual_application_intent"])
+
     def test_session_permission_is_rehydrated_each_request_and_forged_metadata_is_ignored(self):
         state = {"granted": True}
         session_row = {

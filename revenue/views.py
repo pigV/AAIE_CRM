@@ -144,7 +144,7 @@ def _render_client_payment_form(
         {_hidden_security(csrf, token, suffix)}
         <label{' hidden' if compact else ''}>收费项目<select name="fee_item_uid" required data-fee-item>{'' if compact else '<option value="">请选择</option>'}{fee_options}</select></label>
         <label>付款方式<select name="payment_method_code" required data-payment-method><option value="">请选择</option>{method_options}</select></label>
-        <p class="revenue-payment-method-help revenue-action-form__wide">支付宝 / 微信：实际收到人民币；现金 / 澳洲账户：实际收到澳元。现金 GST 0。澳洲公司账号 GST 10%。</p>
+        <p class="revenue-payment-method-help revenue-action-form__wide">支付宝 / 微信 / 国内私人账户：实际收到人民币。现金 / 澳洲账户：实际收到澳元。澳洲公司账号 GST 10%。</p>
         <label>实际到账币种<input name="actual_currency_code" value="" readonly required data-actual-currency></label>
         <label data-actual-field><span data-actual-amount-label>实际到账金额</span>
           <span class="revenue-money-input"><span data-actual-prefix>—</span><input type="text" inputmode="decimal" autocomplete="off" data-actual-major required></span>
@@ -274,6 +274,7 @@ def _render_workspace_action(data: dict, csrf: str, token: str) -> str:
         )
         method_labels = {
             "cash": "现金", "alipay": "支付宝", "wechat": "微信",
+            "cn_personal_account": "国内私人账户",
             "au_personal_account": "澳洲私人账号", "au_company_account": "澳洲公司账号",
         }
         history_rows = "".join(
@@ -1580,6 +1581,24 @@ def render_revenue_case_workbench(
                     add_payment = ('<details class="revenue-inline-collection">'
                         '<summary class="revenue-primary-link">+ 添加收款记录</summary>'
                         f'{form}</details>')
+            correction = ""
+            if not mobile and data.get("can_correct_university_fee") and item.get("can_correct_service_fee"):
+                fee_uid = escape(str(item["fee_item_uid"]), quote=True)
+                case_uid = quote(str(data["case"]["uid"]), safe="")
+                correction = f"""
+                  <details class="revenue-inline-collection">
+                    <summary>更正合同服务费</summary>
+                    <form class="revenue-action-form" method="post"
+                          action="/revenue/cases/{case_uid}/billing/correct-service-fee">
+                      {_hidden_security(csrf, action_token, f'correct-fee-{fee_uid}')}
+                      <input type="hidden" name="fee_item_uid" value="{fee_uid}">
+                      <input type="hidden" name="expected_base_cents" value="{int(item['final_base_cents'])}">
+                      <label>更正后服务费（AUD）<input name="new_base_aud" inputmode="decimal" required></label>
+                      <label>更正原因及合同依据<input name="reason" maxlength="600" required></label>
+                      <label><input type="checkbox" name="confirmed" value="1" required>已核对合同与收款记录</label>
+                      <button class="primary" type="submit">保存服务费更正</button>
+                    </form>
+                  </details>"""
             def billing_money(key):
                 return "待核对" if item.get("allocation_pending") else _aud_money(int(item.get(key) or 0))
             status = str(item.get("payment_status") or "待收款")
@@ -1605,7 +1624,7 @@ def render_revenue_case_workbench(
                 f'{received_field}'
                 f'<div><dt>GST 已收</dt><dd>{billing_money("gst_collected_cents")}</dd></div>'
                 f'{net}{outstanding_field}'
-                f'</dl>{add_payment}</article>'
+                f'</dl>{add_payment}{correction}</article>'
             )
         if cards:
             return "".join(cards)

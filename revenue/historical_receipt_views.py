@@ -91,7 +91,7 @@ def _editor(data, csrf, token, record=None, *, new_label="新增历史收款核�
         else:
             payment += field
     payment += f'<label>实际收款日期<input name="received_date" type="date" value="{value("received_date")}"></label>'
-    payment += select('method_code','付款方式',[('', '待核实'),('au_personal_account','澳洲私人账号'),('au_company_account','澳洲公司账号'),('alipay','支付宝'),('wechat','微信')])
+    payment += select('method_code','付款方式',[('', '待核实'),('au_personal_account','澳洲私人账号'),('au_company_account','澳洲公司账号'),('alipay','支付宝'),('wechat','微信'),('cn_personal_account','国内私人账户')])
     payment += '<p class="hcr-field-note" data-hcr-cny-note hidden>人民币按原币保存；AUD结算待单独核实，本轮不换算。</p>'
     source = f'<fieldset><legend>核对来源</legend><label>核对来源说明<textarea name="source_note" minlength="10" maxlength="2000" required rows="3">{value("source_note")}</textarea></label></fieldset>'
     if compact:
@@ -139,7 +139,7 @@ def render(data, csrf, token, *, mobile=False, can_administer=False, can_record=
             pending = '<p class="hcr-pending">'+ ('待核对：' + '、'.join(missing) if missing else '资料已填写；确认时将检查归属及重复收费。') + '</p>'
         money_html = f'''<div class="hcr-money"><div class="hcr-actual"><span>原币实际到账</span><strong>{_e(money(r['actual_cents'],r['currency_code'] or '币种待核实'))}</strong></div><dl><div><dt>历史议定服务费</dt><dd>{_e(money(r['agreed_aud_cents']))}</dd></div><div><dt>已核对AUD结算</dt><dd>{_e(money(r['settled_aud_cents']))}</dd></div></dl></div>'''
         contract = {'documented':'原合同已记录','historical_missing':'历史未生成 / 未找到','not_required':'本项无需服务合同'}[r['contract_state']]
-        method = {'au_personal_account':'澳洲私人账号','au_company_account':'澳洲公司账号','wechat':'微信','alipay':'支付宝'}.get(r['method_code'],'待核实')
+        method = {'au_personal_account':'澳洲私人账号','au_company_account':'澳洲公司账号','wechat':'微信','alipay':'支付宝','cn_personal_account':'国内私人账户'}.get(r['method_code'],'待核实')
         facts = f'<dl class="hcr-facts"><div><dt>实际收款日期</dt><dd>{_e(r["received_date"] or "待核实")}</dd></div><div><dt>付款方式</dt><dd>{method}</dd></div><div><dt>历史合同</dt><dd>{contract}</dd></div></dl>'
         if r['service_kind'] == 'student_visa':
             facts = facts.removesuffix('</dl>') + '<div><dt>500学生签证案件</dt><dd>' + _e(r['visa_case_id'] or '待核实') + '</dd></div></dl>'
@@ -181,5 +181,10 @@ def render(data, csrf, token, *, mobile=False, can_administer=False, can_record=
 
 def render_case_summary(records, student_id, mobile=False):
     href = ('/mobile/revenue/historical-receipts' if mobile else '/revenue/historical-receipts') + '?' + urlencode({'student': student_id})
-    content = ''.join(('<article class="revenue-billing-card"><h3>' + escape(KINDS[r['service_kind']]) + '</h3><p>' + escape(summary(r)) + '</p><p>历史议定 ' + escape(money(r['agreed_aud_cents'])) + ' · 实际到账 ' + escape(money(r['actual_cents'], r['currency_code'] or '币种待核实')) + '</p><p>付款凭证与历史收据分别核对；不会按现价重新收费。</p></article>' for r in records if r['status'] != 'cancelled'))
-    return '<section class="revenue-panel"><h2>历史收款与凭证核对</h2>' + content + '<a href="' + escape(href, quote=True) + '">打开历史收款核对</a></section>'
+    pending = sum(r['status'] == 'draft' for r in records)
+    status = f' <span>（{pending} 项待核对）</span>' if pending else ''
+    return (
+        '<nav class="revenue-panel" aria-label="历史收款核对">'
+        '<a href="' + escape(href, quote=True) + '">打开历史收款核对</a>'
+        + status + '</nav>'
+    )

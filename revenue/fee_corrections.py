@@ -1,7 +1,7 @@
 """Explicit, audited corrections of agreed client service fee receivables.
 
 Signed contracts, original rule snapshots, payment allocations and receipts remain
-immutable. This service has no HTTP entry point and never runs on page reads.
+immutable. This service only runs for an explicit correction command.
 """
 from revenue.client_payments import ClientPaymentService
 from revenue.historical_receipts import fee_kind

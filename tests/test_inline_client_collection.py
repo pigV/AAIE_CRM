@@ -29,6 +29,24 @@ class InlineCollectionTests(unittest.TestCase):
         self.assertIn('name="csrf" value="csrf-one"', html)
         self.assertIn('/assets/revenue-payment.js', html)
 
+    def test_historical_review_is_a_link_on_the_case_summary(self):
+        html = render_revenue_case_workbench(self.data(historical_collections=[
+            dict(status="draft", claimed_received=False, service_kind="client_service",
+                 agreed_aud_cents=None, actual_cents=538632, currency_code="CNY")
+        ]))
+        self.assertIn("打开历史收款核对", html)
+        self.assertNotIn("5,386.32", html)
+
+    def test_fee_correction_is_case_scoped_and_admin_only(self):
+        data = self.data(can_correct_university_fee=True)
+        data["client_billing_summary"][0]["can_correct_service_fee"] = True
+        html = render_revenue_case_workbench(data, "csrf", "key")
+        self.assertIn('action="/revenue/cases/case-one/billing/correct-service-fee"', html)
+        self.assertIn('name="expected_base_cents" value="220000"', html)
+        self.assertNotIn("/billing/correct-service-fee", render_revenue_case_workbench(data, mobile=True))
+        data["can_correct_university_fee"] = False
+        self.assertNotIn("/billing/correct-service-fee", render_revenue_case_workbench(data))
+
     def test_mobile_and_revoked_permission_do_not_offer_collection(self):
         data = self.data()
         for mobile, allowed in [(True, True), (False, False)]:

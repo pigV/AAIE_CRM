@@ -35,6 +35,10 @@ from revenue.uploads import (
 )
 
 
+class DuplicateClientPaymentEvidence(ValueError):
+    pass
+
+
 class RevenueUIActions:
     MANUAL_CONTRACT_FIELDS = frozenset({
         "commission_rate_basis_points",
@@ -595,11 +599,28 @@ class RevenueUIActions:
         try:
             if staged:
                 with self.repository.transaction():
-                    document = self.service.register_document(
-                        "client_payment_evidence", str(staged.path), staged.sha256,
-                        staged.mime_type, staged.size_bytes, "upload",
-                        self.actor_user_id, f"{key}:evidence",
-                    )
+                    try:
+                        document = self.service.register_document(
+                            "client_payment_evidence", str(staged.path), staged.sha256,
+                            staged.mime_type, staged.size_bytes, "upload",
+                            self.actor_user_id, f"{key}:evidence",
+                        )
+                    except sqlite3.IntegrityError as error:
+                        if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                            raise
+                        used = self.connection.execute(
+                            """SELECT 1 FROM revenue_documents d
+                                 JOIN revenue_payments p ON p.evidence_document_id=d.id
+                                WHERE d.document_kind='client_payment_evidence'
+                                  AND d.storage_path=? AND d.sha256=? AND d.version_no=1
+                                LIMIT 1""",
+                            (str(staged.path), staged.sha256),
+                        ).fetchone()
+                        if not used:
+                            raise
+                        raise DuplicateClientPaymentEvidence(
+                            "此凭证已用于一笔收款，请先核对已有记录。"
+                        ) from error
                     result = self.client_payments.record_client_payment(
                         fee_item_uid=self._required(form, "fee_item_uid"),
                         payment_method_code=self._required(form, "payment_method_code"),

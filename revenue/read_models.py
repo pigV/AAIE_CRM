@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from canonical_acceptance import active_acceptance_predicate
 from revenue.client_fee_rules import CLIENT_FEE_RULES_2026
+from revenue.client_payments import CLIENT_PAYMENT_METHODS
 from revenue.client_refunds import client_cash_totals, fee_refund_totals, payment_refund_details, refunds_available
 from revenue.operational_visibility import RevenueOperationalVisibility
 from revenue.visa_fee_policy import VISA_FEE_KINDS, signed_student_visa_package, fee_display_description
@@ -798,34 +799,27 @@ class RevenueReadModels:
                         "selected": str(row["uid"]) == str(selected),
                     })
             payment_methods = []
-            expected_currencies = {
-                "cash": "AUD",
-                "alipay": "CNY",
-                "wechat": "CNY",
-                "au_personal_account": "AUD",
-                "au_company_account": "AUD",
-            }
+            method_placeholders = ",".join("?" for _ in CLIENT_PAYMENT_METHODS)
             for row in self.connection.execute(
-                """SELECT m.method_code,m.display_name,r.gst_rate_basis_points
-                     FROM revenue_payment_methods m
-                     JOIN revenue_payment_method_rule_versions r ON r.payment_method_id=m.id
-                    WHERE m.status='active' AND r.status='active'
-                      AND m.method_code IN ('alipay','wechat','cash','au_personal_account','au_company_account')
-                      AND NOT EXISTS(
-                          SELECT 1 FROM revenue_payment_method_rule_versions other
-                           WHERE other.payment_method_id=m.id AND other.status='active'
-                             AND other.id<>r.id
-                      )
-                    ORDER BY m.id"""
+                f"""SELECT m.method_code,r.gst_rate_basis_points
+                      FROM revenue_payment_methods m
+                      JOIN revenue_payment_method_rule_versions r ON r.payment_method_id=m.id
+                     WHERE m.status='active' AND r.status='active'
+                       AND m.method_code IN ({method_placeholders})
+                       AND NOT EXISTS(
+                           SELECT 1 FROM revenue_payment_method_rule_versions other
+                            WHERE other.payment_method_id=m.id AND other.status='active'
+                              AND other.id<>r.id
+                       )
+                     ORDER BY m.id""",
+                tuple(CLIENT_PAYMENT_METHODS),
             ):
                 code = str(row["method_code"])
+                currency, label = CLIENT_PAYMENT_METHODS[code]
                 payment_methods.append({
                     "code": code,
-                    "label": {
-                        "au_personal_account": "澳洲私人账号",
-                        "au_company_account": "澳洲公司账号",
-                    }.get(code, str(row["display_name"])),
-                    "currency_code": expected_currencies[code],
+                    "label": label,
+                    "currency_code": currency,
                     "gst_rate_basis_points": int(row["gst_rate_basis_points"]),
                 })
             receipt_options = [dict(row) for row in self.connection.execute(

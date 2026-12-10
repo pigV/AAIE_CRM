@@ -110,6 +110,33 @@ class RevenueClientPaymentV1Tests(RevenueDatabaseFixture, unittest.TestCase):
             idempotency_key=key,
         )
 
+    def test_chinese_personal_account_uses_cny_and_zero_gst(self):
+        self.connection.execute(
+            "INSERT INTO revenue_payment_methods VALUES(6,'method-cn','cn_personal_account','国内私人账户','active')"
+        )
+        self.connection.execute(
+            """INSERT INTO revenue_payment_method_rule_versions
+               VALUES(6,'rule-cn',6,'2026-01-01',NULL,0,0,'active','2026-01-01')"""
+        )
+        self.connection.commit()
+        result = self._record(method="cn_personal_account", actual_currency="CNY",
+                              actual_amount=120000, base=220000, key="cn-payment")
+        self.assertEqual("CNY", result["payment"]["currency_code"])
+        self.assertEqual(120000, result["payment"]["amount_cents"])
+        self.assertEqual(0, result["allocation"]["gst_cents"])
+
+    def test_contract_total_and_remaining_balance_are_separate(self):
+        self.connection.execute("UPDATE revenue_fee_items SET net_cents=220000,gross_cents=220000 WHERE id=1")
+        self.connection.commit()
+        self._record(method="cash", actual_currency="AUD", actual_amount=7129,
+                     base=7129, key="recorded-before")
+        summary = self.service.fee_payment_summary("fee-1")
+        self.assertEqual((220000, 7129, 212871), tuple(summary[key] for key in
+                         ("final_base_cents", "base_received_cents", "outstanding_base_cents")))
+        with self.assertRaisesRegex(ValueError, "allocation exceeds"):
+            self._record(method="cash", actual_currency="AUD", actual_amount=220000,
+                         base=220000, key="duplicate-contract-total")
+
     def test_lazy_formal_contract_link_is_exact_and_idempotent(self):
         first = self.service.ensure_fee_item_contract_link(
             "fee-1", actor_user_id=1, idempotency_key="link-fee-1"

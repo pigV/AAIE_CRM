@@ -145,6 +145,33 @@ def active_transfer_v2_branches(
     )
 
 
+def transfer_payment_offer_choices(connection: sqlite3.Connection, student_id: str) -> tuple:
+    """Current, valid offers on eligible transfer branches, including unsigned offers."""
+    branches = active_transfer_v2_branches(connection, student_id)
+    if not branches or not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='offer_received_event_state_events'"
+    ).fetchone():
+        return ()
+    branch_ids = tuple(int(branch["branch_id"]) for branch in branches)
+    placeholders = ",".join("?" for _ in branch_ids)
+    return tuple(connection.execute(
+        f"""SELECT event.id AS event_id,event.application_cycle_id AS cycle_id,
+                   event.transfer_branch_id AS branch_id,event.legacy_offer_id,
+                   offer.offer_status
+              FROM offer_received_events event
+              JOIN offers offer ON offer.id=event.legacy_offer_id AND offer.student_id=event.student_id
+              JOIN case_record_links link ON link.record_type='offer' AND link.record_id=offer.id
+                 AND link.transfer_application_id=event.transfer_branch_id
+                 AND link.validity_status='current'
+             WHERE event.student_id=? AND event.transfer_branch_id IN ({placeholders})
+               AND (SELECT state.state FROM offer_received_event_state_events state
+                     WHERE state.offer_received_event_id=event.id
+                     ORDER BY state.occurred_at DESC,state.id DESC LIMIT 1)='ACTIVE'
+             ORDER BY event.id""",
+        (str(student_id), *branch_ids),
+    ))
+
+
 def _record_owner(
     connection: sqlite3.Connection,
     *,

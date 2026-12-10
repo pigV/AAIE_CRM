@@ -244,7 +244,7 @@ from revenue.operational_integration import (
     process_revenue_contract_completion,
     process_revenue_visa_change,
 )
-from revenue.ui_actions import RevenueUIActions
+from revenue.ui_actions import DuplicateClientPaymentEvidence, RevenueUIActions
 from revenue.urls import desktop_case_url
 from revenue.invoice_templates import CommissionInvoiceTemplates, PROFILE_DEFAULT
 from revenue.invoice_template_views import render_commission_invoice_templates
@@ -5300,7 +5300,11 @@ def write_student_profile(conn, student, data, user, changed_at):
         "SELECT form_data_json FROM students WHERE student_id=?", (student["student_id"],)
     ).fetchone()
     try:
-        previous_service = student_application_service(json.loads(saved_profile[0] or "{}"))
+        previous_profile = json.loads(saved_profile[0] or "{}")
+        previous_service = student_application_service(previous_profile)
+        stored_intent = previous_profile.get("manual_application_intent")
+        if stored_intent in {"initial", "transfer"}:
+            data_for_storage["manual_application_intent"] = stored_intent
     except (ValueError, AttributeError):
         previous_service = "school"
     service = data_for_storage.get("application_service", previous_service)
@@ -11946,11 +11950,19 @@ def student_management_application_row_html(student, summary, csrf, can_edit, ca
     def display_value(value, missing="未记录"):
         return esc(value) if value else f'<span class="student-missing-value">{esc(missing)}</span>'
     historical_transfer_badge = '<span class="student-transfer-name-badge" title="已确认的历史转学">转学</span>' if historical_transfer else ''
+    intake_badge = ""
+    try:
+        stored = student["form_data_json"] if "form_data_json" in student.keys() else None
+        saved_intent = json.loads(stored or "{}").get("manual_application_intent")
+    except (AttributeError, ValueError):
+        saved_intent = None
+    if saved_intent == "transfer" and summary.lifecycle_type != "transfer" and not historical_transfer:
+        intake_badge = '<span class="student-transfer-name-badge">转学申请</span>'
     return f"""
     <tr class="student-management-row" data-student-application-summary-row>
       <td data-label="选择" class="student-management-selection"><input type="checkbox" name="student_ids" value="{esc(student['student_id'])}" form="student-workbench-bulk-delete" aria-label="选择 {esc(summary.student_name)}" {'disabled' if not can_delete else ''}></td>
       <td data-label="学生号"><code>{esc(student['student_id'])}</code></td>
-      <td data-label="学生名"><a class="student-name-link" href="/students/{esc(student['student_id'])}">{esc(summary.student_name)}</a> {student_type_badge_html(student)} {historical_transfer_badge}</td>
+      <td data-label="学生名"><a class="student-name-link" href="/students/{esc(student['student_id'])}">{esc(summary.student_name)}</a> {student_type_badge_html(student)} {historical_transfer_badge}{intake_badge}</td>
       <td data-label="申请阶段" aria-label="当前业务 / 申请阶段">{lifecycle_html}<span class="student-stage-badge" data-stage="{esc(stage_tone)}">{esc(stage_label)}</span></td>
       <td data-label="最终确认学校">{display_value(summary.final_school_name, "待确认")}</td>
       <td data-label="申请年级">{display_value(summary.applying_year_level)}</td>
@@ -27751,7 +27763,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/revenue/cases/([^/]+)/toorak-claim/(evidence|preview|issue|invoice)$", self.revenue_case_toorak_claim),
                 (r"^/revenue/cases/([^/]+)/toorak-forecast/(preview|save)$", self.revenue_case_toorak_forecast),
                 (r"^/(?:mobile/)?revenue/historical-receipts$", self.revenue_historical_receipts),
-                (r"^/revenue/cases/([^/]+)/billing/(payment|receipt|refund)$", self.revenue_case_billing_action),
+                (r"^/revenue/cases/([^/]+)/billing/(payment|receipt|refund|correct-service-fee)$", self.revenue_case_billing_action),
                 (r"^/revenue/cases/([^/]+)/billing$", self.revenue_case_billing),
                 (r"^/revenue/cases/([^/]+)$", self.revenue_case_workbench),
                 (r"^/revenue/(cases|billing|direct-commission|master-agent|contracts|reconciliation)$", self.revenue_workspace_page),
@@ -28976,6 +28988,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             data = workbench.load(case_uid)
             data["can_record_client_payment"] = can_perform_revenue_action(self.user, "billing/payment")
             data["can_administer"] = is_revenue_admin(self.user)
+            data["can_correct_university_fee"] = (
+                is_revenue_admin(self.user)
+                and data["cycle"].get("education_stream") == "higher_education"
+            )
             data["can_record_client_refund"] = can_perform_revenue_action(self.user, "billing/refund")
             data["can_record_historical_receipts"] = can_perform_revenue_action(self.user, "historical/save")
             from revenue.first_year_tuition import COE_KIND, OFFER_KIND
@@ -30521,10 +30537,17 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             if payment_json:
                 return self.json_response({"ok": False, "message": StorageUnavailable.message}, HTTPStatus.SERVICE_UNAVAILABLE)
             return self.error_page(StorageUnavailable.message, HTTPStatus.SERVICE_UNAVAILABLE)
+        except DuplicateClientPaymentEvidence as error:
+            if payment_json:
+                return self.json_response({"ok": False, "message": str(error)}, HTTPStatus.BAD_REQUEST)
+            return self.error_page(str(error), HTTPStatus.BAD_REQUEST)
         except PermissionError:
             return self.error_page("无权限执行该操作。", HTTPStatus.FORBIDDEN)
         except ValueError as error:
             detail = str(error)
+            if action_name == "billing/correct-service-fee":
+                message = detail if any("\u4e00" <= char <= "\u9fff" for char in detail) else "无法更正服务费。请核对签署合同、现有收款及发票，刷新后重试。"
+                return self.error_page(message, HTTPStatus.BAD_REQUEST)
             if action_name == "billing/refund":
                 message = detail if any("\u4e00" <= ch <= "\u9fff" for ch in detail) else "退款未保存，请核对退款信息或刷新后重试。"
                 return self.error_page(message, HTTPStatus.BAD_REQUEST)
@@ -30548,6 +30571,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     message = "实际到账币种与付款方式不一致。"
                 elif "allocated_base_cents" in detail:
                     message = "请输入有效的本次服务费金额。"
+                elif "Payment method" in detail or "payment method" in detail:
+                    message = "该付款方式在所选收款日期不可用，请检查付款方式和收款日期。"
+                elif "received_date" in detail:
+                    message = "请输入有效的收款日期。"
+                elif any("\u4e00" <= character <= "\u9fff" for character in detail):
+                    message = detail
                 else:
                     message = "收款未保存，请检查输入后重试。"
                 return self.json_response({"ok": False, "message": message}, HTTPStatus.BAD_REQUEST)
@@ -30611,14 +30640,15 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         try:
             if scoped_case_uid:
                 scoped_case = connection.execute(
-                    """SELECT c.uid,c.student_id
+                    """SELECT c.uid,c.student_id,cycle.education_stream
                          FROM revenue_commercial_cases c
+                         JOIN application_cycles cycle ON cycle.id=c.application_cycle_id
                         WHERE c.uid=?""",
                     (scoped_case_uid,),
                 ).fetchone()
                 if not scoped_case:
                     raise LookupError("Revenue Commercial Case not found")
-                if action_name == "billing/payment":
+                if action_name in {"billing/payment", "billing/correct-service-fee"}:
                     owned = connection.execute(
                         """SELECT 1
                              FROM revenue_fee_items f
@@ -30888,6 +30918,27 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     if scoped_case_uid else "/revenue/billing"
                 )
                 message = "客户收款已确认并分配。"
+            elif action_name == "billing/correct-service-fee":
+                from revenue.fee_corrections import correct_service_fee
+
+                if not scoped_case_uid or scoped_case["education_stream"] != "higher_education":
+                    raise PermissionError("University Revenue Case required")
+                base = form_text_value(self.form, "new_base_aud")
+                expected = form_text_value(self.form, "expected_base_cents")
+                reason = form_text_value(self.form, "reason")
+                if (not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,2})?", base)
+                        or not re.fullmatch(r"[0-9]{1,10}", expected)
+                        or not 0 < len(reason) <= 600 or form_text_value(self.form, "confirmed") != "1"):
+                    raise ValueError("请填写有效金额、更正原因并确认已核对合同与收款。")
+                dollars, _, fraction = base.partition(".")
+                correct_service_fee(
+                    actions.repository, fee_item_uid=form_text_value(self.form, "fee_item_uid"),
+                    student_id=scoped_case["student_id"], expected_base_cents=int(expected),
+                    new_base_cents=int(dollars) * 100 + int(fraction.ljust(2, "0")),
+                    hide_base_balances=False, actor_user_id=int(self.user["id"]),
+                    reason=reason, idempotency_key=form_text_value(self.form, "idempotency_key"),
+                )
+                destination, message = desktop_case_url(scoped_case_uid), "合同服务费已更正。"
             elif action_name == "billing/refund":
                 result = actions.record_client_refund(self.form, upload)
                 billing_url = (
@@ -55738,6 +55789,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         lifecycle_type_filter = (self.query.get("lifecycle_type") or [""])[0]
         if lifecycle_type_filter not in {"", "initial", "transfer", "progression"}:
             lifecycle_type_filter = ""
+        intake_filter = (self.query.get("intake_intent") or [""])[0]
+        intake_labels = {"initial": "首次申请", "transfer": "转学申请"}
+        if intake_filter not in intake_labels:
+            intake_filter = ""
         consultant_filter = (self.query.get("consultant_id") or [""])[0]
         year_filter = (self.query.get("year_level") or [""])[0]
         alert_filter = (self.query.get("alert") or [""])[0]
@@ -55780,6 +55835,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 ))"""
             )
             params.extend([like] * 11)
+        if intake_filter:
+            where_parts.append(
+                "CASE WHEN json_valid(s.form_data_json) "
+                "THEN json_extract(s.form_data_json,'$.manual_application_intent') END=?"
+            )
+            params.append(intake_filter)
         if consultant_filter:
             where_parts.append("s.consultant_id=?")
             params.append(consultant_filter)
@@ -55943,6 +56004,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             f'<option value="{esc(stage)}" {"selected" if stage_filter == stage else ""}>{esc(label)}</option>'
             for stage, label in management_stages
         )
+        intake_options = '<option value="">全部建档类型</option>' + "".join(
+            f'<option value="{key}" {"selected" if key == intake_filter else ""}>{label}</option>'
+            for key, label in intake_labels.items()
+        )
         lifecycle_type_options = "".join(
             f'<option value="{esc(key)}" {"selected" if lifecycle_type_filter == key else ""}>{label}</option>'
             for key, label in (
@@ -56004,6 +56069,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             ("q", q, f"搜索：{q}"),
             ("stage", stage_filter, f"阶段：{stage_label}"),
             ("consultant_id", consultant_filter, f"顾问：{consultant_name}"),
+            ("intake_intent", intake_filter, f"建档类型：{intake_labels.get(intake_filter, '')}"),
             ("lifecycle_type", lifecycle_type_filter, f"申请类型：{lifecycle_label.get(lifecycle_type_filter, '')}"),
             ("year_level", year_filter, f"年级：{year_filter}"),
             ("alert", alert_filter, f"提醒：{dict(alert_options).get(alert_filter, alert_filter)}"),
@@ -56061,6 +56127,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               <div class="student-filter-groups">
                 <fieldset class="filter-group filter-group-core"><legend>申请与排序</legend>
                   <label>排序<select name="sort">{sort_select}</select></label>
+                  <label>建档类型<select name="intake_intent">{intake_options}</select></label>
                   <label>Lifecycle<select name="lifecycle_type">{lifecycle_type_options}</select></label>
                   <label>年级<select name="year_level">{year_options}</select></label>
                 </fieldset>
@@ -56385,6 +56452,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         data = normalize_form(self.form)
         missing_names = missing_student_fields(data)
         missing = missing_student_labels(missing_names)
+        intent = form_text_value(self.form, "manual_application_intent")
+        if intent not in {"initial", "transfer"}:
+            missing_names = [*missing_names, "manual_application_intent"]
+            missing = [*missing, "申请类型"]
+        else:
+            data["manual_application_intent"] = intent
         if missing:
             body = f'<div class="student-new-page">{internal_student_form("/students/new", self.csrf, missing, data, missing_names)}</div>'
             return self.send_html(page("手动新建学生", body, self.user, self.csrf, "students", nas.status()), 422)
@@ -58149,7 +58222,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             "invalidate_binding":{"binding_id","reason"},
             "confirm_offer_valid":{"branch_id","offer_event_id"},
             "invalidate_offer":{"branch_id","offer_event_id","reason"},
-            "accept_offer":{"branch_id","offer_event_id","confirm_non_latest"},
+            "accept_offer":{"branch_id","offer_event_id","confirm_non_latest","from_offer_tab"},
             "switch_acceptance":{"acceptance_id","new_branch_id","new_offer_event_id","old_branch_outcome","payment_action","reason"},
             "start_waiting_coe":{"branch_id","acceptance_id"},
             "confirm_coe":{"branch_id","acceptance_id","coe_oshc_id","document_id","issued_date"},
@@ -58398,6 +58471,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         reconcile_transfer_v2_reminders(
             db,now=now_iso(),cycle_ids=(cycle_id,)
         )
+        if action == "accept_offer" and form_text_value(self.form, "from_offer_tab") == "1":
+            return self.flash_redirect(f"/students/{quote(str(student_id))}?tab=offer", "已确认入读 Offer。")
         return self.flash_redirect(
             f"/students/{quote(str(student_id))}/transfer-cases/{int(case_id)}#transfer-v2-overview",
             "Transfer V2 已更新。",
@@ -62202,9 +62277,14 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         </section>"""
         return '<div class="empty">此标签页暂无可显示内容。</div>'
 
+    def transfer_payment_offer_choices(self, connection, student_id):
+        from student_lifecycle.transfer_v2_business_records import transfer_payment_offer_choices
+
+        return transfer_payment_offer_choices(connection, student_id)
+
     def transfer_v2_business_branch_select_html(
         self, student_id, *, require_acceptance=False,
-        require_confirmed_payment=False,
+        require_confirmed_payment=False, allow_single_offer=False,
     ):
         if not hasattr(db, "connect"):
             return ""
@@ -62215,6 +62295,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 require_acceptance=bool(require_acceptance),
                 require_confirmed_payment=bool(require_confirmed_payment),
             )
+            choices = self.transfer_payment_offer_choices(connection, student_id) if allow_single_offer and not branches else ()
             has_active_transfer = bool(active_transfer_v2_branches(
                 connection, str(student_id), require_acceptance=False
             ))
@@ -62222,11 +62303,17 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             db._release_connection(connection)
         if not has_active_transfer:
             return ""
+        if require_acceptance and len(branches) == 1:
+            branch_id = int(branches[0]["branch_id"])
+            return f'<input type="hidden" name="transfer_branch_id" value="{branch_id}">'
         if not branches:
+            if len(choices) == 1 and choices[0]["offer_status"] in {"signed", "signed_received", "accepted"}:
+                branch_id = int(choices[0]["branch_id"])
+                return f'<input type="hidden" name="transfer_branch_id" value="{branch_id}">'
             if require_confirmed_payment:
-                reason = '当前已接受学校分支尚无已确认付款；COE 暂不能绑定。'
+                reason = '请先在付款页确认学校付款，再保存 COE。'
             elif require_acceptance:
-                reason = '当前 Transfer V2 尚未选择已接受 Offer；Payment / COE 暂不能绑定。'
+                reason = '请到录取通知页确认入读 Offer。' if len(choices) > 1 else '请先上传已签署的 Offer。'
             else:
                 reason = '当前 Transfer V2 暂无可绑定的 Target Branch。'
             return (
@@ -62248,6 +62335,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         self, connection, student_id, *, require_acceptance=False,
         require_confirmed_payment=False,
         submitted_branch_id=None,
+        allow_single_offer=False, finalize_single_offer=False,
     ):
         available = active_transfer_v2_branches(
             connection, str(student_id),
@@ -62268,6 +62356,35 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     "Transfer Branch was supplied without an active Transfer V2"
                 )
             return None
+        if allow_single_offer and not available:
+            choices = self.transfer_payment_offer_choices(connection, student_id)
+            if len(choices) != 1:
+                raise TransferV2BusinessRecordError("请在录取通知页确认入读 Offer 后再保存付款。")
+            choice = choices[0]
+            if choice["offer_status"] not in {"signed", "signed_received", "accepted"}:
+                raise TransferV2BusinessRecordError("请先上传已签署的 Offer。")
+            branch_id = int(choice["branch_id"])
+            if raw and raw != str(branch_id):
+                raise TransferV2BusinessRecordError("入读 Offer 已变动，请重新打开付款页面。")
+            if finalize_single_offer:
+                student = connection.execute("SELECT * FROM students WHERE student_id=?", (str(student_id),)).fetchone()
+                if not student or not student_capabilities.can_edit_transfer_case(
+                    self.user, student, flags=self.transfer_case_flags(),
+                ):
+                    raise TransferV2BusinessRecordError("请由有转学编辑权限的工作人员确认入读 Offer。")
+                try:
+                    TransferV2AdmissionsService(db.path, clock=now_iso).accept_offer(
+                        cycle_id=int(choice["cycle_id"]), branch_id=branch_id,
+                        offer_event_id=int(choice["event_id"]), actor_user_id=int(self.user["id"]),
+                        confirm_non_latest=False,
+                        idempotency_key=f'sole-offer-payment:{int(choice["event_id"])}',
+                        transaction=connection,
+                    )
+                except TransferV2AdmissionsError as error:
+                    raise TransferV2BusinessRecordError(str(error)) from error
+            return branch_id
+        if require_acceptance and not raw and len(available) == 1:
+            return int(available[0]["branch_id"])
         if not raw:
             raise TransferV2BusinessRecordError(
                 "请选择精确的 Transfer V2 Target Branch"
@@ -62550,6 +62667,14 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         transfer_branch_field = self.transfer_v2_business_branch_select_html(
             student_id, require_acceptance=False
         )
+        payment_offer_choices = ()
+        if has_transfer_offer_links and hasattr(db, "connect"):
+            connection = db.connect()
+            try:
+                payment_offer_choices = self.transfer_payment_offer_choices(connection, student_id)
+            finally:
+                db._release_connection(connection)
+        payment_offer_ids = {int(choice["legacy_offer_id"]) for choice in payment_offer_choices}
         for offer in offers:
             form_id = f"offer-edit-{offer['id']}"
             status_select = "".join(f'<option value="{esc(item)}" {"selected" if offer["offer_status"] == item else ""}>{esc(item)}</option>' for item in status_options)
@@ -62576,6 +62701,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             transfer_binding = db.one(
                 """SELECT cycle.source_student_case_id AS case_id,
                           link.transfer_application_id AS branch_id,
+                          cycle.id AS cycle_id, event.id AS event_id,
                           EXISTS(
                             SELECT 1 FROM cycle_final_acceptances AS acceptance
                              WHERE acceptance.application_cycle_id=event.application_cycle_id
@@ -62663,12 +62789,22 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 status_field = f'<label>状态<select name="offer_status">{status_select}</select></label>'
                 school_field = f'<label>学校<input name="school_name" value="{esc(offer["school_name"])}" required></label>'
             accept_action = ""
-            if transfer_binding is not None:
-                accept_action = (
-                    f'<a class="secondary button-link" href="/students/{student_id}/transfer-cases/'
-                    f'{int(transfer_binding["case_id"])}#transfer-v2-offers">'
-                    '在 Transfer V2 确认 / Accept / Reject / Withdraw</a>'
-                )
+            if transfer_binding is not None and int(offer["id"]) in payment_offer_ids:
+                if transfer_is_accepted:
+                    accept_action = '<span class="offer-accepted-badge">已确认入读</span>'
+                elif len(payment_offer_choices) > 1 and offer["offer_status"] in {"signed", "signed_received", "accepted"}:
+                    case_id = int(transfer_binding["case_id"])
+                    accept_action = (
+                        f'<form method="post" class="row-actions" action="/students/{student_id}/transfer-cases/{case_id}/transfer-v2/action">'
+                        f'<input type="hidden" name="csrf" value="{esc(self.csrf)}">'
+                        f'<input type="hidden" name="idempotency_key" value="{esc(new_token())}">'
+                        '<input type="hidden" name="action" value="accept_offer">'
+                        '<input type="hidden" name="from_offer_tab" value="1">'
+                        f'<input type="hidden" name="cycle_id" value="{int(transfer_binding["cycle_id"])}">'
+                        f'<input type="hidden" name="branch_id" value="{int(transfer_binding["branch_id"])}">'
+                        f'<input type="hidden" name="offer_event_id" value="{int(transfer_binding["event_id"])}">'
+                        '<button type="submit" class="primary compact">确认入读此 Offer</button></form>'
+                    )
             if transfer_binding is None:
                 document_accepted = str(offer['offer_status'] or '').lower() == 'accepted'
                 document_action = ('<span class="offer-accepted-badge">此 Offer 已接受</span>' if document_accepted else
@@ -63482,7 +63618,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         ]
         controls = []
         transfer_branch_field = self.transfer_v2_business_branch_select_html(
-            student_id, require_acceptance=True
+            student_id, require_acceptance=True, allow_single_offer=True
         )
         for spec in fields:
             label, name, kind, required = spec.split("|")
@@ -72660,6 +72796,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 transfer_branch_id = self.transfer_v2_requested_branch_id(
                     connection,student_id,require_acceptance=True,
                     submitted_branch_id=stored_form.get("transfer_branch_id"),
+                    allow_single_offer=True, finalize_single_offer=True,
                 )
                 if transfer_branch_id is not None:
                     binding = bind_authoritative_payment(
@@ -72887,7 +73024,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if module in {"Offer", "Payments", "COE + OSHC"}:
             validation_connection = db.connect()
             try:
-                requires_acceptance = False
+                requires_acceptance = module == "Payments"
                 if module == "COE + OSHC":
                     requires_acceptance = any(
                         self.form.get(f"confirm_item_{file_meta['index']}") == "1"
@@ -72910,6 +73047,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         validation_connection,student_id,
                         require_acceptance=requires_acceptance,
                         submitted_branch_id=stored_form.get("transfer_branch_id"),
+                        allow_single_offer=(module == "Payments"),
                     )
                 if module == "Payments" and transfer_branch_id is not None:
                     try:

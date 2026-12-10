@@ -102,6 +102,86 @@ class TransferV2AuthoritativeBusinessRecordTests(unittest.TestCase):
             )
             connection.commit()
 
+    def test_selects_only_the_single_current_signed_offer_for_payment(self):
+        from student_lifecycle.transfer_v2_business_records import transfer_payment_offer_choices
+
+        self._mark_cycle_as_new()
+        with sqlite3.connect(self.database_path) as connection:
+            connection.row_factory = sqlite3.Row
+            for index, branch in enumerate(self.overview.branches, 501):
+                connection.execute(
+                    "INSERT INTO offers(id,student_id,offer_status) VALUES(?,'S1','signed')",
+                    (index,),
+                )
+                binding = bind_authoritative_offer(
+                    connection, student_id="S1", branch_id=branch.branch_id,
+                    offer_id=index, document_id=None, actor_user_id=1, occurred_at=NOW,
+                )
+                choices = transfer_payment_offer_choices(connection, "S1")
+                self.assertEqual(index - 500, len(choices))
+                self.assertEqual(binding.offer_event_id, choices[-1]["event_id"])
+
+    def test_sole_offer_selection_and_payment_binding_share_one_transaction(self):
+        self._mark_cycle_as_new()
+        admissions = TransferV2AdmissionsService(self.database_path, clock=lambda: NOW)
+        with sqlite3.connect(self.database_path) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute(
+                """CREATE TABLE transfer_payment_confirmations(
+                     id INTEGER PRIMARY KEY,
+                     payment_link_id INTEGER NOT NULL UNIQUE REFERENCES case_record_links(id),
+                     confirmed_by INTEGER NOT NULL,
+                     confirmed_at TEXT NOT NULL
+                   )"""
+            )
+            connection.execute(
+                "INSERT INTO offers(id,student_id,offer_status) VALUES(501,'S1','signed')"
+            )
+            offer = bind_authoritative_offer(
+                connection, student_id="S1", branch_id=self.branch_id, offer_id=501,
+                document_id=None, actor_user_id=1, occurred_at=NOW,
+            )
+            connection.execute(
+                """INSERT INTO payments VALUES(601,'S1','Offer Deposit',1000,'AUD',
+                       'Bank Transfer',?,'Parent','School','/nas/test-payment.pdf',?)""",
+                (NOW[:10], NOW),
+            )
+            connection.execute(
+                """INSERT INTO coe_oshc(id,student_id,document_kind,file_path)
+                   VALUES(701,'S1','COE','/nas/test-coe.pdf')"""
+            )
+        with sqlite3.connect(self.database_path) as connection:
+            connection.row_factory = sqlite3.Row
+            for should_commit in (False, True):
+                connection.execute("BEGIN IMMEDIATE")
+                accepted = admissions.accept_offer(
+                    cycle_id=self.overview.cycle_id, branch_id=self.branch_id,
+                    offer_event_id=offer.offer_event_id, actor_user_id=1,
+                    confirm_non_latest=False, idempotency_key="payment-selects-sole-offer",
+                    transaction=connection,
+                )
+                payment = bind_authoritative_payment(
+                    connection, student_id="S1", branch_id=self.branch_id, payment_id=601,
+                    document_id=None, actor_user_id=1, occurred_at=NOW,
+                )
+                confirm_authoritative_payment(
+                    connection, payment_link_id=payment.link_id, actor_user_id=1, occurred_at=NOW,
+                )
+                coe = bind_authoritative_coe(
+                    connection, student_id="S1", branch_id=self.branch_id, coe_oshc_id=701,
+                    document_id=None, actor_user_id=1, occurred_at=NOW,
+                )
+                self.assertEqual(accepted.acceptance_id, coe.acceptance_id)
+                if should_commit:
+                    connection.commit()
+                else:
+                    connection.rollback()
+                    self.assertEqual(0, connection.execute(
+                        "SELECT count(*) FROM cycle_final_acceptances").fetchone()[0])
+                    self.assertEqual("signed", connection.execute(
+                        "SELECT offer_status FROM offers WHERE id=501").fetchone()[0])
+        self.assertEqual(1, query_one(self.database_path, "SELECT count(*) FROM cycle_final_acceptances")[0])
+
     def test_new_cycle_payment_binding_requires_the_active_accepted_branch(self):
         self._mark_cycle_as_new()
         self._create_active_acceptance()

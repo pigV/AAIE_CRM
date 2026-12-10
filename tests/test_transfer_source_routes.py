@@ -163,7 +163,7 @@ class TransferPaymentEntryTests(TestCase):
         selector = mock.Mock(return_value='<select name="transfer_branch_id"></select>')
         handler = SimpleNamespace(user={'id':1},csrf='csrf',transfer_v2_business_branch_select_html=selector)
         html = method(handler,'S1','', '')
-        selector.assert_called_once_with('S1',require_acceptance=True)
+        selector.assert_called_once_with('S1',require_acceptance=True,allow_single_offer=True)
         self.assertEqual(2,html.count('name="transfer_branch_id"'))
 
     def test_payment_details_and_receipt_can_be_submitted_together(self):
@@ -179,17 +179,21 @@ class TransferPaymentEntryTests(TestCase):
 
     def test_incomplete_transfer_payment_review_stops_before_file_processing(self):
         class BusinessError(ValueError): pass
-        metadata={'module':'Payments','student_id':'S1','form':{'transfer_branch_id':'1'},'files':[]}
+        metadata={'module':'Payments','student_id':'S1','form':{'transfer_branch_id':'1'},'files':[{'index':0}]}
         namespace=dict(load_upload_review=lambda *_:(None,metadata),MODULE_REVIEW_CONFIG={'Payments':{'tab':'payments'}},
+            unresolved_upload_review_files=lambda review: review['files'],
             can_review_module_action=lambda *_:True,db=SimpleNamespace(one=lambda *a:{'nas_status':'ready'},
                 connect=lambda:object(),_release_connection=lambda *_:None),module_document_types=lambda _:[],
             TransferV2BusinessRecordError=BusinessError,quote=lambda s:s,math=__import__('math'),
             crm_normalized_date_form_value=lambda f,k,*a:f.get(k,''),
             record_picker_and_uploader=SimpleNamespace(upload_context_from_form=mock.Mock(side_effect=AssertionError('File pipeline reached before incomplete payment was rejected'))))
         method=handler_method('upload_review_confirm',namespace)
-        handler=SimpleNamespace(user={'id':1},form={},flash_redirect=lambda *args:args,
-            transfer_v2_requested_branch_id=lambda *args,**kw:1)
+        resolve = mock.Mock(return_value=1)
+        handler=SimpleNamespace(user={'id':1},form={'confirm_item_0':'1'},flash_redirect=lambda *args:args,
+            transfer_v2_requested_branch_id=resolve)
         result=method(handler,'POST','S1','review-token')
+        self.assertTrue(resolve.call_args.kwargs['require_acceptance'])
+        self.assertTrue(resolve.call_args.kwargs['allow_single_offer'])
         self.assertIn('付款',result[1])
         self.assertEqual('error',result[2])
 

@@ -193,7 +193,7 @@ class RevenueUIActionTests(RevenueDatabaseFixture, unittest.TestCase):
             ).contract_fully_executed(70)["fee_items"][0]
             actions = RevenueUIActions(connection, document_root, 2,
                 "Manager + Student Cases", actor_has_revenue_access=True)
-            payment = actions.record_client_payment({
+            form = {
                 "fee_item_uid": fee["uid"],
                 "payment_method_code": "alipay",
                 "actual_currency_code": "CNY",
@@ -202,7 +202,17 @@ class RevenueUIActionTests(RevenueDatabaseFixture, unittest.TestCase):
                 "received_date": "2026-08-31",
                 "external_reference": "OPERATOR-PAYMENT",
                 "idempotency_key": "operator-payment",
-            }, FakeUpload("payment.jpg", "image/jpeg", payload))
+            }
+            upload = FakeUpload("payment.jpg", "image/jpeg", payload)
+            payment = actions.record_client_payment(form, upload)
+            replay = actions.record_client_payment(form, upload)
+            self.assertEqual(payment["payment"]["uid"], replay["payment"]["uid"])
+            with self.assertRaisesRegex(ValueError, "此凭证已用于一笔收款，请先核对已有记录"):
+                actions.record_client_payment({**form, "idempotency_key": "operator-new-payment"}, upload)
+            self.assertEqual(1, connection.execute("SELECT count(*) FROM revenue_payments").fetchone()[0])
+            self.assertEqual(1, connection.execute(
+                "SELECT count(*) FROM revenue_documents WHERE document_kind='client_payment_evidence'"
+            ).fetchone()[0])
             receipt = actions.issue_client_receipt({
                 "payment_uid": payment["payment"]["uid"],
                 "idempotency_key": "operator-receipt",

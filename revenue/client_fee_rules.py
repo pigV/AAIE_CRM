@@ -252,6 +252,20 @@ class FeeRuleAuthorityService:
                     "revenue_payment_method_rule_versions",
                 )
             )
+            # The later domestic-account migration may precede first-time
+            # activation of the original 2026 manifest.
+            existing -= self.connection.execute("""
+                SELECT count(*) FROM revenue_payment_methods
+                 WHERE uid='payment-method-2026-cn_personal_account'
+                   AND method_code='cn_personal_account'
+            """).fetchone()[0]
+            existing -= self.connection.execute("""
+                SELECT count(*) FROM revenue_payment_method_rule_versions r
+                  JOIN revenue_payment_methods m ON m.id=r.payment_method_id
+                 WHERE r.uid='payment-method-rule-2026-cn_personal_account-v1'
+                   AND m.uid='payment-method-2026-cn_personal_account'
+                   AND m.method_code='cn_personal_account'
+            """).fetchone()[0]
             if existing:
                 raise FeeRuleInitializationConflict(
                     "fee/payment authority is not empty; initialization requires a fresh authority gate"

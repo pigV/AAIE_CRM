@@ -6474,6 +6474,17 @@
   width: auto;
 }
 
+.ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="coe"] .coe-upload-box > :is(.notice, .transfer-v2-business-branch) {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  min-width: 0;
+}
+
+.ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="coe"] .coe-upload-box:has(> :is(.notice, .transfer-v2-business-branch))::before {
+  grid-column: 1;
+  grid-row: 2;
+}
+
 /* COE upload compact row correction: mobile */
 @media (max-width: 760px) {
   .ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="coe"] .coe-upload-box {

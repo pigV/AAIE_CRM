@@ -2,7 +2,7 @@
 import json,sqlite3,unittest
 from pathlib import Path
 from pypdf import PdfReader
-from tests import test_revenue_client_payment_v1 as legacy
+from tests.revenue_secure_test_support import managed_secure_directory
 from tests import test_tong_word_20261125 as payment_fixture
 
 class VisaReceiptTests(unittest.TestCase):
@@ -26,7 +26,29 @@ class VisaReceiptTests(unittest.TestCase):
         return self.fixture._record(**kwargs)
 
     def issue(self, uid, key):
-        return self.service.issue_client_receipt(payment_uid=uid,document_root=legacy.secure_directory(self)/'pdf',actor_user_id=1,actor_role='Admin',actor_has_revenue_access=False,idempotency_key=key,issuer_name='AAIE TEST',issuer_abn='12345678901')
+        return self.service.issue_client_receipt(payment_uid=uid,document_root=managed_secure_directory(self)/'pdf',actor_user_id=1,actor_role='Admin',actor_has_revenue_access=False,idempotency_key=key,issuer_name='AAIE TEST',issuer_abn='12345678901')
+
+    def test_domestic_personal_payment_migration_preserves_cny_in_visa_receipt(self):
+        migrations = Path(__file__).resolve().parents[1] / "migrations"
+        name = "20261210_062_cn_personal_payment_method"
+        migration = (migrations / f"{name}.sql").read_text()
+        self.connection.executescript(migration)
+        check = (migrations / "checks" / f"{name}_forward_check.sql").read_text()
+        self.assertEqual(1, self.connection.execute(check).fetchone()[0])
+        payment = self._record(method="cn_personal_account", actual_currency="CNY",
+                               actual_amount=450000, base=90000, key="cn-visa-payment")
+        receipt = self.issue(payment["uid"], "cn-visa-receipt")["snapshot"]
+        self.assertEqual(("cn_personal_account", "CNY", 450000, 0),
+                         (receipt["payment_method_code"], receipt["actual_currency_code"],
+                          receipt["actual_amount_cents"], receipt["gst_cents"]))
+        rollback = (migrations / "rollback" / f"{name}_rollback.sql").read_text()
+        self.connection.executescript(rollback)
+        with self.assertRaises(ValueError):
+            self.service._payment_method("cn_personal_account", "2026-09-02")
+        self.connection.executescript(migration)
+        self.assertEqual(1, self.connection.execute(check).fetchone()[0])
+        self.assertEqual(1, self.connection.execute(
+            "SELECT count(*) FROM revenue_visa_receipt_snapshots").fetchone()[0])
 
     def test_guardian_receipt_without_contract_is_frozen_and_idempotent(self):
         payment=self._record(method='au_company_account',actual_currency='AUD',actual_amount=99000,base=90000,key='guardian-paid')

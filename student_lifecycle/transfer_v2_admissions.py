@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -511,6 +511,7 @@ class TransferV2AdmissionsService:
         actor_user_id: int,
         confirm_non_latest: bool,
         idempotency_key: str,
+        transaction: sqlite3.Connection | None = None,
     ) -> TransferV2Acceptance:
         key = self._required(idempotency_key, "idempotency key")
         event_uid = self._event_uid("accept-offer", key)
@@ -521,8 +522,12 @@ class TransferV2AdmissionsService:
             "offer_event_id": int(offer_event_id),
             "confirm_non_latest": bool(confirm_non_latest),
         })
-        with closing(self._connect()) as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        context = closing(self._connect()) if transaction is None else nullcontext(transaction)
+        with context as connection:
+            if transaction is None:
+                connection.execute("BEGIN IMMEDIATE")
+            elif not connection.in_transaction:
+                raise ValueError("Transfer Offer selection requires an active transaction")
             actor_name = self._actor(connection, actor_user_id)
             self._branch(connection, cycle_id, branch_id)
             self._offer(connection, cycle_id, branch_id, offer_event_id)
@@ -532,7 +537,8 @@ class TransferV2AdmissionsService:
                     "SELECT * FROM cycle_final_acceptances WHERE id=?",
                     (int(receipt["aggregate_id"]),),
                 ).fetchone()
-                connection.commit()
+                if transaction is None:
+                    connection.commit()
                 return self._acceptance_from_row(row)
             valid = self._valid_offer_rows(connection, cycle_id, branch_id)
             selected = next((row for row in valid if int(row["id"]) == int(offer_event_id)), None)
@@ -604,7 +610,8 @@ class TransferV2AdmissionsService:
             row = connection.execute(
                 "SELECT * FROM cycle_final_acceptances WHERE id=?", (int(acceptance.id),)
             ).fetchone()
-            connection.commit()
+            if transaction is None:
+                connection.commit()
             return self._acceptance_from_row(row)
 
     def switch_acceptance(

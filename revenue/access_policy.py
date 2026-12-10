@@ -44,6 +44,7 @@ REVENUE_ADMIN_ACTIONS = SCHOOL_COMMISSION_CONTRACT_ACTIONS | frozenset({
     "historical/confirm",
     "historical/cancel",
     "historical/evidence",
+    "billing/correct-service-fee",
     "financial/refund",
     "financial/clawback",
 })

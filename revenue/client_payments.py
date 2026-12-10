@@ -20,6 +20,7 @@ CLIENT_PAYMENT_METHODS = {
     "cash": ("AUD", "现金"),
     "alipay": ("CNY", "支付宝"),
     "wechat": ("CNY", "微信"),
+    "cn_personal_account": ("CNY", "国内私人账户"),
     "au_personal_account": ("AUD", "澳洲私人账号"),
     "au_company_account": ("AUD", "澳洲公司账号"),
 }
@@ -239,9 +240,9 @@ class ClientPaymentService:
         expected_currency, _ = CLIENT_PAYMENT_METHODS[method_code]
         if currency != expected_currency:
             raise ValueError(f"{method_code} actual currency must be {expected_currency}")
-        if method_code in {"alipay", "wechat"}:
+        if expected_currency == "CNY":
             if gst_cents != 0:
-                raise ValueError("Alipay/WeChat GST must be zero")
+                raise ValueError("CNY client Payment method GST must be zero")
             return currency
         expected_actual = base_cents + gst_cents
         if actual_amount_cents != expected_actual:

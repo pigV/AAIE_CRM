@@ -444,11 +444,20 @@ def internal_student_form(action, csrf, errors=None, values=None, error_names=No
             f'<section class="form-section"><div class="section-number">{index:02}</div><div class="section-content"><h2>{esc(title)}</h2><div class="form-grid">{controls}</div></div></section>'
         )
     error_box = notice("error", "请检查必填项目：" + "、".join(errors)) if errors else ""
+    application_intent = ""
+    if action == "/students/new":
+        application_intent = field_html(
+            "manual_application_intent", "申请类型", "select", True,
+            ("initial|首次申请", "transfer|转学申请"),
+            values.get("manual_application_intent", ""),
+            invalid="manual_application_intent" in error_names,
+        )
     return f"""
     <form class="parent-form internal-form" method="post" action="{esc(action)}">
       <input type="hidden" name="csrf" value="{esc(csrf)}">
       {error_box}
       <div class="intro-band internal-band"><h1>手动新建学生</h1><p>后台直接填写学生资料。提交后会自动生成 Student ID，并在已配置的学生存储目录中建立学生文件夹。</p></div>
+      {application_intent}
       {"".join(sections)}
       <div class="form-submit"><a class="ghost button-link" href="/students">取消</a><button class="primary large" type="submit">创建学生</button></div>
     </form>"""

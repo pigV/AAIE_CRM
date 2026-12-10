@@ -333,6 +333,7 @@ class RevenueWorkbench:
             "outstanding_base_cents": (int(item["outstanding_base_cents"])
                                        if item["outstanding_base_cents"] is not None else None),
             "hide_base_balances": bool(item.get("hide_base_balances")),
+            "can_correct_service_fee": bool(item.get("can_correct_service_fee")),
             "allocation_pending": bool(item.get("allocation_pending")),
             "legacy_receipts": bool(item.get("legacy_receipts")),
             **({
@@ -349,6 +350,7 @@ class RevenueWorkbench:
             "alipay": "支付宝",
             "wechat": "微信",
             "au_personal_account": "澳洲私人账号",
+            "cn_personal_account": "国内私人账户",
             "au_company_account": "澳洲公司账号",
         }
         method_code = str(item.get("client_payment_method") or "")
@@ -554,6 +556,12 @@ class RevenueWorkbench:
             legacy_base, legacy_gst, unverified = legacy.get(row["id"], (0, 0, 0))
             row["base_received_cents"] += legacy_base
             row["gst_collected_cents"] += legacy_gst
+            row["can_correct_service_fee"] = (
+                fee_kind(row["milestone_code"]) == "client_service"
+                and row["status"] in {"unbilled", "invoiced"}
+                and row["gst_cents"] == 0
+                and not unverified
+            )
             row["allocation_pending"] = bool(unverified)
             row["legacy_receipts"] = any((legacy_base, legacy_gst, unverified))
             refunded_base, refunded_gst = refunds.get(row["id"], (0, 0))
