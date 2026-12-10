@@ -43,13 +43,16 @@ class RevenuePaymentUIForwardFixTests(RevenueDatabaseFixture, unittest.TestCase)
         with self.connect() as connection:
             result = self._case_with_fee(connection)
             fee_uid = result["fee_items"][0]["uid"]
-            data = RevenueReadModels(connection).workspace("billing", {"item": fee_uid})
+            data = RevenueReadModels(connection).workspace(
+                "billing", {"item": fee_uid}, case_uid=result["commercial_case_uid"]
+            )
         methods = {item["code"]: item for item in data["action"]["payment_methods"]}
 
         self.assertEqual(
             {
                 "alipay": ("CNY", 0),
                 "wechat": ("CNY", 0),
+                "cash": ("AUD", 0),
                 "au_personal_account": ("AUD", 0),
                 "au_company_account": ("AUD", 1000),
             },
@@ -72,15 +75,15 @@ class RevenuePaymentUIForwardFixTests(RevenueDatabaseFixture, unittest.TestCase)
         self.assertIn('readonly', html)
         self.assertIn("实际收到人民币", html)
         self.assertIn("当前未收服务费", html)
-        self.assertIn("本次服务费", html)
+        self.assertIn("本次收款分配金额", html)
         self.assertIn("保存收款", html)
         self.assertIn('data-payment-error', html)
         self.assertNotIn("核销", html)
-        self.assertIn("基础服务费", html)
+        self.assertIn("本次分配金额", html)
         self.assertIn("GST 10%", html)
         self.assertIn("应收总额", html)
         self.assertIn("付款凭证 *", html)
-        self.assertNotIn("现金", html)
+        self.assertIn("现金", html)
         self.assertNotIn("Exchange Rate", html)
         self.assertNotIn(">FX<", html)
         self.assertNotIn("Client / Parent", html)
@@ -94,7 +97,7 @@ class RevenuePaymentUIForwardFixTests(RevenueDatabaseFixture, unittest.TestCase)
         self.assertIn('fee.addEventListener("change"', source)
         self.assertIn("resetServiceFee: true", source)
         self.assertIn("resetActual: true", source)
-        self.assertIn("本次服务费不能超过当前未收金额", source)
+        self.assertIn("本次收款分配金额不能超过当前未收金额", source)
         self.assertIn("请输入实际收到的人民币金额", source)
         self.assertIn("event.stopImmediatePropagation()", source)
         self.assertIn("fetch(form.action", source)

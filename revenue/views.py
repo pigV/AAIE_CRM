@@ -150,15 +150,16 @@ def _render_client_payment_form(
           <span class="revenue-money-input"><span data-actual-prefix>—</span><input type="text" inputmode="decimal" autocomplete="off" data-actual-major required></span>
           <input type="hidden" name="actual_amount_cents" data-actual-cents>
         </label>
-        <label>本次服务费
+        <label>本次收款分配金额
           <span class="revenue-money-input"><span>AUD $</span><input type="text" inputmode="decimal" autocomplete="off" data-base-major required></span>
           <input type="hidden" name="allocated_base_cents" data-base-cents>
           <small data-outstanding-base>当前未收服务费：AUD $0.00</small>
+          <small>默认填写未收余额，可按本次实收调整。</small>
         </label>
         <label>收款日期<input type="date" name="received_date" required></label>
         {reference}
         <section class="revenue-payment-preview revenue-action-form__wide" aria-live="polite" data-payment-preview>
-          <div><span>基础服务费</span><strong data-preview-base>AUD $0.00</strong></div>
+          <div><span>本次分配金额</span><strong data-preview-base>AUD $0.00</strong></div>
           <div><span data-preview-gst-label>GST</span><strong data-preview-gst>AUD $0.00</strong></div>
           <div><span>应收总额</span><strong data-preview-gross>AUD $0.00</strong></div>
         </section>
@@ -1091,7 +1092,7 @@ def render_revenue_workspace_page(
     return f"""
     <link rel="stylesheet" href="{stylesheet}">
     {collection_assets}
-    <script src="/assets/revenue-payment.js?v=3" defer></script>
+    <script src="/assets/revenue-payment.js?v=20261210b" defer></script>
     <main class="revenue-workspace revenue-workspace-page{mobile_variant}" data-revenue-schema="{escape(str(data['schema_version']))}" data-revenue-workspace="{escape(str(data['name']), quote=True)}">
       {breadcrumb}
       <header class="revenue-page-heading">
@@ -1824,7 +1825,7 @@ def render_revenue_case_workbench(
     <link rel="stylesheet" href="/assets/revenue.css">
     <link rel="stylesheet" href="/assets/historical-receipts.css?v=20261127b">
     <script src="/assets/historical-receipts.js?v=20261127" defer></script>
-    <script src="/assets/revenue-payment.js?v=20261208" defer></script>
+    <script src="/assets/revenue-payment.js?v=20261210b" defer></script>
     <main class="revenue-workspace revenue-case-workbench{variant}" data-revenue-schema="{escape(str(data['schema_version']))}">
       <nav class="revenue-breadcrumb" aria-label="面包屑"><a href="{escape(home_href, quote=True)}">收入与佣金</a><span>/</span><a href="{escape(case_list_href, quote=True)}">收费与佣金档案</a></nav>
       <header class="revenue-page-heading revenue-case-identity"><div><span class="revenue-eyebrow">{access_badge}</span><h1>{escape(str(data['title']))}</h1><p><strong>{escape(student_name)}</strong><span>{escape(student_id)}</span></p></div><a class="revenue-back-link" href="{escape(case_list_href, quote=True)}">返回档案列表</a></header>

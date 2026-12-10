@@ -79,6 +79,30 @@ class InlineCollectionTests(unittest.TestCase):
         self.assertIn('revenue-ui:token:client-payment-fee-one', html)
         self.assertIn('revenue-ui:token:client-payment-fee-two', html)
 
+    def test_form_keeps_cny_method_with_nonoverlapping_payment_rules(self):
+        from tests.test_revenue_client_payment_v1 import RevenueClientPaymentV1Tests
+        from revenue.workbench import RevenueWorkbench
+
+        fixture = RevenueClientPaymentV1Tests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        connection = fixture.connection
+        connection.execute("""
+            INSERT INTO revenue_payment_method_rule_versions(
+                uid,payment_method_id,effective_from,effective_to,gst_rate_basis_points,
+                surcharge_basis_points,status,created_at
+            ) VALUES('test-alipay-2025',1,'2025-11-04','2025-12-31',0,0,'active','2026-09-01')
+        """)
+        data = RevenueWorkbench(connection).load("case-1")
+        methods = data["client_payment_action"]["payment_methods"]
+        self.assertEqual(
+            [{"code": "alipay", "label": "支付宝", "currency_code": "CNY", "gst_rate_basis_points": 0}],
+            [method for method in methods if method["code"] == "alipay"],
+        )
+        connection.execute("UPDATE revenue_payment_method_rule_versions SET effective_to='2026-01-01' WHERE uid='test-alipay-2025'")
+        data = RevenueWorkbench(connection).load("case-1")
+        self.assertNotIn("alipay", [row["code"] for row in data["client_payment_action"]["payment_methods"]])
+
     def test_workbench_loads_existing_methods_and_case_scoped_payment_options(self):
         from tests.test_revenue_client_payment_v1 import RevenueClientPaymentV1Tests
         from revenue.workbench import RevenueWorkbench

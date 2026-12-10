@@ -294,7 +294,7 @@ class RevenueAppRouteTests(unittest.TestCase):
 
         self.assertEqual("safe-json-error", result)
         self.assertEqual(
-            ({"ok": False, "message": "本次服务费不能超过当前未收金额。"}, 400),
+            ({"ok": False, "message": "本次收款分配金额不能超过当前未收金额。"}, 400),
             calls[0],
         )
 

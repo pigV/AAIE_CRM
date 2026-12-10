@@ -81,6 +81,42 @@ class RevenueClientFeeRuleAuthorityTests(RevenueDatabaseFixture, unittest.TestCa
             with self.assertRaises(MissingFeeRule):
                 resolver.resolve_payment_method("domestic_bank", "2026-08-30")
 
+    def test_historical_cny_rules_work_when_migrated_before_first_initialization(self):
+        from pathlib import Path
+        from revenue.client_payments import ClientPaymentService
+
+        migrations = Path(__file__).resolve().parents[1] / "migrations"
+        name = "20261210_063_historical_cny_payment_dates"
+        with self.connect() as connection:
+            connection.executescript("""
+                INSERT INTO revenue_payment_methods(uid,method_code,display_name,status)
+                VALUES('payment-method-2026-cn_personal_account','cn_personal_account','国内私人账户','active');
+                INSERT INTO revenue_payment_method_rule_versions(
+                    uid,payment_method_id,effective_from,gst_rate_basis_points,surcharge_basis_points,status,created_at
+                ) SELECT 'payment-method-rule-2026-cn_personal_account-v1',id,'2026-01-01',0,0,'active','2026-12-10'
+                  FROM revenue_payment_methods WHERE method_code='cn_personal_account';
+            """)
+            connection.executescript((migrations / (name + ".sql")).read_text())
+            self._initialize(connection)
+            check = (migrations / "checks" / (name + "_forward_check.sql")).read_text()
+            self.assertEqual(1, connection.execute(check).fetchone()[0])
+            payments = ClientPaymentService(RevenueRepository(connection))
+            for method, first_date, prior_date in (
+                ("alipay", "2025-11-04", "2025-11-03"),
+                ("cn_personal_account", "2025-12-29", "2025-12-28"),
+            ):
+                historical = f"payment-method-rule-2025-{method}-v1"
+                for date in (first_date, "2025-12-31"):
+                    rule = payments._payment_method(method, date)
+                    self.assertEqual(historical, rule["rule_version_uid"])
+                    self.assertEqual(0, rule["gst_rate_basis_points"])
+                self.assertEqual(f"payment-method-rule-2026-{method}-v1",
+                                 payments._payment_method(method, "2026-01-01")["rule_version_uid"])
+                with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+                    payments._payment_method(method, prior_date)
+            with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+                payments._payment_method("wechat", "2025-12-31")
+
     def test_db_resolver_matches_locked_2026_base_fee_matrix(self):
         with self.connect() as connection:
             self._initialize(connection)

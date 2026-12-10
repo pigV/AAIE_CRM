@@ -142,7 +142,7 @@ def main(argv=None) -> int:
         raise AssertionError(f"Desktop billing returned {desktop_before['status']}")
     before_html = text(desktop_before)
     required = (
-        "添加客户收款", "本次服务费", "付款凭证", "生成客户收据",
+        "添加客户收款", "本次收款分配金额", "付款凭证", "生成客户收据",
         "支付宝", "微信", "澳洲私人账号", "澳洲公司账号",
     )
     missing = [value for value in required if value not in before_html]

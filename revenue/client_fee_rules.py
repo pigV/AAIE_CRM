@@ -262,7 +262,8 @@ class FeeRuleAuthorityService:
             existing -= self.connection.execute("""
                 SELECT count(*) FROM revenue_payment_method_rule_versions r
                   JOIN revenue_payment_methods m ON m.id=r.payment_method_id
-                 WHERE r.uid='payment-method-rule-2026-cn_personal_account-v1'
+                 WHERE r.uid IN ('payment-method-rule-2026-cn_personal_account-v1',
+                                 'payment-method-rule-2025-cn_personal_account-v1')
                    AND m.uid='payment-method-2026-cn_personal_account'
                    AND m.method_code='cn_personal_account'
             """).fetchone()[0]
@@ -362,6 +363,19 @@ class FeeRuleAuthorityService:
                     "UPDATE revenue_payment_method_rule_versions SET status='active' WHERE uid=? AND status='draft'",
                     (rule_uid,),
                 )
+
+            # Migration 063 can run before the original manifest seeds Alipay.
+            self.connection.execute("""
+                INSERT INTO revenue_payment_method_rule_versions(
+                    uid,payment_method_id,effective_from,effective_to,gst_rate_basis_points,
+                    surcharge_basis_points,status,created_at
+                )
+                SELECT 'payment-method-rule-2025-alipay-v1',m.id,'2025-11-04',r.effective_to,0,0,'active',?
+                  FROM revenue_payment_methods m
+                  JOIN revenue_payment_method_rule_versions r
+                    ON r.uid='payment-method-rule-2025-cn_personal_account-v1' AND r.status='active'
+                 WHERE m.uid='payment-method-2026-alipay' AND m.method_code='alipay'
+            """, (now,))
 
             return {
                 "uid": INITIALIZATION_MANIFEST_2026["manifest_uid"],

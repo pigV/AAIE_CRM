@@ -30557,7 +30557,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 return self.error_page(detail if any("\u4e00" <= ch <= "\u9fff" for ch in detail) else "核对资料无效或版本已变化，请刷新后重试。", HTTPStatus.BAD_REQUEST)
             if payment_json:
                 if "allocation exceeds Fee Item final base" in detail:
-                    message = "本次服务费不能超过当前未收金额。"
+                    message = "本次收款分配金额不能超过当前未收金额。"
                 elif any(token in detail.lower() for token in (
                     "evidence", "upload", "文件", "png", "jpeg", "pdf",
                     "符号链接", "哈希",
@@ -30566,11 +30566,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 elif "actual_amount_cents" in detail:
                     message = "请输入有效的实际到账金额。"
                 elif "actual AUD amount must equal" in detail:
-                    message = "实际到账澳元金额必须等于本次服务费与 GST 合计。"
+                    message = "实际到账澳元金额必须等于本次收款分配金额与 GST 合计。"
                 elif "actual currency must be" in detail:
                     message = "实际到账币种与付款方式不一致。"
                 elif "allocated_base_cents" in detail:
-                    message = "请输入有效的本次服务费金额。"
+                    message = "请输入有效的本次收款分配金额。"
                 elif "Payment method" in detail or "payment method" in detail:
                     message = "该付款方式在所选收款日期不可用，请检查付款方式和收款日期。"
                 elif "received_date" in detail:

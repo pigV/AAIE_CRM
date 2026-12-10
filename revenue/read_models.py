@@ -801,15 +801,23 @@ class RevenueReadModels:
             payment_methods = []
             method_placeholders = ",".join("?" for _ in CLIENT_PAYMENT_METHODS)
             for row in self.connection.execute(
-                f"""SELECT m.method_code,r.gst_rate_basis_points
+                f"""SELECT m.method_code,MIN(r.gst_rate_basis_points) AS gst_rate_basis_points
                       FROM revenue_payment_methods m
                       JOIN revenue_payment_method_rule_versions r ON r.payment_method_id=m.id
                      WHERE m.status='active' AND r.status='active'
                        AND m.method_code IN ({method_placeholders})
+                     GROUP BY m.id,m.method_code
+                    HAVING MIN(r.gst_rate_basis_points)=MAX(r.gst_rate_basis_points)
                        AND NOT EXISTS(
-                           SELECT 1 FROM revenue_payment_method_rule_versions other
-                            WHERE other.payment_method_id=m.id AND other.status='active'
-                              AND other.id<>r.id
+                           SELECT 1
+                             FROM revenue_payment_method_rule_versions earlier
+                             JOIN revenue_payment_method_rule_versions later
+                               ON later.payment_method_id=earlier.payment_method_id
+                              AND later.id>earlier.id
+                            WHERE earlier.payment_method_id=m.id
+                              AND earlier.status='active' AND later.status='active'
+                              AND (earlier.effective_to IS NULL OR later.effective_from<=earlier.effective_to)
+                              AND (later.effective_to IS NULL OR earlier.effective_from<=later.effective_to)
                        )
                      ORDER BY m.id""",
                 tuple(CLIENT_PAYMENT_METHODS),

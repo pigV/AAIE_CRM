@@ -83,9 +83,9 @@
       fee.setCustomValidity(fee.value ? "" : "请选择收费项目。");
       method.setCustomValidity(method.value ? "" : "请选择付款方式。");
       if (state.base === null || state.base <= 0) {
-        baseMajor.setCustomValidity("请输入有效的本次服务费金额。");
+        baseMajor.setCustomValidity("请输入有效的本次收款分配金额。");
       } else if (state.base > state.outstanding) {
-        baseMajor.setCustomValidity("本次服务费不能超过当前未收金额 " + formatMoney("AUD", state.outstanding) + "。");
+        baseMajor.setCustomValidity("本次收款分配金额不能超过当前未收金额 " + formatMoney("AUD", state.outstanding) + "。");
       } else {
         baseMajor.setCustomValidity("");
       }
