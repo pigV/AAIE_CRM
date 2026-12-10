@@ -238,6 +238,7 @@ class RevenueAppRouteTests(unittest.TestCase):
         calls = []
 
         class DesktopAdmin:
+            form = {}
             user = {"role_name": "Admin"}
 
             @staticmethod
@@ -265,6 +266,7 @@ class RevenueAppRouteTests(unittest.TestCase):
         calls = []
 
         class DesktopAdmin:
+            form = {}
             user = {"role_name": "Admin"}
             headers = {
                 "Accept": "application/json",
@@ -302,6 +304,7 @@ class RevenueAppRouteTests(unittest.TestCase):
         calls = []
 
         class DesktopAdmin:
+            form = {}
             user = {"role_name": "Admin"}
             headers = {"Accept": "application/json"}
 
@@ -371,6 +374,8 @@ class RevenueAppRouteTests(unittest.TestCase):
 
     def test_revenue_payment_fetch_success_returns_json_redirect(self):
         calls = []
+        forwarded = []
+        proof = app.Upload("payment_evidence", "proof.png", "image/png", b"route fixture")
 
         class Connection:
             committed = False
@@ -400,7 +405,8 @@ class RevenueAppRouteTests(unittest.TestCase):
                 pass
 
             @staticmethod
-            def record_client_payment(_form, _upload):
+            def record_client_payment(form, upload):
+                forwarded.append((form, upload))
                 return {"uid": "payment-test"}
 
         class DesktopAdmin:
@@ -409,7 +415,7 @@ class RevenueAppRouteTests(unittest.TestCase):
                 "Accept": "application/json",
                 "X-Requested-With": "fetch",
             }
-            files = []
+            files = [proof]
             form = {"fee_item_uid": "fee-test"}
 
             @staticmethod
@@ -435,6 +441,7 @@ class RevenueAppRouteTests(unittest.TestCase):
             }, 200),
             calls[0],
         )
+        self.assertEqual([({"fee_item_uid": "fee-test"}, proof)], forwarded)
         self.assertTrue(connection.committed)
         self.assertFalse(connection.rolled_back)
 
@@ -519,32 +526,31 @@ class RevenueAppRouteTests(unittest.TestCase):
 
         sent = []
 
-        class Handler:
-            user = {
-                "username": "e2e-admin",
-                "display_name": "E2E Admin",
-                "role_name": "Admin",
-                "module_permissions_json": "[]",
-            }
-            csrf = "csrf"
+        handler = object.__new__(app.CRMHandler)
+        handler.user = {
+            "username": "e2e-admin",
+            "display_name": "E2E Admin",
+            "role_name": "Admin",
+            "module_permissions_json": "[]",
+        }
+        handler.csrf = "csrf"
+        handler.message = lambda: ("", "success")
 
-            @staticmethod
-            def message():
-                return "", "success"
+        def send_html(html):
+            sent.append(html)
+            return "sent"
 
-            @staticmethod
-            def send_html(html):
-                sent.append(html)
-                return "sent"
+        handler.send_html = send_html
+        with (
+            patch("app.db", RequestScopedDatabase()),
+            patch("app.nas", Nas()),
+            patch.object(handler, "business_changes_enabled", return_value=False),
+            patch("app.legacy_he_writes_closed", wraps=app.legacy_he_writes_closed) as cutover,
+        ):
+            result = handler.higher_education_workspace("GET")
 
-        original_db, original_nas = app.db, app.nas
-        app.db, app.nas = RequestScopedDatabase(), Nas()
-        try:
-            result = app.CRMHandler.higher_education_workspace(Handler(), "GET")
-        finally:
-            app.db, app.nas = original_db, original_nas
-
-        self.assertIsNone(result)
+        cutover.assert_called_once_with(connection)
+        self.assertEqual("sent", result)
         self.assertEqual(1, len(sent))
         self.assertIn("Legacy HE Commission Archive", sent[0])
 

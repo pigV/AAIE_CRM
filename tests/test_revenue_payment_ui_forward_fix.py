@@ -168,6 +168,10 @@ class RevenuePaymentUIForwardFixTests(RevenueDatabaseFixture, unittest.TestCase)
                 "base_received_cents": 0,
                 "gst_collected_cents": 0,
                 "outstanding_base_cents": 240_000,
+                "hide_base_balances": False,
+                "can_correct_service_fee": True,
+                "allocation_pending": False,
+                "legacy_receipts": False,
                 "payment_status": "待收款",
                 "add_payment_href": (
                     f'/revenue/cases/{result["commercial_case_uid"]}/billing'
@@ -180,6 +184,7 @@ class RevenuePaymentUIForwardFixTests(RevenueDatabaseFixture, unittest.TestCase)
         self.assertEqual([], data["receipt_records"])
         self.assertEqual([], data["evidence_records"])
 
+        data["can_record_client_payment"] = True
         desktop = render_revenue_case_workbench(data, "csrf", "token", mobile=False)
         business_html = desktop.split('<details class="revenue-technical-details">', 1)[0]
         self.assertIn("学生与申请", business_html)
@@ -190,18 +195,25 @@ class RevenuePaymentUIForwardFixTests(RevenueDatabaseFixture, unittest.TestCase)
         self.assertIn("未收基础服务费", business_html)
         self.assertIn("GST 已收", business_html)
         self.assertIn("+ 添加收款记录", business_html)
-        self.assertIn(data["client_billing_summary"][0]["add_payment_href"], business_html)
+        self.assertIn(
+            f'action="/revenue/cases/{result["commercial_case_uid"]}/billing/payment"',
+            business_html,
+        )
+        self.assertIn('name="payment_evidence"', business_html)
         self.assertIn("暂无收款记录", business_html)
-        self.assertIn("暂无收据", business_html)
+        self.assertIn("收款、收据与历史发票", business_html)
         self.assertNotIn("文件与证据", business_html)
         self.assertNotIn("暂无付款凭证", business_html)
-        self.assertNotIn("240000", business_html)
-        self.assertNotIn(fee["uid"], business_html.replace(data["client_billing_summary"][0]["add_payment_href"], ""))
+        self.assertNotIn(">240000<", business_html)
+        read_only = render_revenue_case_workbench(
+            {**data, "can_record_client_payment": False}, "csrf", "token", mobile=False
+        )
+        self.assertNotIn("data-revenue-payment-form", read_only)
 
         mobile = render_revenue_case_workbench(data, "csrf", "token", mobile=True)
         self.assertIn("AUD $2,400.00", mobile)
         self.assertIn("暂无收款记录", mobile)
-        self.assertIn("暂无收据", mobile)
+        self.assertIn("收款、收据与历史发票", mobile)
         self.assertNotIn("文件与证据", mobile)
         self.assertNotIn("暂无付款凭证", mobile)
         self.assertNotIn("+ 添加收款记录", mobile)
