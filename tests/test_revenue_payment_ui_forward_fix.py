@@ -17,6 +17,43 @@ from tests.revenue_test_support import RevenueDatabaseFixture
 
 
 class RevenuePaymentUIForwardFixTests(RevenueDatabaseFixture, unittest.TestCase):
+    def test_combined_collection_uses_existing_proof_and_displays_one_original_total(self):
+        with self.connect() as connection:
+            case = self._case_with_fee(connection)
+            data = RevenueWorkbench(connection).load(case["commercial_case_uid"])
+        source = {
+            "payment_uid": "test-source", "actual_amount_cents": 1076500, "allocated_base_cents": 240000,
+            "currency_code": "CNY", "date_display": "10 Dec 2026", "method_label": "支付宝",
+            "evidence_view_url": "/revenue/documents/test-proof/view",
+        }
+        data["payment_history"] = [source]
+        data["can_record_client_payment"] = True
+        data["combined_collection_options"] = {
+            "test-source": [{"fee_item_uid":"guardian-fee","description":"Hu Mengting 590",
+                             "outstanding_base_cents":90000}]
+        }
+        html = render_revenue_case_workbench(data, "csrf", "token", mobile=False)
+        self.assertIn('name="source_payment_uid" value="test-source"', html)
+        self.assertIn('name="combined_original_total"', html)
+        self.assertIn('name="combined_reference"', html)
+        self.assertNotIn('name="source_payment_uid"', render_revenue_case_workbench(data, "csrf", "token", mobile=True))
+
+        data["combined_collection_options"] = {}
+        data["payment_history"] = [source, {
+            **source, "payment_uid":"test-supplement", "actual_amount_cents":402900,
+            "allocated_base_cents":90000,
+        }]
+        data["combined_collection_groups"] = [{
+            "source_payment_uid":"test-source", "supplementary_payment_uid":"test-supplement",
+            "gross_original_cents":1479400,
+        }]
+        html = render_revenue_case_workbench(data, "csrf", "token", mobile=False)
+        self.assertEqual(1, html.count("同笔到账合计"))
+        self.assertEqual(1, html.count("CNY ¥14,794.00"))
+        self.assertEqual(1, html.count('href="/revenue/documents/test-proof/view"'))
+        self.assertIn("AUD $2,400.00", html)
+        self.assertIn("AUD $900.00", html)
+
     def _case_with_fee(self, connection):
         FeeRuleAuthorityService(RevenueRepository(connection)).initialize_2026(
             actor_user_id=1,

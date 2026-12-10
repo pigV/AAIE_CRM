@@ -656,6 +656,31 @@ class RevenueUIActions:
             raise
         return {**result, "evidence_document": document}
 
+    def record_combined_client_payment(self, form: dict, *, scoped_case_uid: str) -> dict:
+        from revenue.combined_collections import record_combined_collection
+        from revenue.money import aud_cents
+
+        if form.get("combined_confirmed") != "1":
+            raise ValueError("请明确确认两项收费属于同一笔到账。")
+        try:
+            total = aud_cents(self._required(form, "combined_original_total"))
+            allocated = aud_cents(self._required(form, "combined_allocated_aud"))
+        except ValueError as exc:
+            raise ValueError("请填写有效的原币到账总额和澳元分配金额，最多两位小数。") from exc
+        return record_combined_collection(
+            self.client_payments,
+            source_payment_uid=self._required(form, "source_payment_uid"),
+            fee_item_uid=self._required(form, "fee_item_uid"),
+            total_cents=total,
+            allocated_base_cents=allocated,
+            transaction_reference=self._optional(form, "combined_reference"),
+            actor_user_id=self.actor_user_id,
+            actor_role=self.actor_role,
+            actor_has_revenue_access=self.actor_has_revenue_access,
+            idempotency_key=self._required(form, "idempotency_key"),
+            scoped_case_uid=scoped_case_uid,
+        )
+
     def record_client_refund(self, form: dict, upload) -> dict:
         from revenue.money import aud_cents
 

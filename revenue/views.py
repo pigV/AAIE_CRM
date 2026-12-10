@@ -111,6 +111,32 @@ def _hidden_security(csrf: str, token: str, suffix: str) -> str:
     )
 
 
+def _combined_collection_form(source: dict, options: list, action: str, csrf: str, token: str) -> str:
+    payment_uid = str(source["payment_uid"])
+    choices = "".join(
+        f'<option value="{escape(item["fee_item_uid"], quote=True)}">'
+        f'{escape(item["description"])} · 未收 {_aud_money(item["outstanding_base_cents"])}</option>'
+        for item in options
+    )
+    first_balance = options[0]["outstanding_base_cents"]
+    default_amount = f"{first_balance // 100}.{first_balance % 100:02d}" if len(options) == 1 else ""
+    return f"""<details class="revenue-inline-payment">
+      <summary>分配同笔到账的余额</summary>
+      <form class="revenue-action-form" method="post" action="{escape(action, quote=True)}">
+        {_hidden_security(csrf, token, "combined-" + payment_uid)}
+        <input type="hidden" name="source_payment_uid" value="{escape(payment_uid, quote=True)}">
+        <label>分配到<select name="fee_item_uid" required>{choices}</select></label>
+        <label>同笔到账总额（CNY）<input name="combined_original_total" inputmode="decimal" required></label>
+        <label>本次分配金额（AUD）<input name="combined_allocated_aud" inputmode="decimal" value="{default_amount}" required></label>
+        <label>原交易单号（选填）<input name="combined_reference" maxlength="160"></label>
+        <label class="revenue-action-form__wide"><span><input type="checkbox" value="1" name="combined_confirmed" required>
+          我已核对付款凭证和到账总额，确认两项收费来自同一笔转账。</span></label>
+        <p class="revenue-action-form__wide">沿用已存凭证，只登记尚未分配的原币金额。</p>
+        <button type="submit" class="primary">保存同笔到账分配</button>
+      </form>
+    </details>"""
+
+
 def _render_client_payment_form(
     payment_options: list[dict], payment_methods: list[dict],
     csrf: str, token: str, operator_badge: str,
@@ -1635,24 +1661,32 @@ def render_revenue_case_workbench(
             return pending
         from revenue.historical_receipt_views import _editor
         entry = data.get("collection_entry") or {}
-        records = entry.get("rows") or []
         if entry.get("available") and entry.get("cycles"):
-            pending += _editor(entry, csrf, action_token, new_label="添加收款记录", compact=True)
-        if records:
-            from urllib.parse import urlencode
-            href = '/revenue/historical-receipts?' + urlencode({'student': data['case']['student_id']})
-            pending += f'<p><a href="{escape(href, quote=True)}">补充收款资料和付款凭证</a></p>'
+            pending += _editor(entry, csrf, action_token, new_label="添加收款记录", compact=True,
+                               case_uid=(data.get("case") or {}).get("uid"))
         return pending
 
     def payment_receipt_content() -> str:
+        from revenue.historical_receipt_views import case_payment_controls, case_payment_facts
+        from revenue.historical_receipts import KINDS
+
         payment_cards = []
         case_uid = (data.get("case") or {}).get("uid")
         refund_action = f"/revenue/cases/{quote(str(case_uid), safe='')}/billing/refund" if case_uid else ""
-        for item in data.get("payment_history") or []:
-            evidence = (
-                f'<a href="{escape(str(item["evidence_view_url"]), quote=True)}">查看付款凭证</a>'
-                if item.get("evidence_view_url") else "—"
-            )
+        payment_action = f"/revenue/cases/{quote(str(case_uid), safe='')}/billing/payment" if case_uid else ""
+        history = {item["payment_uid"]: item for item in data.get("payment_history") or []}
+        options = data.get("combined_collection_options") or {}
+        groups = {}
+        for group in data.get("combined_collection_groups") or []:
+            source_uid, supplement_uid = group["source_payment_uid"], group["supplementary_payment_uid"]
+            if source_uid in history and supplement_uid in history:
+                groups[source_uid] = groups[supplement_uid] = group
+
+        def evidence_link(item):
+            url = item.get("evidence_view_url")
+            return f'<a href="{escape(str(url), quote=True)}">查看付款凭证</a>' if url else "—"
+
+        def entry(item, *, part_of_combined=False):
             receipt = (
                 f'<a href="{escape(str(item["receipt_view_url"]), quote=True)}">{escape(str(item.get("receipt_number") or "查看收据"))}</a>'
                 if item.get("receipt_view_url") else "待生成"
@@ -1666,21 +1700,64 @@ def render_revenue_case_workbench(
                 item, refund_action, csrf, action_token,
                 can_record=bool(refund_action) and not mobile and bool(data.get("can_record_client_refund", data.get("can_administer", True))),
             )
-            payment_cards.append('<div class="revenue-payment-entry">' + definition_list(visa_identity + [
+            receipt_context = [] if part_of_combined else [
                 ("收款日期", render_value(item.get("date_display"))),
                 ("付款方式", render_value(item.get("method_label"))),
-                ("实际到账", _currency_money(str(item.get("currency_code") or "AUD"), int(item.get("actual_amount_cents") or 0))),
+                ("付款凭证", evidence_link(item)),
+            ]
+            combine_form = ""
+            target_options = options.get(item["payment_uid"])
+            if target_options and payment_action and not mobile and data.get("can_record_client_payment"):
+                combine_form = _combined_collection_form(item, target_options, payment_action, csrf, action_token)
+            return '<div class="revenue-payment-entry">' + definition_list(visa_identity + receipt_context + [
+                ("本项分配的原币金额" if part_of_combined else "实际到账",
+                 _currency_money(str(item.get("currency_code") or "AUD"), int(item.get("actual_amount_cents") or 0))),
                 ("基础服务费已收", _aud_money(int(item.get("allocated_base_cents") or 0))),
                 ("GST 已收", _aud_money(int(item.get("gst_cents") or 0))),
-                ("付款凭证", evidence),
                 ("收据", receipt),
-            ]) + refund_controls + "</div>")
-        empty_message = "暂无收款记录"
-        if any(r["status"] != "cancelled" for r in data.get("historical_collections") or []):
-            empty_message = "暂无普通收费收款记录；历史收款及凭证见上方核对。"
+            ]) + combine_form + refund_controls + "</div>"
+
+        shown = set()
+        for uid, item in history.items():
+            if uid not in groups:
+                payment_cards.append(entry(item))
+                continue
+            group = groups[uid]
+            source_uid = group["source_payment_uid"]
+            if source_uid in shown:
+                continue
+            shown.add(source_uid)
+            source = history[source_uid]
+            payment_cards.append(
+                '<article class="revenue-payment-entry"><h4>同笔到账合计</h4>'
+                + definition_list([
+                    ("实际到账", _currency_money(source["currency_code"], group["gross_original_cents"])),
+                    ("收款日期", render_value(source.get("date_display"))),
+                    ("付款方式", render_value(source.get("method_label"))),
+                    ("付款凭证", evidence_link(source)),
+                ] + ([("交易单号", render_value(group["transaction_reference"]))] if group.get("transaction_reference") else []))
+                + entry(source, part_of_combined=True)
+                + entry(history[group["supplementary_payment_uid"]], part_of_combined=True) + '</article>'
+            )
+        can_record_history = not mobile and data.get(
+            "can_record_historical_receipts", data.get("can_administer", False)
+        )
+        for record in data.get("historical_collections") or []:
+            if record["status"] == "cancelled":
+                continue
+            kind = KINDS.get(record.get("service_kind"), "服务费")
+            controls = (
+                case_payment_controls(record, data.get("collection_entry") or {}, csrf, action_token, case_uid)
+                if can_record_history else ""
+            )
+            payment_cards.append(
+                '<article class="revenue-payment-entry">'
+                f'<h4>历史收款 · {escape(kind)}</h4>'
+                + definition_list(case_payment_facts(record)) + controls + '</article>'
+            )
         return (
             '<div class="revenue-history-group"><h3>收款记录</h3>'
-            + ("".join(payment_cards) or '<p class="revenue-empty">' + empty_message + '</p>')
+            + ("".join(payment_cards) or '<p class="revenue-empty">暂无收款记录</p>')
             + '</div>'
         )
 
@@ -1820,7 +1897,11 @@ def render_revenue_case_workbench(
     student_name = str(summary.get("student_name") or "姓名待关联")
     student_id = str(summary.get("student_id") or "—")
     from revenue.historical_receipt_views import render_case_summary
-    historical_html = render_case_summary(data.get("historical_collections") or [], student_id, mobile)
+    historical_records = data.get("historical_collections") or []
+    history_shown_inline = any(
+        record["status"] != "cancelled" for record in historical_records
+    ) and any(section["key"] == "invoice_payment_receipt" for section in data.get("sections") or [])
+    historical_html = "" if history_shown_inline else render_case_summary(historical_records, student_id, mobile)
     return f"""
     <link rel="stylesheet" href="/assets/revenue.css">
     <link rel="stylesheet" href="/assets/historical-receipts.css?v=20261127b">

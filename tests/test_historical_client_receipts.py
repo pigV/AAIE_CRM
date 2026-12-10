@@ -185,4 +185,100 @@ class HistoricalWorkbenchDisplayTests(unittest.TestCase):
   record={'service_kind':'client_service','status':'confirmed','agreed_aud_cents':220000,'actual_cents':220000,'settled_aud_cents':220000,'currency_code':'AUD'}
   data={'schema_version':'revenue.v1','title':'收费与佣金档案','sections':[{'key':'invoice_payment_receipt','title':'收款、收据与历史发票'}],'historical_collections':[record]}
   html=render_revenue_case_workbench(data,mobile=True)
-  self.assertIn('历史已收清',html);self.assertNotIn('暂无收款记录',html);self.assertIn('历史收款及凭证见上方核对',html)
+  self.assertIn('历史已收清',html);self.assertNotIn('暂无收款记录',html)
+
+
+class HistoricalReceiptCaseFlowTests(HistoricalReceiptFixture, unittest.TestCase):
+ def test_existing_case_shows_draft_and_confirmed_facts_once_with_protected_evidence(self):
+  from revenue.services import RevenueService
+  from revenue.views import render_revenue_case_workbench
+  from revenue.workbench import RevenueWorkbench
+
+  service = RevenueService(RevenueRepository(self.c))
+  case = service.open_case(100, 1, 'workbench-case')
+  record = self.save(claimed_received=False, currency_code='CNY', actual_cents=538632,
+                     received_date='2026-12-01', method_code='alipay',
+                     agreed_aud_cents=None, settled_aud_cents=None)
+  document = service.register_document('historical_payment_evidence', '/test/proof.png',
+                                      'a' * 64, 'image/png', 10, 'upload', 1, 'record-proof')
+  self.s.attach(record['uid'], document['uid'], 'payment_evidence', 'attach')
+  proof_path = f'/revenue/documents/{document["uid"]}/view'
+
+  def payment_history(*, mobile=False, can_record=True):
+   data = RevenueWorkbench(self.c).load(case['uid'])
+   data['can_record_historical_receipts'] = can_record
+   html = render_revenue_case_workbench(data, 'csrf', 'token', mobile=mobile)
+   return html.split('id="revenue-case-invoice_payment_receipt"', 1)[1].split('</section>', 1)[0]
+
+  draft = payment_history()
+  for text in ('待确认', 'CNY 5,386.32', '2026-12-01', '支付宝', proof_path):
+   self.assertIn(text, draft)
+  self.assertIn('补充或修改核对资料', draft)
+  self.assertNotIn('action="/revenue/historical/confirm"', draft)
+  self.assertNotIn('action="/revenue/historical/save"', payment_history(can_record=False))
+  mobile = payment_history(mobile=True)
+  self.assertIn(proof_path, mobile)
+  self.assertNotIn('method="post"', mobile)
+  for table in ('revenue_payments', 'revenue_fee_items', 'revenue_ledger_entries'):
+   self.assertEqual(0, self.c.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0])
+
+  record = self.s.save({**record, 'expected_revision': record['revision'], 'review_uid': record['uid'],
+                        'claimed_received': True}, 'case-draft')
+  ready = payment_history()
+  self.assertIn('action="/revenue/historical/confirm"', ready)
+  self.assertIn(f'name="return_case_uid" value="{case["uid"]}"', ready)
+  self.assertIn('name="acknowledged" value="1" required', ready)
+  self.assertNotIn('action="/revenue/historical/confirm"', payment_history(mobile=True))
+  self.assertNotIn('action="/revenue/historical/confirm"', payment_history(can_record=False))
+
+  self.s.confirm(record['uid'], record['revision'], 'case-confirm', acknowledged=True)
+  confirmed = payment_history()
+  self.assertIn('已收款', confirmed)
+  self.assertIn(proof_path, confirmed)
+  self.assertEqual(1, confirmed.count('CNY 5,386.32'))
+  self.assertNotIn('action="/revenue/historical/confirm"', confirmed)
+  self.assertNotIn('基础服务费已收', confirmed)
+  self.assertNotIn('GST 已收', confirmed)
+  for table, count in (('revenue_payments', 1), ('revenue_fee_items', 0), ('revenue_receipts', 0),
+                       ('revenue_invoices', 0), ('revenue_ledger_entries', 2)):
+   self.assertEqual(count, self.c.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0])
+
+ def test_confirmation_returns_only_to_the_review_case_and_reloads_as_received(self):
+  from unittest.mock import patch
+  import app
+  from revenue.services import RevenueService
+  from revenue.views import render_revenue_case_workbench
+  from revenue.workbench import RevenueWorkbench
+
+  class Handler:
+   user = {'id': 1, 'role_name': 'Admin'}
+   files = []
+   _execute_revenue_action = app.CRMHandler._execute_revenue_action
+
+   def request_view_mode(self):
+    return 'desktop'
+
+   def error_page(self, message, status):
+    return status, message
+
+   def flash_redirect(self, destination, message, kind):
+    return 303, destination
+
+  case = RevenueService(RevenueRepository(self.c)).open_case(100, 1, 'workbench-case')
+  record = self.save()
+  handler = Handler()
+  handler.form = {'review_uid': record['uid'], 'revision': str(record['revision']),
+                  'idempotency_key': 'workbench-confirm', 'return_case_uid': case['uid']}
+  with patch.object(app.db, 'connect', return_value=self.c), patch.object(app.db, '_release_connection'):
+   self.assertEqual(400, app.CRMHandler.revenue_action(handler, 'POST', 'historical/confirm')[0])
+   self.assertEqual(0, self.c.execute('SELECT COUNT(*) FROM revenue_payments').fetchone()[0])
+   handler.form['acknowledged'] = '1'
+   self.assertEqual((303, f'/revenue/cases/{case["uid"]}#revenue-case-invoice_payment_receipt'),
+                    app.CRMHandler.revenue_action(handler, 'POST', 'historical/confirm'))
+   handler.form['return_case_uid'] = 'https://example.invalid/'
+   self.assertEqual((303, '/revenue/historical-receipts?student=S-REVENUE'),
+                    app.CRMHandler.revenue_action(handler, 'POST', 'historical/confirm'))
+
+  self.assertEqual(1, self.c.execute('SELECT COUNT(*) FROM revenue_payments').fetchone()[0])
+  data = RevenueWorkbench(self.c).load(case['uid'])
+  self.assertIn('历史已收清', render_revenue_case_workbench(data))

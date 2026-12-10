@@ -150,7 +150,7 @@ class ClientPaymentService:
 
     def _payment_authority(self, fee, actor_user_id):
         """School fees require a signed contract; independent Visa fees an exact case."""
-        from revenue.visa_fee_policy import VISA_FEE_KINDS, visa_subclass
+        from revenue.visa_fee_policy import VISA_FEE_KINDS, fee_visa_case, visa_subclass
         snapshot = json.loads(str(fee["rule_snapshot_json"] or "{}"))
         items = snapshot.get("items", []) if isinstance(snapshot, dict) else []
         if any(isinstance(item, dict) and item.get("contract_id") is not None for item in items):
@@ -159,14 +159,33 @@ class ClientPaymentService:
             raise ValueError("收费依据缺失，请核对合同或签证案件。")
         item = items[0]
         kind = VISA_FEE_KINDS.get(str(fee["milestone_code"]))
-        if (not kind or not item.get("visa_case_id")
+        if (not kind
                 or item.get("application_cycle_id") != fee["application_cycle_id"]
                 or item.get("milestone_code") != fee["milestone_code"]
                 or item.get("net_cents") != fee["net_cents"]
                 or item.get("gst_cents", 0) != fee["gst_cents"]):
             # Preserve the established fail-closed contract diagnostic.
             return self._ensure_fee_item_contract_link(fee, actor_user_id)
-        visa = self.connection.execute("SELECT * FROM visa_cases WHERE id=?", (item["visa_case_id"],)).fetchone()
+        visa_case_id = item.get("visa_case_id")
+        if not visa_case_id and fee["milestone_code"] == "guardian-590" and item.get("parent_guardian_intake"):
+            if self.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='view' AND name='revenue_confirmed_guardian_fee_cases'"
+            ).fetchone():
+                binding = self.connection.execute(
+                    "SELECT visa_case_id FROM revenue_confirmed_guardian_fee_cases WHERE fee_item_id=?",
+                    (fee["id"],),
+                ).fetchone()
+                visa_case_id = binding["visa_case_id"] if binding else None
+            if not visa_case_id:
+                case = fee_visa_case(self.connection, fee["uid"])
+                message = (
+                    "该收费已关联陪读签证案件，收款依据请交财务核对。"
+                    if case else "该收费尚未关联陪读签证案件，请由工作人员核对陪读申请人并确认建案。"
+                )
+                raise ValueError(message + "本次收款未登记。若同一笔款项已登记，请勿重复登记。")
+        if not visa_case_id:
+            return self._ensure_fee_item_contract_link(fee, actor_user_id)
+        visa = self.connection.execute("SELECT * FROM visa_cases WHERE id=?", (visa_case_id,)).fetchone()
         expected = {"guardian_590": "590", "visitor_600": "600", "student_visa": "500"}.get(kind)
         actual_subclass = visa_subclass(dict(visa)) if visa else None
         legacy_renewal = bool(visa and actual_subclass is None

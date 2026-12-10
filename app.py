@@ -30555,6 +30555,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 return self.error_page("收据未生成：" + detail, HTTPStatus.BAD_REQUEST)
             if action_name.startswith("historical/"):
                 return self.error_page(detail if any("\u4e00" <= ch <= "\u9fff" for ch in detail) else "核对资料无效或版本已变化，请刷新后重试。", HTTPStatus.BAD_REQUEST)
+            if action_name == "billing/payment" and "source_payment_uid" in self.form and not payment_json:
+                message = detail if any("\u4e00" <= ch <= "\u9fff" for ch in detail) else "同笔到账分配未保存，请核对交易单号、金额和收费项目。"
+                return self.error_page(message, HTTPStatus.BAD_REQUEST)
             if payment_json:
                 if "allocation exceeds Fee Item final base" in detail:
                     message = "本次收款分配金额不能超过当前未收金额。"
@@ -30908,16 +30911,35 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 if not sid:
                     sid = connection.execute("SELECT student_id FROM revenue_historical_receipts WHERE uid=?", (result["uid"],)).fetchone()[0]
                 destination = "/revenue/historical-receipts?" + urlencode({"student":sid})
+                return_case_uid = str(self.form.get("return_case_uid") or "").strip()
+                if return_case_uid and result.get("application_cycle_id") is not None:
+                    return_case = connection.execute(
+                        """SELECT uid FROM revenue_commercial_cases
+                           WHERE uid=? AND student_id=? AND application_cycle_id=?""",
+                        (return_case_uid, sid, result["application_cycle_id"]),
+                    ).fetchone()
+                    if return_case:
+                        destination = desktop_case_url(return_case[0]) + "#revenue-case-invoice_payment_receipt"
                 message = "历史收款核对已保存。" if action_name != "historical/confirm" else "历史实际收款已确认；没有新增收费或发票。"
             elif action_name == "billing/payment":
-                if upload is None:
+                combined = "source_payment_uid" in self.form
+                if combined:
+                    if not scoped_case_uid or upload is not None:
+                        raise ValueError("请从该收费档案分配同笔到账，并沿用已有付款凭证。")
+                    actions.record_combined_client_payment(self.form, scoped_case_uid=scoped_case_uid)
+                elif upload is None:
                     raise ValueError("普通收款必须上传付款凭证；历史资料请使用历史收款核对。")
-                actions.record_client_payment(self.form, upload)
+                else:
+                    actions.record_client_payment(self.form, upload)
                 destination = (
                     desktop_case_url(scoped_case_uid)
                     if scoped_case_uid else "/revenue/billing"
                 )
-                message = "客户收款已确认并分配。"
+                if combined:
+                    destination += "#revenue-case-invoice_payment_receipt"
+                    message = "同笔到账余额已分配。"
+                else:
+                    message = "客户收款已确认并分配。"
             elif action_name == "billing/correct-service-fee":
                 from revenue.fee_corrections import correct_service_fee
 
@@ -62303,7 +62325,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             db._release_connection(connection)
         if not has_active_transfer:
             return ""
-        if require_acceptance and len(branches) == 1:
+        if len(branches) == 1:
             branch_id = int(branches[0]["branch_id"])
             return f'<input type="hidden" name="transfer_branch_id" value="{branch_id}">'
         if not branches:
@@ -62383,9 +62405,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 except TransferV2AdmissionsError as error:
                     raise TransferV2BusinessRecordError(str(error)) from error
             return branch_id
-        if require_acceptance and not raw and len(available) == 1:
+        if not raw and len(available) == 1:
             return int(available[0]["branch_id"])
         if not raw:
+            if require_confirmed_payment and not available:
+                raise TransferV2BusinessRecordError("请先在付款页保存并确认该学校的付款凭证，再保存 CoE。")
             raise TransferV2BusinessRecordError(
                 "请选择精确的 Transfer V2 Target Branch"
             )
@@ -72170,6 +72194,25 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         </section>
         """
 
+    def transfer_payment_review_details_html(self, connection, student_id, stored_form):
+        if not active_transfer_v2_branches(connection, str(student_id)):
+            return ""
+        currency = str(stored_form.get("currency") or "").strip()
+        currencies = "".join(
+            f'<option value="{code}"{" selected" if code == currency else ""}>{code}</option>'
+            for code in ("AUD", "CNY", "USD")
+        )
+        date_input = crm_display_date_input("paid_date", stored_form.get("paid_date") or "")
+        amount = esc(stored_form.get("amount") or "")
+        return f"""<fieldset class="review-fields">
+            <legend>学校付款资料</legend>
+            <label>实际付款金额<input type="number" name="amount" min="0.01" step="0.01"
+                value="{amount}" aria-required="true"></label>
+            <label>币种<select name="currency" aria-required="true"><option value="">请选择</option>{currencies}</select></label>
+            <label>支付日期 {date_input}</label>
+            <small>请按本次付款凭证填写金额、币种和日期，然后确认保存。</small>
+        </fieldset>"""
+
     def upload_review(self, method, student_id, token):
         from business_changes.snapshots import read_scope
         folder, metadata = load_upload_review(token)
@@ -72324,6 +72367,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 </article>"""
             )
         cycle_selection = self.coe_cycle_selection_html(student_id, stored_form=metadata.get("form")) if module == "COE + OSHC" else ""
+        payment_details = ""
+        if module == "Payments":
+            with read_scope(db) as connection:
+                payment_details = self.transfer_payment_review_details_html(
+                    connection, student_id, metadata.get("form") or {},
+                )
         if module == 'Offer' and not (metadata.get('form') or {}).get('transfer_branch_id') and record_picker_and_uploader.upload_context_from_form(metadata.get('form') or {}) is None:
             from reviewed_upload_workflow import render_offer_cycle_selection
             with db.read_snapshot() as connection:
@@ -72335,6 +72384,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             <input type="hidden" name="csrf" value="{esc(self.csrf)}">
             {'<p class="upload-review-warning" role="alert" hidden data-coe-review-error></p>' if module == 'COE + OSHC' else ''}
             {cycle_selection}
+            {payment_details}
             {"".join(cards)}
             <div class="review-actions upload-review-actions">
               <button class="primary upload-review-confirm-action" type="submit">Confirm Selected / 确认选中文件</button>
@@ -73050,6 +73100,15 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         allow_single_offer=(module == "Payments"),
                     )
                 if module == "Payments" and transfer_branch_id is not None:
+                    # The regular upload opens Review before collecting payment details.
+                    for field in ("amount", "currency", "paid_date"):
+                        if field in self.form:
+                            stored_form[field] = self.form[field]
+                    selected_count = sum(
+                        self.form.get(f"confirm_item_{item['index']}") == "1" for item in pending_files
+                    )
+                    if selected_count > 1:
+                        raise TransferV2BusinessRecordError("每笔学校付款请确认一份凭证。其余文件可逐笔处理。")
                     try:
                         payment_amount = float(stored_form.get("amount") or 0)
                         payment_date = crm_normalized_date_form_value(
@@ -73057,15 +73116,16 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         )
                     except (ValueError, TypeError):
                         raise TransferV2BusinessRecordError(
-                            "付款金额或支付日期无效，请重新填写并上传凭证。"
+                            "付款金额或支付日期无效，请在本页更正。"
                         )
                     if (
                         not math.isfinite(payment_amount)
                         or payment_amount <= 0
                         or not payment_date
+                        or not str(stored_form.get("currency") or "").strip()
                     ):
                         raise TransferV2BusinessRecordError(
-                            "转学付款需要金额、支付日期和凭证；请使用新增付款记录一并提交。"
+                            "请在本页填写学校付款金额、币种和支付日期，再确认凭证。"
                         )
                     stored_form = dict(stored_form, paid_date=payment_date)
                 if module == "Offer" and transfer_branch_id is not None:

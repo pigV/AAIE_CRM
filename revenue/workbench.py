@@ -159,7 +159,11 @@ class RevenueWorkbench:
             (case_id,),
         )
         fee_items = self._client_fee_items(case_id)
-        payments = self._case_payments(case_id)
+        from revenue.historical_receipt_views import page_data
+        collection_entry = page_data(self.connection, student_id, cycle_id=cycle_id)
+        historical_collections = collection_entry["rows"]
+        historical_payment_ids = {row["payment_id"] for row in historical_collections if row["payment_id"]}
+        payments = [item for item in self._case_payments(case_id) if item["id"] not in historical_payment_ids]
         payment_ids = [int(row["id"]) for row in payments]
         receipts = self._receipts(payment_ids)
         contract = self._one(
@@ -204,6 +208,7 @@ class RevenueWorkbench:
         ]
         payment_history = [self._payment_summary(item) for item in payments]
         payment_refund_details(self.connection, [row for row in payment_history if row["refundable"]])
+        combined_groups, combined_options = self._combined_collections(case_id, client_billing_summary)
         receipt_records = [self._receipt_summary(item) for item in receipts]
         evidence_records = [
             {
@@ -230,14 +235,9 @@ class RevenueWorkbench:
             "exceptions": exceptions,
             "timeline_audit": audit,
         }
-        from revenue.historical_receipts import reviews
-        from revenue.historical_receipt_views import page_data
-        collection_entry = page_data(self.connection, case["student_id"])
-        collection_entry["cycles"] = [c for c in collection_entry["cycles"] if c["id"] == cycle["id"]]
-        collection_entry["rows"] = [r for r in collection_entry["rows"] if r["application_cycle_id"] == cycle["id"]]
         return {
             "schema_version": "revenue.v1",
-            "historical_collections": reviews(self.connection, cycle["id"]),
+            "historical_collections": historical_collections,
             "collection_entry": collection_entry,
             "case": case,
             "cycle": cycle,
@@ -249,6 +249,8 @@ class RevenueWorkbench:
             "client_payment_action": RevenueReadModels(self.connection)._workspace_action(
                 "billing", case_uid=case_uid) if fee_items else None,
             "payment_history": payment_history,
+            "combined_collection_groups": combined_groups,
+            "combined_collection_options": combined_options,
             "receipt_records": receipt_records,
             "evidence_records": evidence_records,
             "technical_information": {
@@ -377,6 +379,54 @@ class RevenueWorkbench:
             "receipt_number": item.get("receipt_number"),
             "receipt_view_url": item.get("receipt_view_url"),
         }
+
+    def _combined_collections(self, case_id, billing_summary):
+        if not self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='revenue_combined_collections'"
+        ).fetchone():
+            return [], {}
+        groups = self._rows(
+            """SELECT source.uid source_payment_uid, supplement.uid supplementary_payment_uid,
+                      g.gross_original_cents,g.transaction_reference
+                 FROM revenue_combined_collections g
+                 JOIN revenue_payments source ON source.id=g.source_payment_id
+                 JOIN revenue_payments supplement ON supplement.id=g.supplementary_payment_id
+                 JOIN revenue_client_payment_allocations a ON a.payment_id=source.id
+                 JOIN revenue_fee_items fee ON fee.id=a.fee_item_id
+                WHERE fee.commercial_case_id=? ORDER BY g.id""",
+            (case_id,),
+        )
+        balances = {entry["fee_item_uid"]: entry for entry in billing_summary
+                    if entry.get("outstanding_base_cents") and not entry.get("allocation_pending")}
+        if not balances:
+            return groups, {}
+        options = {}
+        for row in self._rows(
+            """SELECT source.uid AS payment_uid, target.uid AS fee_uid
+                 FROM revenue_payments source
+                 JOIN revenue_client_payment_allocations a ON a.payment_id=source.id
+                 JOIN revenue_fee_items fee ON fee.id=a.fee_item_id
+                 JOIN revenue_documents proof ON proof.id=source.evidence_document_id
+                 JOIN revenue_fee_items target ON target.commercial_case_id=fee.commercial_case_id
+                   AND target.billing_account_id=fee.billing_account_id AND target.id<>fee.id
+                 JOIN revenue_confirmed_guardian_fee_cases authority ON authority.fee_item_id=target.id
+                WHERE fee.commercial_case_id=? AND target.milestone_code='guardian-590'
+                  AND target.status!='cancelled' AND source.currency_code='CNY'
+                  AND source.status='confirmed' AND source.counterparty_kind='client'
+                  AND source.payment_direction='received'
+                  AND proof.document_kind='client_payment_evidence'
+                  AND NOT EXISTS (SELECT 1 FROM revenue_combined_collections g
+                         WHERE g.source_payment_id=source.id OR g.supplementary_payment_id=source.id)
+                  AND NOT EXISTS (SELECT 1 FROM revenue_refunds r
+                         WHERE r.payment_uid=source.uid AND r.status IN ('requested','approved','paid'))
+                  AND NOT EXISTS (SELECT 1 FROM revenue_ledger_entries e
+                         WHERE e.source_uid=source.uid AND e.event_type IN ('refund','reversal'))
+                ORDER BY target.id""",
+            (case_id,),
+        ):
+            if row["fee_uid"] in balances:
+                options.setdefault(row["payment_uid"], []).append(balances[row["fee_uid"]])
+        return groups, options
 
     @classmethod
     def _receipt_summary(cls, item):

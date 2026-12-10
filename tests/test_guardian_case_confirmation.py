@@ -1,5 +1,7 @@
 """The intake receivable and the staff's decision to open a 590 case are separate."""
 import json
+from pathlib import Path
+import sqlite3
 import unittest
 from tests import test_parent_guardian_intake_fee as support
 from tests.test_transfer_intake_handoff import NOW
@@ -27,6 +29,112 @@ class GuardianCaseConfirmationTests(unittest.TestCase):
         self.assertEqual(0,self.c.execute('SELECT count(*) FROM visa_cases').fetchone()[0])
         self.assertIsNone(result['visa_case_id'])
         self.assertEqual(0,self.c.execute('SELECT count(*) FROM revenue_payments').fetchone()[0])
+
+    def _record_guardian_payment(self, fee_uid):
+        from revenue.client_payments import ClientPaymentService
+        from revenue.repository import RevenueRepository
+
+        return ClientPaymentService(RevenueRepository(self.c)).record_client_payment(
+            fee_item_uid=fee_uid, payment_method_code='alipay',
+            actual_currency_code='CNY', actual_amount_cents=402900,
+            allocated_base_cents=90000, received_date=NOW[:10],
+            external_reference=None, evidence_document_uid=None,
+            actor_user_id=1, actor_role='Admin', actor_has_revenue_access=True,
+            idempotency_key='record-parent-payment',
+        )
+
+    def test_unbound_intake_fee_explains_staff_confirmation_without_mutating_records(self):
+        fee_uid = self.f.submit()['aggregate_uid']
+        with self.assertRaisesRegex(ValueError, '工作人员.*确认建案.*请勿重复登记'):
+            self._record_guardian_payment(fee_uid)
+
+        self.assertEqual(0, self.c.execute('SELECT count(*) FROM visa_cases').fetchone()[0])
+        self.assertEqual(0, self.c.execute('SELECT count(*) FROM revenue_payments').fetchone()[0])
+        self.assertEqual([('guardian-590', 90000)], self.f.fee_rows())
+
+    def test_bound_intake_fee_explains_finance_review_without_duplicate_payment(self):
+        fee_uid = self.f.submit()['aggregate_uid']
+        self.bind(self.insert_case())
+        self.c.commit()
+        with self.assertRaisesRegex(ValueError, '已关联.*请交财务核对.*请勿重复登记'):
+            self._record_guardian_payment(fee_uid)
+
+        self.assertEqual(1, self.c.execute('SELECT count(*) FROM visa_cases').fetchone()[0])
+        self.assertEqual(0, self.c.execute('SELECT count(*) FROM revenue_payments').fetchone()[0])
+        self.assertEqual([('guardian-590', 90000)], self.f.fee_rows())
+
+    def _apply_guardian_payment_migrations(self):
+        migrations = Path(__file__).resolve().parents[1] / 'migrations'
+        authority = '20261210_064_confirmed_guardian_fee_authority'
+        for name in ('20261125_056_visa_payment_authority',
+                     '20261125_057_visa_allocation_recheck',
+                     '20261125_058_visa_receipt_snapshots',
+                     '20261210_062_cn_personal_payment_method', authority):
+            self.c.executescript((migrations / f'{name}.sql').read_text())
+        check = (migrations / 'checks' / f'{authority}_forward_check.sql').read_text()
+        self.assertEqual(1, self.c.execute(check).fetchone()[0])
+
+    def test_staff_bound_intake_fee_can_be_collected_and_receipted_without_snapshot_edit(self):
+        from revenue.client_payments import ClientPaymentService
+        from revenue.repository import RevenueRepository
+        from tests.revenue_secure_test_support import managed_secure_directory
+
+        fee_uid = self.f.submit()['aggregate_uid']
+        case_id = self.insert_case()
+        self.c.execute('UPDATE visa_cases SET visa_subclass=NULL WHERE id=?', (case_id,))
+        self.bind(case_id)
+        original = tuple(self.c.execute('SELECT * FROM revenue_rule_snapshots').fetchone())
+        self.c.commit()
+        self._apply_guardian_payment_migrations()
+
+        payment = self._record_guardian_payment(fee_uid)
+        self.assertEqual(payment, self._record_guardian_payment(fee_uid))
+        receipt = ClientPaymentService(RevenueRepository(self.c)).issue_client_receipt(
+            payment_uid=payment['uid'], document_root=managed_secure_directory(self) / 'pdf',
+            actor_user_id=1, actor_role='Admin', actor_has_revenue_access=True,
+            idempotency_key='issue-parent-receipt', issuer_name='AAIE TEST',
+            issuer_abn='12345678901',
+        )['snapshot']
+        self.assertEqual((case_id, 'Parent Father', 991, 'CNY', 402900, 90000), (
+            receipt['visa_case_id'], receipt['applicant_name'], receipt['application_cycle_id'],
+            receipt['actual_currency_code'], receipt['actual_amount_cents'], receipt['allocated_base_cents'],
+        ))
+        self.assertEqual(original, tuple(self.c.execute('SELECT * FROM revenue_rule_snapshots').fetchone()))
+        self.assertEqual(1, self.c.execute('SELECT count(*) FROM revenue_payments').fetchone()[0])
+        self.assertEqual(0, self.c.execute('SELECT count(*) FROM revenue_fee_item_contract_links').fetchone()[0])
+
+    def test_guardian_payment_guards_require_the_exact_active_staff_bound_case(self):
+        fee_uid = self.f.submit()['aggregate_uid']
+        case_id = self.insert_case()
+        wrong_case_id = self.insert_case('Other Parent')
+        self.bind(case_id)
+        self.c.commit()
+        self._apply_guardian_payment_migrations()
+        fee_id, commercial_case_id = self.c.execute(
+            'SELECT id, commercial_case_id FROM revenue_fee_items WHERE uid=?', (fee_uid,)
+        ).fetchone()
+        for scenario, rejected_id in (('other parent', wrong_case_id),
+                                      ('changed confirmation', wrong_case_id),
+                                      ('archived case', case_id)):
+            with self.subTest(scenario=scenario):
+                self.c.execute('SAVEPOINT invalid_binding')
+                if scenario == 'changed confirmation':
+                    self.c.execute('''UPDATE revenue_idempotency_receipts
+                        SET result_json=json_set(result_json,'$.visa_case_id',?)
+                        WHERE idempotency_key='parent-guardian-fee-binding:991' ''', (wrong_case_id,))
+                if scenario == 'archived case':
+                    self.c.execute('UPDATE visa_cases SET archived_at=? WHERE id=?', (NOW, case_id))
+                with self.assertRaisesRegex(sqlite3.IntegrityError, 'student/cycle/snapshot mismatch'):
+                    self.c.execute('''INSERT INTO revenue_fee_item_visa_links
+                        (uid, fee_item_id, visa_case_id, commercial_case_id, created_by, created_at)
+                        VALUES('invalid-guardian-link', ?, ?, ?, 1, ?)''',
+                        (fee_id, rejected_id, commercial_case_id, NOW))
+                self.c.execute('ROLLBACK TO invalid_binding')
+                self.c.execute('RELEASE invalid_binding')
+        self.c.execute('UPDATE visa_cases SET archived_at=? WHERE id=?', (NOW, case_id))
+        with self.assertRaises(ValueError):
+            self._record_guardian_payment(fee_uid)
+        self.assertEqual(0, self.c.execute('SELECT count(*) FROM revenue_payments').fetchone()[0])
 
     def test_explicit_case_binding_reuses_exact_fee_and_immutable_snapshot(self):
         result=self.f.submit(); before=[tuple(r) for r in self.c.execute('SELECT * FROM revenue_rule_snapshots')]

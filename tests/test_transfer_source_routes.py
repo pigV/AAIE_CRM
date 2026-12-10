@@ -155,6 +155,43 @@ class SourceConfirmationRouteTests(TestCase):
 
 
 class TransferPaymentEntryTests(TestCase):
+    def test_offer_upload_resolves_only_active_target_without_a_selection(self):
+        branch = {"branch_id": 34, "case_id": 29, "school_name_snapshot": "Synthetic School"}
+        namespace = dict(active_transfer_v2_branches=lambda *_args, **_kwargs: (branch,),
+                         form_text_value=lambda f, k: f.get(k, ""))
+        method = handler_method("transfer_v2_requested_branch_id", namespace)
+        self.assertEqual(34, method(SimpleNamespace(form={}), object(), "S1"))
+
+    def test_coe_without_confirmed_school_payment_explains_prerequisite(self):
+        def branches(_connection, _student_id, **options):
+            return () if options.get("require_confirmed_payment") else ({"branch_id": 34},)
+        namespace = dict(active_transfer_v2_branches=branches, TransferV2BusinessRecordError=ValueError,
+                         form_text_value=lambda f, k: f.get(k, ""))
+        method = handler_method("transfer_v2_requested_branch_id", namespace)
+        with self.assertRaisesRegex(ValueError, "先在付款页.*CoE"):
+            method(SimpleNamespace(form={}), object(), "S1",
+                   require_acceptance=True, require_confirmed_payment=True)
+
+    def test_upload_review_keeps_file_and_accepts_payment_details_from_review(self):
+        metadata = {"module":"Payments", "student_id":"S1", "form":{}, "files":[{"index":0}]}
+        save_pipeline = mock.Mock(side_effect=RuntimeError("validated payment reached save pipeline"))
+        namespace = dict(
+            load_upload_review=lambda *_: (None, metadata), MODULE_REVIEW_CONFIG={"Payments":{"tab":"payments"}},
+            unresolved_upload_review_files=lambda review: review["files"],
+            can_review_module_action=lambda *_: True, quote=lambda s:s, math=__import__("math"),
+            db=SimpleNamespace(one=lambda *a:{"nas_status":"ready"}, connect=object, _release_connection=lambda *_:None),
+            module_document_types=lambda _:[], TransferV2BusinessRecordError=ValueError,
+            crm_normalized_date_form_value=lambda form,key,*_:form.get(key,""),
+            record_picker_and_uploader=SimpleNamespace(upload_context_from_form=save_pipeline),
+        )
+        method = handler_method("upload_review_confirm", namespace)
+        handler = SimpleNamespace(user={"id":1}, form={"confirm_item_0":"1", "document_type_0":"TuitionPaymentProof",
+                                  "amount":"30615.00","currency":"AUD","paid_date":"2026-11-26"},
+                                  flash_redirect=lambda *args:args, transfer_v2_requested_branch_id=lambda *a,**kw:34)
+        with self.assertRaisesRegex(RuntimeError, "validated payment reached save pipeline"):
+            method(handler, "POST", "S1", "review-token")
+        save_pipeline.assert_called_once_with({"amount":"30615.00","currency":"AUD","paid_date":"2026-11-26"})
+
     def test_payment_entry_requires_the_authoritatively_accepted_branch(self):
         namespace = dict(nas=SimpleNamespace(status=lambda:{'ready':True}),
                          can_payment_action=lambda *_:True,esc=lambda value:str(value),

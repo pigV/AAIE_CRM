@@ -3,20 +3,23 @@ from html import escape
 from urllib.parse import urlencode
 from decimal import Decimal
 import json
+from revenue.client_payments import CLIENT_PAYMENT_METHODS
 from revenue.historical_receipts import reviews, summary, KINDS, available
 from revenue.operational_visibility import RevenueOperationalVisibility
 
 def money(cents, currency='AUD'):
     return '待核实' if cents is None else f'{currency} {Decimal(cents) / 100:,.2f}'
 
-def page_data(c, student_id='', review_uid=''):
+def page_data(c, student_id='', review_uid='', *, cycle_id=None):
     c.row_factory = __import__('sqlite3').Row
-    rows = reviews(c, student_id=student_id or None)
+    rows = reviews(c, cycle_id=cycle_id, student_id=student_id or None)
     visibility = RevenueOperationalVisibility(c)
     rows = [r for r in rows if visibility.is_student_visible(r['student_id'])]
     cycles = []
     if student_id and visibility.is_student_visible(student_id):
         cycles = [dict(r) for r in c.execute('SELECT id,student_id,cycle_type,status,education_stream FROM application_cycles WHERE student_id=? ORDER BY id DESC', (student_id,))]
+        if cycle_id is not None:
+            cycles = [cycle for cycle in cycles if cycle['id'] == cycle_id]
     student = None
     if student_id and visibility.is_student_visible(student_id):
         student = dict(c.execute('SELECT * FROM students WHERE student_id=?', (student_id,)).fetchone())
@@ -38,12 +41,16 @@ def _missing_facts(record):
               ('currency_code', '到账币种'), ('received_date', '收款日期'),
               ('method_code', '付款方式')]
     missing = [label for key, label in fields if not record.get(key)]
-    if record['service_kind'] == 'student_visa' and not record.get('visa_case_id'):
+    if record.get('service_kind') == 'student_visa' and not record.get('visa_case_id'):
         missing.append('500签证案件归属')
     return missing
 
 
-def _editor(data, csrf, token, record=None, *, new_label="新增历史收款核对", compact=False):
+def _case_return_field(case_uid):
+    return f'<input type="hidden" name="return_case_uid" value="{_e(case_uid)}">' if case_uid else ''
+
+
+def _editor(data, csrf, token, record=None, *, new_label="新增历史收款核对", compact=False, case_uid=None):
     from revenue.views import _hidden_security
     record = record or {}
     slots = {str(c['id']): [kind for kind in KINDS if not any(
@@ -102,16 +109,69 @@ def _editor(data, csrf, token, record=None, *, new_label="新增历史收款核�
     else:
         fields = f'<fieldset><legend>归属与合同</legend><div class="hcr-fields">{identity}</div></fieldset><fieldset><legend>历史实际收款</legend><div class="hcr-fields">{receipt_confirmation}{payment}</div></fieldset>{source}'
     security = _hidden_security(csrf, token, uid + 'editor')
-    return f'''<details class="hcr-editor{ " hcr-workspace" if compact else ""}" id="{eid}"{ ' open' if editing or not data['rows'] else ''}>
+    opened = ' open' if (editing and not case_uid) or not data['rows'] else ''
+    return f'''<details class="hcr-editor{ " hcr-workspace" if compact else ""}" id="{eid}"{opened}>
       <summary>{'补充或修改核对资料' if editing else new_label}</summary>
       <form method="post" action="/revenue/historical/save" enctype="multipart/form-data" class="hcr-form" data-hcr-editor data-hcr-slots="{_e(json.dumps(slots))}">
-        {security}<input type="hidden" name="student_id" value="{_e(data['student_id'])}">
+        {security}{_case_return_field(case_uid)}<input type="hidden" name="student_id" value="{_e(data['student_id'])}">
         <input type="hidden" name="expected_revision" value="{record.get('revision',0)}"><input type="hidden" name="review_uid" value="{_e(uid)}">
         <p class="hcr-form-note">资料不齐可先保存。金额按历史事实核对，不按现价重算。</p>
         {fields}
         <label>付款凭证（可后补）<input type="file" name="historical_evidence" accept=".pdf,.png,.jpg,.jpeg"><small>支持 PDF、PNG 和 JPG/JPEG，最大 20 MB。</small></label>
         <div class="hcr-form-footer"><span>保存草稿不会产生正式收款、费用或收据。</span><button class="hcr-button hcr-button--primary">保存待核实资料</button></div>
       </form></details>'''
+
+
+def _confirmation_form(record, csrf, token, *, case_uid=None, disabled=False):
+    from revenue.views import _hidden_security
+
+    uid = record['uid']
+    disabled_attr = ' disabled' if disabled else ''
+    return f'''<form method="post" action="/revenue/historical/confirm" class="hcr-confirm-form">
+      {_hidden_security(csrf, token, uid + 'confirm')}{_case_return_field(case_uid)}
+      <input type="hidden" name="review_uid" value="{_e(uid)}">
+      <input type="hidden" name="revision" value="{_e(record['revision'])}">
+      <label class="hcr-ack"><input type="checkbox" name="acknowledged" value="1" required{disabled_attr}>
+        <span>已核对原始金额、币种、日期与来源，确认这是历史实际收款。</span></label>
+      <button class="hcr-button hcr-button--primary"{disabled_attr}>确认历史实际收款</button>
+    </form>'''
+
+
+def case_payment_facts(record):
+    method = CLIENT_PAYMENT_METHODS.get(record.get('method_code'))
+    evidence = record.get('evidence') or []
+
+    def links(kind, label):
+        return ' '.join(
+            f'<a href="/revenue/documents/{_e(doc["document_uid"])}/view">{label}</a>'
+            for doc in evidence if doc['evidence_kind'] == kind
+        )
+
+    return [
+        ('核对状态', '待确认' if record['status'] == 'draft' else _e(summary(record))),
+        ('收款日期', _e(record.get('received_date') or '待核实')),
+        ('付款方式', _e(method[1] if method else '待核实')),
+        ('实际到账', _e(money(record.get('actual_cents'), record.get('currency_code') or '币种待核实'))),
+        ('付款凭证', links('payment_evidence', '查看付款凭证') or '待补'),
+        ('收据', links('external_receipt', '查看历史服务费收据')
+         or ('系统收据已生成' if record.get('system_receipt') else '未生成')),
+    ]
+
+
+def case_payment_controls(record, data, csrf, token, case_uid):
+    if record['status'] != 'draft' or not record.get('uid') or not case_uid or not data.get('cycles'):
+        return ''
+    missing = _missing_facts(record)
+    confirmation = (
+        f'<p class="hcr-pending">待核对：{_e("、".join(missing))}</p>'
+        if missing else _confirmation_form(record, csrf, token, case_uid=case_uid)
+    )
+    return (
+        '<div class="hcr-workspace">'
+        + confirmation
+        + _editor(data, csrf, token, record, case_uid=case_uid)
+        + '</div>'
+    )
 
 
 def render(data, csrf, token, *, mobile=False, can_administer=False, can_record=False):
@@ -139,7 +199,7 @@ def render(data, csrf, token, *, mobile=False, can_administer=False, can_record=
             pending = '<p class="hcr-pending">'+ ('待核对：' + '、'.join(missing) if missing else '资料已填写；确认时将检查归属及重复收费。') + '</p>'
         money_html = f'''<div class="hcr-money"><div class="hcr-actual"><span>原币实际到账</span><strong>{_e(money(r['actual_cents'],r['currency_code'] or '币种待核实'))}</strong></div><dl><div><dt>历史议定服务费</dt><dd>{_e(money(r['agreed_aud_cents']))}</dd></div><div><dt>已核对AUD结算</dt><dd>{_e(money(r['settled_aud_cents']))}</dd></div></dl></div>'''
         contract = {'documented':'原合同已记录','historical_missing':'历史未生成 / 未找到','not_required':'本项无需服务合同'}[r['contract_state']]
-        method = {'au_personal_account':'澳洲私人账号','au_company_account':'澳洲公司账号','wechat':'微信','alipay':'支付宝','cn_personal_account':'国内私人账户'}.get(r['method_code'],'待核实')
+        method = CLIENT_PAYMENT_METHODS.get(r['method_code'], ('', '待核实'))[1]
         facts = f'<dl class="hcr-facts"><div><dt>实际收款日期</dt><dd>{_e(r["received_date"] or "待核实")}</dd></div><div><dt>付款方式</dt><dd>{method}</dd></div><div><dt>历史合同</dt><dd>{contract}</dd></div></dl>'
         if r['service_kind'] == 'student_visa':
             facts = facts.removesuffix('</dl>') + '<div><dt>500学生签证案件</dt><dd>' + _e(r['visa_case_id'] or '待核实') + '</dd></div></dl>'
@@ -159,9 +219,9 @@ def render(data, csrf, token, *, mobile=False, can_administer=False, can_record=
         if editable and can_administer and r['status']=='draft':
             cancel_form = f'''<form method="post" action="/revenue/historical/cancel">{_hidden_security(csrf,token,uid+'cancel')}<input type="hidden" name="review_uid" value="{uid}"><input type="hidden" name="revision" value="{r['revision']}"><button class="hcr-text-button">取消本次核对</button></form>'''
         if editable and r['status']=='draft':
-            disabled = ' disabled' if missing else ''
             reason = '<p class="hcr-confirm-note">请先补齐上方待核对资料，再确认历史收款。</p>' if missing else ''
-            confirm = f'''<div class="hcr-confirm-area">{reason}<form method="post" action="/revenue/historical/confirm" class="hcr-confirm-form">{_hidden_security(csrf,token,uid+'confirm')}<input type="hidden" name="review_uid" value="{uid}"><input type="hidden" name="revision" value="{r['revision']}"><label class="hcr-ack"><input type="checkbox" name="acknowledged" value="1" required{disabled}><span>已核对原始金额、币种、日期与来源；这是历史实际收款，不是新收费。</span></label><button class="hcr-button hcr-button--primary"{disabled}>确认历史实际收款</button></form>{cancel_form}</div>'''
+            form = _confirmation_form(r, csrf, token, disabled=bool(missing))
+            confirm = f'<div class="hcr-confirm-area">{reason}{form}{cancel_form}</div>'
         editor = _editor(data,csrf,token,r) if editable and selected and selected['uid']==uid and r['status'] in ('draft','cancelled') else ''
         owner = f'<p class="hcr-record-owner">{_e(r["student_name"])} {_e(r["student_id"])}</p>' if not sid else ''
         cards.append(f'''<article class="revenue-panel hcr-record"><header class="hcr-record-heading"><div>{owner}<h2>{_e(KINDS[r['service_kind']])}</h2><p>原申请周期 #{r['application_cycle_id']}</p></div><span class="hcr-badge hcr-badge--{badge_class}">{_e(r['summary'])}</span></header><div class="hcr-record-grid"><div class="hcr-record-main">{money_html}{pending}{facts}{source}{editor}</div><aside class="hcr-record-side"><div class="hcr-side-heading"><h3>凭证与收据</h3>{edit_link}</div><dl class="hcr-documents">{''.join(document_rows)}</dl>{upload}</aside></div>{confirm}</article>''')
