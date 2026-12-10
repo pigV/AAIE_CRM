@@ -42,6 +42,36 @@ class SchoolCourseTests(unittest.TestCase):
         self.assertEqual([('language_tuition',600000),('tuition',1200000)], [tuple(r) for r in facts])
         self.assertEqual(120000,self.fixture.candidate(125)['gross_cents'])
 
+    def test_melbourne_language_centre_review_preserves_original_provider_and_title(self):
+        from revenue.school_courses import melbourne_language_centre_provider_evidence, validate_coe_course_owner
+
+        self.db.execute("UPDATE schools SET school_name='Melbourne Language Centre (Acknowledge Education)', "
+                        "sector_key='private' WHERE id=13")
+        school = self.db.execute("SELECT * FROM schools WHERE id=13").fetchone()
+        first_line = ("Acknowledge Education Pty Ltd [00197D] (trading as: Stott's Colleges, "
+                      "Australian Surf Industry Training")
+        next_line = "School, Front Cooking School, Melbourne Language Centre, Affectors Academy)"
+        source = melbourne_language_centre_provider_evidence(f"Provider: {first_line}\n{next_line}\nTelephone: 123")
+        self.assertEqual(source, f"{first_line} {next_line}")
+        entry = {**self.entry('language', 850000, 13), 'sector': 'private'}
+        coe = {'coe_provider': first_line, 'coe_course': 'English for Secondary Schools (1-52 weeks)'}
+        validate_coe_course_owner(self.db, coe, entry, school, review_provider_evidence=source)
+        validate_coe_course_owner(self.db, {**coe, 'coe_provider': source}, entry, school, review_provider_evidence='')
+        with self.assertRaisesRegex(ValueError, '办学机构与实际课程学校不匹配'):
+            validate_coe_course_owner(self.db, coe, entry, school, review_provider_evidence='')
+        with self.assertRaisesRegex(ValueError, '办学机构与实际课程学校不匹配'):
+            validate_coe_course_owner(self.db, {**coe, 'coe_provider': source}, entry, school)
+        with self.assertRaisesRegex(ValueError, '未核对到语言课程证据'):
+            validate_coe_course_owner(self.db, {**coe, 'coe_course': 'Secondary Education'}, entry, school,
+                                      review_provider_evidence=source)
+        with self.assertRaisesRegex(ValueError, '未核对到语言课程证据'):
+            validate_coe_course_owner(self.db, {**coe, 'coe_course': coe['coe_course'] + ' [012345A]'},
+                                      entry, school, review_provider_evidence=source)
+        another_school = self.db.execute('SELECT * FROM schools WHERE id=16').fetchone()
+        with self.assertRaisesRegex(ValueError, '办学机构与实际课程学校不匹配'):
+            validate_coe_course_owner(self.db, coe, {**entry, 'school_id': 16}, another_school,
+                                      review_provider_evidence=source)
+
     def test_new_coe_version_reuses_language_course_and_nonempty_rollback_refuses(self):
         from revenue.repository import RevenueRepository
         from migration_runner import split_sql_statements

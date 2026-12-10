@@ -157,7 +157,35 @@ def school_coe_course_stage(course):
         return "secondary_7_10"
     return ""
 
-def validate_coe_course_owner(connection,coe,entry,school,*,both=False):
+def melbourne_language_centre_provider_evidence(text):
+    """Read the registered provider and its complete trading names in a reviewed CoE."""
+    match = re.search(
+        r"(?im)^\s*(?:provider|provider / school|provider name):[ \t]*"
+        r"(Acknowledge Education Pty Ltd\s*\[00197D\]\s*\(trading as:\s*[^)]{1,240}\))",
+        text,
+    )
+    if not match:
+        return ""
+    source = " ".join(match.group(1).split())
+    trading_names = re.split(r"trading as:\s*", source, maxsplit=1, flags=re.I)[1][:-1]
+    if any(_provider_school_key(name) == "melbournelanguagecentre" for name in trading_names.split(",")):
+        return source
+    return ""
+
+
+def _reviewed_melbourne_language_centre(provider, source):
+    prefix = "Provider: "
+    if melbourne_language_centre_provider_evidence(prefix + provider):
+        return True
+    # OCR can place the latter trading names on the next line. Allow the
+    # submitted first line only when it is corroborated by the full original.
+    chosen = " ".join(provider.split()).replace("’", "'").casefold()
+    original = " ".join(source.split()).replace("’", "'").casefold()
+    return bool(re.match(r"acknowledge education pty ltd\s*\[00197d\]", chosen)
+                and original.startswith(chosen))
+
+
+def validate_coe_course_owner(connection,coe,entry,school,*,both=False,review_provider_evidence=None):
     """An accepted Offer alone never proves this particular CoE's ownership."""
     from revenue.student_intake_tuition import _school_key
     from revenue.state_school_commission import school_commission_assignment,STATE_NAMES
@@ -198,12 +226,24 @@ def validate_coe_course_owner(connection,coe,entry,school,*,both=False):
             raise ValueError('CoE教育局州别与实际公校不一致，请核对原件。')
         if not states and declared!=school_state:
             raise ValueError('CoE教育局州别不明确，请按原件明确核实所属州或领地。')
-    if _provider_school_key(provider)!=key and not (public and authority) and _provider_school_key(named)!=key:
+    reviewed_mlc = (
+        review_provider_evidence is not None
+        and not both
+        and entry['course_kind'] == 'language'
+        and entry.get('sector') == 'private'
+        and key == 'melbournelanguagecentreacknowledgeeducation'
+        and _reviewed_melbourne_language_centre(provider, review_provider_evidence)
+    )
+    if _provider_school_key(provider)!=key and not (public and authority) and _provider_school_key(named)!=key and not reviewed_mlc:
         raise ValueError('CoE办学机构与实际课程学校不匹配；请先人工核对并纠正学校或Provider识别值。')
     course=str(coe['coe_course'] or '') if 'coe_course' in coe.keys() else ''
     english=bool(re.search(r'ELICOS|intensive english|english language|high school preparation|语言|英语',course,re.I))
+    reviewed_mlc_english = reviewed_mlc and re.fullmatch(
+        r'English for Secondary Schools\s*\(1\s*[-–]\s*52 weeks\)(?:\s*\[080627B\])?',
+        ' '.join(course.split()), re.I,
+    )
     main=bool(re.search(r'\bsecondary\b|\bprimary\b|year\s*[1-9]|中学|小学',course,re.I))
-    if entry['course_kind']=='language' and main and not english and not (both and public and authority):
+    if entry['course_kind']=='language' and main and not (english or reviewed_mlc_english) and not (both and public and authority):
         raise ValueError('该CoE明确为主课，未核对到语言课程证据。')
     if entry['course_kind']=='main' and english and not main and not both:
         raise ValueError('该CoE明确为语言课程，不能确认为主课首年费用。')
@@ -289,7 +329,7 @@ def _resolve_existing_course_identities(connection,student_id,coe_id,entries,sta
     return result
 
 
-def save_coe_courses(connection, student_id, coe_id, entries, staged, actor, *, main_context=None):
+def save_coe_courses(connection, student_id, coe_id, entries, staged, actor, *, main_context=None, review_provider_evidence=None):
     """Atomically confirm one or both courses; no historical inference/backfill."""
     from revenue.student_intake_tuition import accepted_offer_context, save_source, sync_tuition
     if not available(connection):
@@ -365,7 +405,8 @@ def save_coe_courses(connection, student_id, coe_id, entries, staged, actor, *, 
                 raise ValueError('请选择有效CRM学校。')
             if school is not None and entry.get('sector') and str(school['sector_key'] or '')!=entry['sector']:
                 raise ValueError('公立／私立类别与所选学校资料不一致，请核对学校。')
-            validate_coe_course_owner(connection,coe,entry,school,both=len(entries)==2)
+            validate_coe_course_owner(connection, coe, entry, school, both=len(entries)==2,
+                                      review_provider_evidence=review_provider_evidence)
             if entry['course_kind']=='main' and (not context or context['school_id']!=entry['school_id']
                     or context['application_cycle_id']!=coe['application_cycle_id']):
                 raise ValueError('主课学校必须与本次最终已接受Offer一致。')
@@ -615,31 +656,38 @@ def _correct_course_tuition(connection,student_id,course_uid,form,actor):
                         'revision':revision,'cents':cents},actor_user_id=actor,operation=operation)
 
 
-def render_course_details(rows,student_id,csrf,token):
+def render_course_details(rows, student_id, csrf, token, *, can_edit=True):
     from urllib.parse import quote
     parts=[]
     for row in rows:
         cents=row.get('tuition_cents')
         if cents is None:
             continue
+        label = '语言全课程学费' if row['course_kind'] == 'language' else '主课首年学费'
+        title = f'<h4>{escape(row["school_name"])} · {escape(row["course_name"])}</h4>'
+        fee = f'<p>{label}：AUD {cents//100:,}.{cents%100:02d}</p>'
+        profile = row.get('profile', {})
+        q = lambda value: escape(str(value or ''), quote=True)
+        start = q(profile.get('start_date')) or '待核对'
+        if not can_edit:
+            parts.append(f'<article>{title}<p>入学日期：{start}</p>{fee}</article>')
+            continue
+
         action=f'/students/{quote(str(student_id),safe="")}/coe/course-tuition/{quote(row["uid"],safe="")}'
-        label='语言全课程学费' if row['course_kind']=='language' else '主课首年学费'
-        profile=row.get('profile',{})
-        q=lambda value:escape(str(value or ''),quote=True)
         public=profile.get('sector')=='public'
         public_fields=(f'<label>所属教育局（州／领地）<select name="authority_state">'+''.join(
             f'<option value="{state}"{' selected' if state==profile.get("authority_state") else ""}>{state}</option>'
             for state in ('ACT','NSW','NT','QLD','SA','TAS','VIC','WA'))+'</select></label>'
             f'<label>Offer 学校学号<input name="student_number" value="{q(profile.get("student_number"))}" maxlength="100" required></label>') if public else ''
-        profile_editor=f'''<p>入学日期：{q(profile.get('start_date')) or '待核对'}{(' · 学校学号：'+q(profile.get('student_number'))) if public else ''}</p>
+        profile_editor=f'''<p>入学日期：{start}{(' · 学校学号：'+q(profile.get('student_number'))) if public else ''}</p>
           <details><summary>修改入学日期与学校学号</summary><form method="post" action="{action}/profile" class="stack-form">
             <input type="hidden" name="csrf" value="{q(csrf)}"><input type="hidden" name="revision" value="{row['revision']}">
             <input type="hidden" name="idempotency_key" value="{q(token)}">
             <label>入学日期<input type="date" name="start_date" value="{q(profile.get('start_date'))}" required></label>{public_fields}
             <label>更正原因<input name="reason" required maxlength="600"></label><button class="primary">保存修改</button>
           </form></details>'''
-        parts.append(f'''<article><h4>{escape(row['school_name'])} · {escape(row['course_name'])}</h4>
-          {profile_editor}<p>{label}：AUD {cents//100:,}.{cents%100:02d}</p><details><summary>更正课程学费</summary>
+        parts.append(f'''<article>{title}
+          {profile_editor}{fee}<details><summary>更正课程学费</summary>
           <form method="post" action="{action}" class="stack-form">
           <input type="hidden" name="csrf" value="{escape(csrf,quote=True)}">
           <input type="hidden" name="revision" value="{row['revision']}">

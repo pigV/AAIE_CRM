@@ -1,4 +1,5 @@
 """Native HTTP review dispatch, file rollback and corrected retry for language CoE."""
+import json
 from pathlib import Path
 import os
 import unittest
@@ -142,23 +143,75 @@ class CoEMainOwnershipTests(unittest.TestCase):
 
 class CourseConfirmationPermissionTests(unittest.TestCase):
     setUp=NativeCourseReviewTests.setUp
-    def test_upload_confirmation_cannot_create_financial_course_without_tuition_permission(self):
-        f=self.fixture
-        token=app.create_upload_review(f.sid,'COE + OSHC',[
-            app.Upload('files','permission-coe.pdf','application/pdf',f.pdf('SYNTHETIC course permission'))],f.actor,
-            {'school_name':f.school,'application_cycle_id':str(f.cycle)})
-        school=self.db.one('SELECT id FROM schools WHERE school_name=?',(f.school,))[0]
-        offer=self.db.one('SELECT legacy_offer_id FROM offer_received_events WHERE application_cycle_id=? ORDER BY id LIMIT 1',(f.cycle,))[0]
-        self.h.form={'csrf':'synthetic','confirm_item_0':'1','document_type_0':'COE','course_mode_0':'language',
-            'course_language_school_0':str(school),'course_language_offer_0':str(offer),'course_language_name_0':'Intensive English',
-            'course_language_aud_0':'6000','course_language_confirmed_0':'1','course_language_reference_0':'page 1',
-            'extract_coe_provider_0':f.school,'extract_school_name_0':f.school,'extract_coe_course_0':'Intensive English',
-            'extract_coe_start_date_0':'2027-01-25','extract_coe_end_date_0':'2030-12-31'}
-        with self.assertLogs(level='ERROR') as denied,patch.object(app,'can_perform_revenue_action',return_value=False):
-            result=self.h.upload_review_confirm('POST',f.sid,token)
-        self.assertEqual('error',result[2],result)
-        _,review=app.load_upload_review(token)
-        item=self.db.one('SELECT error_message FROM upload_review_items WHERE id=?',(review['files'][0]['item_id'],))
-        self.assertTrue(item[0])
-        self.assertIn('权限',' '.join(denied.output))
-        self.assertEqual(0,self.db.one('SELECT count(*) FROM revenue_school_courses')[0])
+    def create_consultant_review(self, permissions):
+        f = self.fixture
+        with self.db.transaction() as conn:
+            role = conn.execute("INSERT INTO roles(name,permissions_json) VALUES('Test CoE Consultant',?)",
+                                (json.dumps(permissions),)).lastrowid
+            user = conn.execute("INSERT INTO users(username,display_name,password_hash,role_id,created_at) "
+                                "VALUES('test-coe-staff','Test CoE Consultant','unused',?,?)",
+                                (role, f.stamp)).lastrowid
+        from business_changes.authorization import current_staff
+        with self.db.read_snapshot() as conn:
+            self.h.user = current_staff(conn, user)
+        token = app.create_upload_review(f.sid, 'COE + OSHC', [
+            app.Upload('files', 'permission-coe.pdf', 'application/pdf', f.pdf('SYNTHETIC course permission')),
+        ], self.h.user, {'school_name': f.school, 'application_cycle_id': str(f.cycle)})
+        school = self.db.one('SELECT id FROM schools WHERE school_name=?', (f.school,))[0]
+        offer = self.db.one('SELECT legacy_offer_id FROM offer_received_events WHERE application_cycle_id=? ORDER BY id LIMIT 1',
+                            (f.cycle,))[0]
+        self.h.form = {
+            'csrf': 'synthetic', 'confirm_item_0': '1', 'document_type_0': 'COE', 'course_mode_0': 'language',
+            'course_language_school_0': str(school), 'course_language_offer_0': str(offer),
+            'course_language_name_0': 'Intensive English', 'course_language_aud_0': '6000',
+            'course_language_confirmed_0': '1', 'course_language_reference_0': 'page 1',
+            'extract_coe_provider_0': f.school, 'extract_school_name_0': f.school,
+            'extract_coe_course_0': 'Intensive English', 'extract_coe_start_date_0': '2027-01-25',
+            'extract_coe_end_date_0': '2030-12-31',
+        }
+        return token
+
+    def test_coe_consultant_can_confirm_with_no_revenue_module_grant(self):
+        token = self.create_consultant_review(['offers.manage', 'coe.manage'])
+        self.assertFalse(app.can_perform_revenue_action(self.h.user, 'cases/tuition'))
+        first = self.h.upload_review_confirm('POST', self.fixture.sid, token)
+        self.assertEqual((f'/students/{self.fixture.sid}?tab=coe', 'success'), (first[0], first[2]), first)
+        replay = self.h.upload_review_confirm('POST', self.fixture.sid, token)
+        self.assertEqual((first[0], 'success'), (replay[0], replay[2]), replay)
+        self.assertEqual(1, self.db.one("SELECT count(*) FROM student_documents WHERE original_name='permission-coe.pdf'")[0])
+        self.assertEqual(1, self.db.one('SELECT count(*) FROM revenue_school_courses')[0])
+        self.assertEqual(1, self.db.one('SELECT count(*) FROM revenue_tuition_facts WHERE tuition_cents=600000')[0])
+
+        details = self.h.student_course_tuition_panel(self.fixture.sid)
+        self.assertIn('AUD 6,000.00', details)
+        self.assertNotIn('<form', details)
+        self.assertNotIn('更正课程学费', details)
+        course_uid = self.db.one('SELECT uid FROM revenue_school_courses')[0]
+        self.assertEqual(403, self.h.student_course_tuition_update('POST', self.fixture.sid, course_uid)[0])
+        self.assertEqual(403, self.h.student_course_profile_update('POST', self.fixture.sid, course_uid)[0])
+        actor = self.h.user
+        self.h.user = {**actor, 'permissions_json': json.dumps(['coe.manage'])}
+        self.assertEqual('', self.h.student_course_tuition_panel(self.fixture.sid))
+        self.h.user = {**actor, 'permissions_json': json.dumps(['offers.manage'])}
+        self.assertEqual('', self.h.student_course_tuition_panel(self.fixture.sid))
+
+    def test_validation_error_explains_failure_in_coe_browser_response(self):
+        token = self.create_consultant_review(['offers.manage', 'coe.manage'])
+        self.h.form['course_language_offer_0'] = ''
+        self.h.headers = {'Accept': 'application/json'}
+        self.h.json_response = lambda body, status=200: (status, body)
+        with self.assertLogs(level='ERROR'):
+            status, body = self.h.upload_review_confirm('POST', self.fixture.sid, token)
+        self.assertEqual(422, status)
+        self.assertIn('请选择该语言课程已接受的Offer', body['message'])
+        self.assertEqual(0, self.db.one('SELECT count(*) FROM revenue_school_courses')[0])
+
+    def test_coe_only_permission_does_not_authorize_course_confirmation(self):
+        token = self.create_consultant_review(['coe.manage'])
+        self.h.headers = {'Accept': 'application/json'}
+        self.h.json_response = lambda body, status=200: (status, body)
+        with self.assertLogs(level='ERROR'):
+            status, body = self.h.upload_review_confirm('POST', self.fixture.sid, token)
+        self.assertEqual(403, status)
+        self.assertIn('Offer', body['message'])
+        self.assertEqual(0, self.db.one('SELECT count(*) FROM revenue_school_courses')[0])

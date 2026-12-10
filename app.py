@@ -25019,6 +25019,11 @@ def infer_coe_oshc_details(upload, forced_kind=None):
         "_field_confidence": field_confidence,
         "_field_snippets": field_snippets,
     }
+    if kind == 'COE':
+        from revenue.school_courses import melbourne_language_centre_provider_evidence
+        provider_evidence = melbourne_language_centre_provider_evidence(text)
+        if provider_evidence:
+            details['_review_provider_evidence'] = provider_evidence
     letter_metadata = {}
     letter_metadata.update(nsw_letter)
     letter_metadata.update(sa_letter)
@@ -62366,14 +62371,18 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
 
     def student_course_tuition_panel(self, student_id):
         from business_changes.snapshots import read_scope
-        if not self._can_correct_student_tuition():
-            return ''
         from revenue.school_courses import available, course_details, render_course_details
+
+        can_edit = self._can_correct_student_tuition()
+        can_view = allowed(self.user, 'offers.manage') and allowed(self.user, 'coe.manage')
+        if not (can_edit or can_view):
+            return ''
         with read_scope(db) as connection:
             if not available(connection):
                 return ''
-            rows = course_details(connection,str(student_id))
-        return render_course_details(rows,str(student_id),self.csrf,new_token())
+            rows = course_details(connection, str(student_id))
+        return render_course_details(rows, str(student_id), self.csrf, new_token() if can_edit else '',
+                                     can_edit=can_edit)
 
     def student_course_profile_update(self, method, student_id, course_uid):
         return self.student_course_tuition_update(method,student_id,course_uid,profile=True)
@@ -72186,8 +72195,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         body = f"""
         <section class="panel upload-review upload-review-page">
           <div class="panel-head upload-review-header"><div><a class="back-link" href="/students/{esc(student_id)}?tab={esc(config['tab'])}">← 返回学生信息页</a><h2>Upload Review</h2><p class="upload-review-summary">确认后才会写入学生目录；此页面只显示 {esc(module)} 相关 DocumentType。</p>{optional_note}</div></div>
-          <form method="post" action="/students/{student_id}/upload-review/{esc(token)}/confirm" class="stack-form upload-review-file-list">
+          <form method="post" action="/students/{student_id}/upload-review/{esc(token)}/confirm" class="stack-form upload-review-file-list"{' data-coe-review-confirmation' if module == 'COE + OSHC' else ''}>
             <input type="hidden" name="csrf" value="{esc(self.csrf)}">
+            {'<p class="upload-review-warning" role="alert" hidden data-coe-review-error></p>' if module == 'COE + OSHC' else ''}
             {cycle_selection}
             {"".join(cards)}
             <div class="review-actions upload-review-actions">
@@ -72198,6 +72208,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           {preview_dialog_html()}
           <script src="/assets/local-document-review.js" defer></script>
           {'<script src="/assets/student-intake-tuition.js" defer></script>' if intake_review else ''}
+          {'<script src="/assets/coe-upload-review.js" defer></script>' if module == 'COE + OSHC' else ''}
         </section>"""
         return self.send_html(page("Upload Review", body, self.user, self.csrf, active="students", nas=nas.status()))
 
@@ -72538,8 +72549,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                                     from revenue.tuition_storage import TuitionEvidenceStorage
                                     from revenue.first_year_tuition import OFFER_EXTENSIONS
                                     intake_upload = TuitionEvidenceStorage(Path(db.path).parent/'revenue_documents').stage(upload,OFFER_EXTENSIONS-{".txt"})
-                                save_coe_courses(connection,student_id,business_record_id,
-                                    read_course_fields(self.form,index),intake_upload,int(self.user['id']))
+                                save_coe_courses(
+                                    connection, student_id, business_record_id,
+                                    read_course_fields(self.form, index), intake_upload, int(self.user['id']),
+                                    review_provider_evidence=inferred.get('_review_provider_evidence', '') if kind == 'COE' else None,
+                                )
                             else:
                                 values = read_review_fields(self.form, index)
                                 if values is not None:
@@ -72772,10 +72786,38 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 db.audit(self.user, "final_contract_uploaded", "contracts", latest_contract["id"], file_path=str(destination), new_value=destination.name, student_id=student_id)
         return business_record_id
 
+    def coe_review_confirmation_response(self, location, message, status=200):
+        if 'application/json' in self.headers.get('Accept', ''):
+            body = {'message': message}
+            if status < 400:
+                body['redirect'] = location
+            return self.json_response(body, status)
+        return self.flash_redirect(location, message, 'error' if status >= 400 else 'success')
+
     def upload_review_confirm(self, method, student_id, token):
-        folder, metadata = load_upload_review(token)
+        try:
+            folder, metadata = load_upload_review(token)
+        except (ValueError, OSError):
+            # A completed review may already have removed its staging manifest.
+            # The retained session can acknowledge the retry without writing again.
+            if (method == 'POST' and can_review_module_action(self.user, 'COE + OSHC', 'confirm')
+                    and not (upload_review_path(token) / 'review.json').is_file()
+                    and db.one("""SELECT 1 FROM upload_sessions WHERE session_token=? AND student_id=?
+                                  AND module_key='COE + OSHC' AND status='Confirmed' AND confirmed_files>0""",
+                               (token, student_id))):
+                return self.coe_review_confirmation_response(
+                    f'/students/{student_id}?tab=coe', '本批材料已处理完成。'
+                )
+            raise
         module = metadata["module"]
         config = MODULE_REVIEW_CONFIG[module]
+        review_target = f"/students/{student_id}/upload-review/{quote(token)}"
+
+        def respond(location, message, status=200):
+            if module == "COE + OSHC":
+                return self.coe_review_confirmation_response(location, message, status)
+            return self.flash_redirect(location, message, "error" if status >= 400 else "success")
+
         if method != "POST":
             return self.error_page("Method not allowed", 405)
         if not can_review_module_action(self.user, module, "confirm"):
@@ -72787,7 +72829,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return self.error_page("学生不存在", 404)
         pending_files = unresolved_upload_review_files(metadata)
         if not pending_files:
-            return self.flash_redirect(f"/students/{student_id}?tab={config['tab']}", "本批材料已处理完成。")
+            return respond(f"/students/{student_id}?tab={config['tab']}", "本批材料已处理完成。")
         # Explicit removal is distinct from leaving a file unchecked. It must
         # also work when the last pending file is the one being removed.
         if not any(self.form.get(f"confirm_item_{item['index']}") == "1" for item in pending_files):
@@ -72808,7 +72850,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     complete = len(discarded) == len(pending_files)
                 if complete:
                     delete_upload_review(token)
-                return self.flash_redirect(f"/students/{student_id}?tab={config['tab']}", "已移除所选待审文件，已有正式文件保持不变。")
+                return respond(f"/students/{student_id}?tab={config['tab']}", "已移除所选待审文件，已有正式文件保持不变。")
         allowed_types = set(module_document_types(module))
         stored_form = dict(metadata.get("form") or {})
         if module == 'Offer' and self.form.get('offer_application_cycle_id'):
@@ -72903,10 +72945,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         )
                     transfer_branch_snapshot = str(branch[2] or "").strip()
             except TransferV2BusinessRecordError as error:
-                return self.flash_redirect(
-                    f"/students/{student_id}/upload-review/{quote(token)}",
-                    str(error),"error",
-                )
+                return respond(review_target, str(error), 422)
             finally:
                 db._release_connection(validation_connection)
         coe_application_cycle_id = None
@@ -72920,10 +72959,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     course_document=requires_acceptance,
                 )
             except (ValueError, TransferV2BusinessRecordError) as error:
-                return self.flash_redirect(
-                    f"/students/{student_id}/upload-review/{quote(token)}",
-                    f"请选择本批材料所属申请后再确认。{error}", "error",
-                )
+                return respond(review_target, f"请选择本批材料所属申请后再确认。{error}", 422)
             finally:
                 db._release_connection(validation_connection)
         if student["nas_status"] != "ready":
@@ -72946,17 +72982,13 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             if self.form.get(f"confirm_item_{file_meta['index']}") == "1"
         ]
         if not selected_files:
-            return self.flash_redirect(f"/students/{student_id}/upload-review/{quote(token)}", "请选择至少一个要确认保存的文件。", "error")
+            return respond(review_target, "请选择至少一个要确认保存的文件。", 422)
         missing_types = [
             file_meta["original_name"] for file_meta in selected_files
             if not (self.form.get(f"document_type_{file_meta['index']}") or "").strip()
         ]
         if missing_types:
-            return self.flash_redirect(
-                f"/students/{student_id}/upload-review/{quote(token)}",
-                "请先为所有文件选择文件类型。",
-                "error",
-            )
+            return respond(review_target, "请先为所有文件选择文件类型。", 422)
         from revenue.student_intake_tuition import (
             accepted_offer_context, choose_coe, coe_first_year_reason, read_review_fields, review_source,
             save_source, sync_tuition, validate_tuition_update,
@@ -73027,10 +73059,18 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 continue
             doc_type = (self.form.get(f"document_type_{index}") or "").strip()
             if doc_type not in allowed_types:
-                raise ValueError(f"{file_meta['original_name']} 请选择当前模块允许的 DocumentType")
+                message = f"{file_meta['original_name']} 请选择当前模块允许的 DocumentType"
+                if module == "COE + OSHC":
+                    return respond(review_target, message, 422)
+                raise ValueError(message)
             target_name = (self.form.get(f"target_name_{index}") or "").strip()
             notes = (self.form.get(f"notes_{index}") or "").strip()
-            upload = upload_from_review(folder, file_meta)
+            try:
+                upload = upload_from_review(folder, file_meta)
+            except (ValueError, OSError) as error:
+                if module != "COE + OSHC":
+                    raise
+                return self.business_change_review_failure(student_id, module, token, error)
             if module == 'Applications' and getattr(self, 'business_changes_enabled', lambda: False)():
                 try:
                     document_id, destination, version = self.business_change_confirm_application_upload(
@@ -73068,9 +73108,15 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 except (ValueError,OSError) as exc:
                     visa_review_skipped.append(file_meta['original_name']+': '+str(exc));continue
             if module in {'Offer', 'COE + OSHC', 'Payments', 'Homestay + Airport Pickup', 'Forms', 'Visa'} and getattr(self, 'business_changes_enabled', lambda: False)():
-                prepared = self.business_change_prepare_upload_review(module, doc_type, upload, index)
+                try:
+                    prepared = self.business_change_prepare_upload_review(module, doc_type, upload, index)
+                except (ValueError, OSError, RuntimeError, sqlite3.DatabaseError) as error:
+                    if module != 'COE + OSHC':
+                        raise
+                    return self.business_change_review_failure(student_id, module, token, error)
                 if module == 'COE + OSHC':
                     intake_upload = prepared['tuition_upload']
+
                 def persist_business(view, document_id, destination):
                     return self._persist_reviewed_upload_business(
                         student_id=student_id, module=module, doc_type=doc_type, upload=upload,
@@ -73211,7 +73257,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if pending_coe_tuition:
             reasons = " ".join(dict.fromkeys(pending_coe_tuition.values()))
             tuition_notice = f"。{len(pending_coe_tuition)} 份 CoE 的首年学费待确认。{reasons}"
-        return self.flash_redirect(
+        return respond(
             return_target,
             (f"已确认、保存并关联 {len(saved)} 个文件"
             if picker_context is not None

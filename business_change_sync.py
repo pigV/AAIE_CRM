@@ -1054,7 +1054,21 @@ class BusinessChangeSyncMixin:
         saved=counts.get('Confirmed',0);pending=counts.get('NeedsReview',0)
         message=(f'该批次已保存 {saved} 份，{pending} 份仍待审核。保存未全部完成，请核对文件状态后重试。'
                  if pending else f'该批次已保存 {saved} 份。收尾未完成，请核对已保存的文件后再操作。')
-        return self.flash_redirect(f'/students/{quote(str(student_id),safe="")}/upload-review/{quote(str(token),safe="")}',message,'error')
+        target = f'/students/{quote(str(student_id),safe="")}/upload-review/{quote(str(token),safe="")}'
+        if module == 'COE + OSHC':
+            if saved and not pending:
+                return self.coe_review_confirmation_response(
+                    f'/students/{quote(str(student_id),safe="")}?tab=coe', f'本批材料已处理完成，共保存 {saved} 份。'
+                )
+            status = 503
+            if isinstance(error, PermissionError) and error.errno is None:
+                reason, status = str(error), 403
+            elif isinstance(error, ValueError):
+                reason, status = str(error), 422
+            else:
+                reason = '保存文件或课程记录时发生存储错误，请稍后重试。'
+            return self.coe_review_confirmation_response(target, f'{reason} {message}', status)
+        return self.flash_redirect(target,message,'error')
 
     def business_change_update_review_state(self,student_id,module_key,item_ids,action):
         from business_changes.upload_review import update_review_state
@@ -1093,11 +1107,15 @@ class BusinessChangeSyncMixin:
             actor=fresh_actor(view)
             if not g['can_review_module_action'](actor,module_key,'confirm'):
                 raise PermissionError('你没有确认当前模块材料的权限。')
-            if module_key=='COE + OSHC' and any(str(key).startswith('course_mode_') and value for key,value in self.form.items()):
+            if (module_key == 'COE + OSHC' and g['coe_kind_from_review'](document_type) in {'COE', 'COE_CAAW'}
+                    and request_context and any(
+                        key.startswith('course_mode_') and value
+                        for key, value in request_context.get('confirmed_fields', {}).items())):
                 with database.business_scope(view):
-                    if not (g['can_workflow_module_save'](actor,'Offer')
-                            and g['can_perform_revenue_action'](actor,'cases/tuition') and g['allowed'](actor,'coe.manage')):
-                        raise PermissionError('确认课程入读及学费需要Offer、CoE及课程财务权限。')
+                    if not (g['allowed'](actor, 'coe.manage') and g['can_workflow_module_save'](actor, 'Offer')
+                            and (g['allowed'](actor, 'offers.manage')
+                                 or g['can_perform_revenue_action'](actor, 'cases/tuition'))):
+                        raise PermissionError('本次课程与学费确认需要 Offer 和 CoE 管理权限。')
             if document_type not in g['module_document_types'](module_key):
                 raise ValueError('请选择当前模块允许的 DocumentType。')
         def command(conn,path,version,after):
