@@ -87,7 +87,7 @@ def _user_modules(user):
         return set()
     content_allowed = str(user.get("username") or "").strip().lower() in {"admin", "sonnyz"}
     if user.get("role_name") == "Admin":
-        modules = {"dashboard", "students", "parent_form", "reminders", "school_library", "school_plan_reports", "higher_education", "visa", "content_center", "contract_management_center", "template_management", "revenue_commission", "data_update_centre", "file_manager", "user_management", "audit_logs", "system_settings", "backup_restore", "safebox_centre"}
+        modules = {"dashboard", "students", "parent_form", "reminders", "school_library", "school_plan_reports", "higher_education", "visa", "content_center", "contract_management_center", "template_management", "revenue_commission", "reports", "data_update_centre", "file_manager", "user_management", "audit_logs", "system_settings", "backup_restore", "safebox_centre"}
         if not content_allowed:
             modules.discard("content_center")
         return modules
@@ -112,6 +112,8 @@ def _nav_items(active, user):
         modules.add("agent_reach")
     else:
         modules.discard("agent_reach")
+    if "students" not in modules:
+        modules.discard("reports")
     groups = [
         ("主菜单", [
             ("dashboard", "dashboard", "/", "首页", "dashboard"),
@@ -130,6 +132,7 @@ def _nav_items(active, user):
             ("contract_management_center", "contracts", "/contracts", "合同管理", "contracts"),
             ("template_management", "templates", "/templates", "模板管理", "templates"),
             ("revenue_commission", "revenue", "/revenue", "收入与佣金", "revenue"),
+            ("reports", "reports", "/reports", "数据报表", "dashboard"),
             ("data_update_centre", "data_update_centre", "/data-updates", "数据更新中心", "settings"),
             ("file_manager", "file_manager", "/file-manager", "文件管理", "files"),
         ]),

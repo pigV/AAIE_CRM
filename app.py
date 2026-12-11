@@ -25216,6 +25216,7 @@ EXTRACTION_FIELD_LABELS = {
     "letter_main_start_date": "Main Course Start Date",
     "letter_main_end_date": "Main Course End Date",
     "letter_year_level": "Year Level",
+    "coe_issued_date": "CoE 签发日期",
     "coe_start_date": "Course Start Date",
     "coe_end_date": "Course End Date",
     "caaw_welfare_start_date": "CAAW Welfare Start Date",
@@ -25231,7 +25232,7 @@ EXTRACTION_FIELD_LABELS = {
 }
 
 EXTRACTION_DATE_FIELDS = {
-    "offer_date", "course_start_date", "offer_expiry_date", "coe_start_date", "coe_end_date",
+    "offer_date", "course_start_date", "offer_expiry_date", "coe_issued_date", "coe_start_date", "coe_end_date",
     "letter_language_start_date", "letter_language_end_date",
     "letter_main_start_date", "letter_main_end_date",
     "caaw_welfare_start_date", "caaw_welfare_end_date", "oshc_policy_issue_date",
@@ -25240,7 +25241,7 @@ EXTRACTION_DATE_FIELDS = {
 
 OFFER_EXTRACTION_FIELDS = ["school_name", "language_school_name", "offer_date", "course_start_date", "offer_expiry_date", "deposit_amount", "deposit_currency"]
 COE_OSHC_EXTRACTION_FIELDS = [
-    "coe_provider", "coe_course", "coe_start_date", "coe_end_date",
+    "coe_provider", "coe_course", "coe_issued_date", "coe_start_date", "coe_end_date",
     "letter_language_course_name", "letter_language_start_date", "letter_language_end_date",
     "letter_year_level", "letter_main_course_name", "primary_main_course_school", "secondary_main_course_school",
     "letter_main_start_date", "letter_main_end_date",
@@ -25351,6 +25352,7 @@ EXTRACTION_FIELD_DOCUMENT_TYPES = {
     "letter_main_start_date": {"LetterOfConfirmation"},
     "letter_main_end_date": {"LetterOfConfirmation"},
     "letter_year_level": {"LetterOfConfirmation"},
+    "coe_issued_date": {"COE", "COE_CAAW"},
     "coe_start_date": {"COE", "COE_CAAW"},
     "coe_end_date": {"COE", "COE_CAAW"},
     "caaw_welfare_start_date": {"CAAW", "COE_CAAW"},
@@ -25671,6 +25673,24 @@ def coe_date_form_value(form, field, record=None, fallback=None):
     if not is_valid_date_value(value):
         return ""
     return normalize_date_value(value)
+
+
+def confirmed_coe_issue_date(form, kind, *, index=None, stored_form=None):
+    stored_form = stored_form or {}
+    if kind not in {"COE", "COE_CAAW"} or stored_form.get("transfer_branch_id"):
+        return ""
+    field = "coe_issued_date" if index is None else f"extract_coe_issued_date_{index}"
+    return crm_normalized_date_form_value(
+        form, field, label="CoE 签发日期", fallback=stored_form.get("coe_issued_date", ""),
+    )
+
+
+def save_confirmed_coe_issue_date(connection, record_id, student_id, issue_date):
+    if issue_date:
+        connection.execute(
+            "UPDATE coe_oshc SET coe_issued_date=? WHERE id=? AND student_id=?",
+            (issue_date, record_id, student_id),
+        )
 
 
 def extraction_money_value(value):
@@ -27708,10 +27728,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 return self.redirect("/login")
             if self.parsed.path != "/api/assistant/query":
                 self.touch_current_session()
-            try:
-                maybe_run_auto_backup()
-            except OSError:
-                pass
+            if self.parsed.path not in {"/reports", "/reports/preferences"}:
+                try:
+                    maybe_run_auto_backup()
+                except OSError:
+                    pass
             read_only_json_routes = [
                 (r"^/api/business-changes/versions$", self.business_change_versions),
                 (r"^/api/business-changes/snapshot$", self.business_change_snapshot),
@@ -27744,6 +27765,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             routes = [
                 (r"^/$", self.dashboard),
                 (r"^/dashboard/metrics/(signing|grants|offers)/(week|month)$", self.dashboard_metric_detail),
+                (r"^/reports$", self.business_reports),
+                (r"^/reports/preferences$", self.business_report_preferences),
                 (r"^/view-mode/(mobile|desktop)$", self.view_mode_switch),
                 (r"^/mobile$", self.mobile_dashboard),
                 (r"^/revenue$", self.revenue_workspace),
@@ -31994,6 +32017,97 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
 
         with DashboardReadContext(db) as read_context:
             return self._dashboard_read_snapshot(method, read_context)
+
+    def business_report_metrics(self):
+        from business_reporting import REPORT_MODULES
+
+        if not allowed(self.user, "students.view") or not can_access_module(self.user, "students"):
+            return ()
+        return tuple(
+            metric for metric, modules in REPORT_MODULES.items()
+            if all(can_access_module(self.user, module) for module in modules)
+        )
+
+    def business_reports(self, method):
+        from business_reporting import (
+            BUSINESS_METRICS, SCHOOL_FILTERS, ReportFilters, decode_saved_reports, load_report_rows,
+            report_school_options, saved_report_key, trend_metrics,
+        )
+        from business_reporting_views import render_report
+        from dashboard_business_time import MELBOURNE_TIMEZONE
+
+        if method != "GET":
+            return self.error_page("只支持查看。", HTTPStatus.METHOD_NOT_ALLOWED)
+        metrics = self.business_report_metrics()
+        if not metrics:
+            return self.deny_module_access("students")
+        today = datetime.now(MELBOURNE_TIMEZONE).date()
+        filters = ReportFilters.parse(self.query, today, default_metric=metrics[0])
+        if filters.metric not in metrics:
+            return self.error_page("你没有查看此报表的权限。", HTTPStatus.FORBIDDEN)
+        if filters.metric == "overview":
+            selected = tuple(metric for metric in BUSINESS_METRICS if metric in metrics)
+        elif filters.metric == "trend":
+            selected = trend_metrics(filters, metrics)
+            if not selected:
+                return self.error_page("你没有查看此趋势指标的权限。", HTTPStatus.FORBIDDEN)
+        else:
+            selected = (filters.metric,)
+        options = {}
+        if "commission_available" in selected:
+            options = {
+                "school_pilot": school_commission_authority(self.user, "contract-intake"),
+                "actor_id": self.user["id"],
+            }
+        with db.read_snapshot() as connection:
+            rows, students = load_report_rows(connection, selected, today, **options)
+            schools = {}
+            if filters.metric in SCHOOL_FILTERS | {"overview", "trend"}:
+                schools = report_school_options(
+                    connection, school_library=can_access_module(self.user, "school_library"),
+                    coe="coe" in metrics, higher_education="university" in metrics,
+                )
+            saved = connection.execute("SELECT value FROM system_settings WHERE key=?",
+                                       (saved_report_key(self.user["id"]),)).fetchone()
+        body = render_report(filters, rows, students, metrics,
+                             decode_saved_reports(saved["value"] if saved else None), self.csrf,
+                             today=today, school_options=schools)
+        return self.send_html(page("数据报表", body, self.user, self.csrf, "reports", nas.status()),
+                              headers=[("Cache-Control", "private, no-store")])
+
+    def business_report_preferences(self, method):
+        from business_reporting import ReportFilters, decode_saved_reports, saved_report_key, trend_metrics, update_saved_reports
+        from dashboard_business_time import MELBOURNE_TIMEZONE
+
+        if method != "POST":
+            return self.error_page("只支持 POST。", HTTPStatus.METHOD_NOT_ALLOWED)
+        metrics = self.business_report_metrics()
+        if not metrics:
+            return self.deny_module_access("students")
+        name = self.form.get("name")
+        if not isinstance(name, str):
+            raise ValueError("查询名称无效。")
+        action = self.form.get("action", "save")
+        if action == "remove":
+            params = None
+        elif action == "save":
+            filters = ReportFilters.parse(self.form, datetime.now(MELBOURNE_TIMEZONE).date())
+            if filters.metric not in metrics or (filters.metric == "trend" and not trend_metrics(filters, metrics)):
+                return self.error_page("你没有查看此报表的权限。", HTTPStatus.FORBIDDEN)
+            params = filters.parameters()
+        else:
+            raise ValueError("查询操作无效。")
+        key = saved_report_key(self.user["id"])
+        with db.transaction() as connection:
+            row = connection.execute("SELECT value FROM system_settings WHERE key=?", (key,)).fetchone()
+            entries = update_saved_reports(decode_saved_reports(row["value"] if row else None), name, params)
+            connection.execute(
+                """INSERT INTO system_settings(key,value,updated_by,updated_at) VALUES(?,?,?,?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value,
+                     updated_by=excluded.updated_by,updated_at=excluded.updated_at""",
+                (key, json.dumps(entries, ensure_ascii=False), self.user["id"], now_iso()),
+            )
+        return self.redirect("/reports?" + urlencode(params) if params else "/reports")
 
     def dashboard_metric_detail(self, method, metric, period):
         from dashboard_business_time import business_windows
@@ -42164,6 +42278,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
     def higher_education_workspace(self, method, *, fragment_only=False):
         if method != "GET":
             return self.error_page("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED)
+        report_offer_id = (self.query.get("report_offer_id") or [""])[0]
+        if report_offer_id:
+            return self.higher_education_report_offer(report_offer_id)
         providers = db.all("SELECT * FROM higher_education_providers ORDER BY provider_type,provider_name")
         relationships = db.all(
             """SELECT r.*,u.provider_name university_name,p.provider_name pathway_name
@@ -42213,6 +42330,42 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if fragment_only:return body
         message, kind = self.message()
         return self.send_html(page("高等教育申请", body, self.user, self.csrf, "higher_education", nas.status(), message, kind))
+
+    def higher_education_report_offer(self, offer_id):
+        if not allowed(self.user, "students.view") or not can_access_module(self.user, "students"):
+            return self.deny_module_access("students")
+        if not re.fullmatch(r"[0-9]{1,18}", offer_id):
+            return self.error_page("Offer 不存在。", HTTPStatus.NOT_FOUND)
+        offer = db.one(
+            """SELECT o.*,a.course_name,a.course_type,p.provider_name,c.student_id,
+                      s.passport_first_name,s.passport_last_name
+                 FROM higher_education_offers o
+                 JOIN higher_education_applications a
+                   ON a.id=o.application_id AND a.application_cycle_id=o.application_cycle_id
+                 JOIN application_cycles c ON c.id=o.application_cycle_id
+                 JOIN students s ON s.student_id=c.student_id AND s.deleted_at IS NULL
+                 JOIN higher_education_providers p ON p.id=a.provider_id
+                WHERE o.id=?""",
+            (int(offer_id),),
+        )
+        if not offer:
+            return self.error_page("Offer 不存在。", HTTPStatus.NOT_FOUND)
+        from dashboard_business_time import business_date_iso
+        from student_applications_display import application_status_label, course_type_label
+
+        name = student_display_name(offer)
+        body = f"""<section class="panel" id="higher-education-offer-{offer['id']}">
+          <div class="panel-head"><div><h1>大学 Offer #{offer['id']}</h1>
+          <p>{esc(offer['provider_name'])} · {esc(offer['course_name'])}</p></div>
+          <a class="secondary button-link" href="/higher-education">返回高等教育申请</a></div>
+          <dl><dt>学生</dt><dd>{esc(name)}</dd>
+          <dt>课程类型</dt><dd>{esc(course_type_label(offer['course_type']))}</dd>
+          <dt>收到日期</dt><dd>{esc(business_date_iso(offer['received_at']) or '待核实')}</dd>
+          <dt>接受日期</dt><dd>{esc(business_date_iso(offer['accepted_at']) or '待核实')}</dd>
+          <dt>当前状态</dt><dd>{esc(application_status_label(offer['status']))}</dd></dl>
+        </section>"""
+        return self.send_html(page("大学 Offer", body, self.user, self.csrf, "higher_education", nas.status()),
+                              headers=[("Cache-Control", "private, no-store")])
 
     def higher_education_provider_create(self, method):
         if method != "POST":
@@ -63096,6 +63249,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         getattr(self,'business_change_record_hidden_fields',lambda *args:'')('COE + OSHC',student_id,int(record['id'])),
                         f'<input type="hidden" name="document_kind" value="{esc(record["document_kind"])}">',
                     ]
+                if title == "COE Section" and "coe_issued_date" in record.keys() and record["coe_issued_date"]:
+                    issue_date = display_date_value(record["coe_issued_date"])
+                    controls.append(f'<div><small>CoE 签发日期</small><div>{esc(issue_date)}</div></div>')
                 for label, name, kind, fallback in fields:
                     value = record[name] or (record[fallback] if fallback and fallback in record.keys() else "")
                     if historical:
@@ -63180,6 +63336,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             student_id, require_acceptance=True, require_confirmed_payment=True
         )
         cycle_selection = self.coe_cycle_selection_html(student_id) if not transfer_branch_field else ""
+        issue_date_field = (
+            f'<label>CoE 签发日期（可选）{crm_display_date_input("coe_issued_date")}</label>'
+            if not transfer_branch_field else ""
+        )
         return f"""
         <section class="panel coe-panel">
           <div class="panel-head"><div><h2>COE + OSHC</h2><a class="secondary button-link compact" href="/students/{student_id}/school-materials/corrections">误传材料及归属纠错</a><p>上传文件后进入 Review，确认文件类型后保存到对应分区。</p></div><button class="secondary" type="button" data-dialog-open="coe-dialog">手动新增</button></div>
@@ -63198,6 +63358,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             {transfer_branch_field}{cycle_selection}
             <label>文件类型<select name="document_kind" required><option value="COE">COE</option><option value="CAAW">CAAW</option><option value="OSHC">OSHC</option><option value="OSHCReceipt">OSHCReceipt</option><option value="COE_CAAW">COE_CAAW</option><option value="LetterOfConfirmation">Letter of Confirmation</option></select></label>
             <label>Provider<input name="coe_provider"></label>
+            {issue_date_field}
             <label>Course<input name="coe_course"></label>
             <label>Language Course / English Language Centre<input name="letter_language_course_name"></label>
             <label>Language Course Start Date<input type="text" name="letter_language_start_date" placeholder="dd/mm/yyyy" pattern="\\d{{2}}/\\d{{2}}/\\d{{4}}" inputmode="numeric" maxlength="10"></label>
@@ -72284,6 +72445,16 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 )
             option_html_for_file = "".join(option_parts)
             extraction_data = extraction_review_data(upload, module, suggested_type)
+            if module == "COE + OSHC":
+                coe_form = metadata.get("form") or {}
+                if coe_form.get("transfer_branch_id"):
+                    extraction_data["fields"].pop("coe_issued_date", None)
+                else:
+                    extraction_data["fields"]["coe_issued_date"].update(
+                        value=coe_form.get("coe_issued_date") or "",
+                        status="needs_review", message="按学校文件填写实际签发日（可留空）",
+                        snippet="课程开始、结束及上传日期与签发日期分别记录。",
+                    )
             if module == "Offer" and str((metadata.get("form") or {}).get("language_school_name") or "").strip():
                 language = str(metadata["form"].get("language_school_name") or "").strip()
                 extraction_data["fields"]["language_school_name"].update(
@@ -72638,6 +72809,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             is_caaw = kind in {"CAAW", "COE_CAAW"}
             is_provider_document = kind in {"COE", "CAAW", "COE_CAAW"}
             is_course_document = kind in {"COE", "COE_CAAW"}
+            coe_issued_date = confirmed_coe_issue_date(self.form, kind, index=index, stored_form=stored_form)
             is_oshc = kind == "OSHC"
             is_receipt = kind == "OSHCReceipt"
             is_letter = kind == "LetterOfConfirmation"
@@ -72707,6 +72879,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         actor_user_id=int(self.user["id"]),occurred_at=lifecycle_stamp,
                     )
                 else:
+                    save_confirmed_coe_issue_date(connection, business_record_id, student_id, coe_issued_date)
                     bind_coe_oshc_to_current_cycle(
                         connection, student_id=student_id,
                         record_id=business_record_id,
@@ -72813,6 +72986,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     "letter_main_start_date": letter_main_start,
                     "letter_main_end_date": letter_main_end,
                     "letter_year_level": letter_year_level,
+                    "coe_issued_date": coe_issued_date,
                     "coe_start_date": coe_start_date, "coe_end_date": coe_end_date,
                     "caaw_welfare_start_date": caaw_start, "caaw_welfare_end_date": caaw_end,
                     "oshc_company_name": oshc_company, "oshc_policy_number": oshc_policy_number,
@@ -73187,6 +73361,14 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         ]
         if missing_types:
             return respond(review_target, "请先为所有文件选择文件类型。", 422)
+        if module == "COE + OSHC":
+            try:
+                for item in selected_files:
+                    index = item["index"]
+                    kind = coe_kind_from_review(self.form.get(f"document_type_{index}"))
+                    confirmed_coe_issue_date(self.form, kind, index=index, stored_form=stored_form)
+            except ValueError as error:
+                return respond(review_target, str(error), 422)
         from revenue.student_intake_tuition import (
             accepted_offer_context, choose_coe, coe_first_year_reason, read_review_fields, review_source,
             save_source, sync_tuition, validate_tuition_update,
@@ -74157,6 +74339,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         student = db.one("SELECT * FROM students WHERE student_id=?", (student_id,))
         if not student:
             return self.error_page("学生不存在", 404)
+        document_kind = self.form.get("document_kind") or "COE"
+        try:
+            coe_issued_date = confirmed_coe_issue_date(self.form, document_kind, stored_form=self.form)
+        except ValueError as error:
+            return self.flash_redirect(f"/students/{student_id}?tab=coe", str(error), "error")
         uploads = [item for item in self.files if item.field_name == "file" and item.filename]
         if uploads:
             token = create_upload_review(student_id, "COE + OSHC", uploads, self.user, self.form,permission_policy='workflow_save')
@@ -74226,6 +74413,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     lifecycle_stamp,
                 ),
             ).lastrowid)
+            if transfer_branch_id is None:
+                save_confirmed_coe_issue_date(connection, record_id, student_id, coe_issued_date)
             if transfer_branch_id is not None and document_kind in {"COE","COE_CAAW"}:
                 bind_authoritative_coe(
                     connection,student_id=student_id,branch_id=transfer_branch_id,
@@ -74242,7 +74431,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             )
             return record_id, document_kind
         def audit_record(record_id, document_kind):
-            db.audit(self.user, "create", "coe_oshc", record_id, path, new_value=json.dumps(inferred, ensure_ascii=False))
+            db.audit(self.user, "create", "coe_oshc", record_id, path, new_value=json.dumps({"coe_issued_date": coe_issued_date}, ensure_ascii=False))
             if document_kind not in {"LetterOfConfirmation", "Other", ""}:
                 advance_workflow_stage_to(student_id, "COE已出")
         if getattr(self,'business_changes_enabled',lambda:False)():
