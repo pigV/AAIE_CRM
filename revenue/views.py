@@ -1011,10 +1011,10 @@ def render_revenue_workspace_page(
             historical = detail.get("historical_receipts") or []
             if historical:
                 from revenue.historical_receipt_views import money as historical_money
-                from revenue.historical_receipts import KINDS, summary as historical_summary
+                from revenue.historical_receipts import KINDS, list_summary
                 content += '<div class="revenue-history-group"><h3>历史收款与凭证</h3>'
                 for receipt in historical:
-                    status = "已取消核对" if receipt.get("status") == "cancelled" else (receipt.get("summary") or historical_summary(receipt))
+                    status = list_summary(receipt)
                     amount = historical_money(receipt.get("actual_cents"), receipt.get("currency_code") or "币种待核实")
                     proofs = ''.join(
                         f'<a href="{escape(str(proof["view_url"]), quote=True)}" target="_blank" rel="noopener">查看{"历史服务费收据" if proof.get("evidence_kind") == "external_receipt" else "付款凭证"}</a> '
@@ -1026,11 +1026,6 @@ def render_revenue_workspace_page(
                         f'<p>{escape(status)} · 原币金额：{escape(amount)}</p>'
                         f'<p>收款日期：{escape(str(receipt.get("received_date") or "待核实"))} · {proofs}</p></article>'
                     )
-                history_href = str(detail.get("historical_receipts_href") or "")
-                if mobile and history_href.startswith('/revenue/'):
-                    history_href = '/mobile' + history_href
-                if history_href:
-                    content += f'<p><a href="{escape(history_href, quote=True)}">查看历史收款核对资料</a></p>'
                 content += '</div>'
         student_detail = f'<section class="revenue-panel" aria-label="学生收入与佣金详情">{content}</section>'
     action_content = (
@@ -1041,7 +1036,7 @@ def render_revenue_workspace_page(
     )
     if billing and not data.get("student_context"):
         action_content = ""
-    if data.get("title") in {"学生收费与佣金档案", "客户收费"}:
+    if billing:
         from urllib.parse import urlencode
         selected_sid = (data.get("student_detail") or {}).get("student_id") or (data.get("search_controls") or {}).get("q", "")
         historical_href = ("/mobile/revenue/historical-receipts" if mobile else "/revenue/historical-receipts") + ("?" + urlencode({"student":selected_sid}) if selected_sid else "")
@@ -1761,6 +1756,26 @@ def render_revenue_case_workbench(
             + '</div>'
         )
 
+    def historical_invoice_content() -> str:
+        cards = []
+        for invoice in data.get("historical_client_invoices") or []:
+            url = invoice["original_view_url"]
+            original = f'<a href="{escape(url, quote=True)}">查看原件</a>' if url else "未关联原件"
+            cards.append(
+                '<article class="revenue-payment-entry">'
+                f'<h4>{render_value(invoice["invoice_number"])}</h4>'
+                + definition_list([
+                    ("签发日期", render_value(invoice["issue_date"])),
+                    ("票面金额", escape(_currency_money(invoice["currency_code"], invoice["gross_cents"]))),
+                    ("状态", "已签发"),
+                    ("发票原件", original),
+                ])
+                + '</article>'
+            )
+        if not cards:
+            return ""
+        return '<div class="revenue-history-group"><h3>历史发票</h3>' + "".join(cards) + '</div>'
+
     def safe_generic_content(section: dict) -> str:
         safe_labels = {
             "component_kind": "入学组成", "source_kind": "权威来源",
@@ -1835,7 +1850,7 @@ def render_revenue_case_workbench(
         elif key == "client_billing":
             content = client_billing_content()
         elif key == "invoice_payment_receipt":
-            content = payment_receipt_content()
+            content = payment_receipt_content() + historical_invoice_content()
         elif key == "direct_commission":
             claim_controls = "" if mobile else _toorak_claim_controls(data, csrf, action_token)
             content = toorak_forecast_controls() + claim_controls + safe_generic_content(section)

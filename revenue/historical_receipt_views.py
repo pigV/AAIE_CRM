@@ -152,6 +152,8 @@ def case_payment_facts(record):
         ('收款日期', _e(record.get('received_date') or '待核实')),
         ('付款方式', _e(method[1] if method else '待核实')),
         ('实际到账', _e(money(record.get('actual_cents'), record.get('currency_code') or '币种待核实'))),
+        *([('历史议定服务费', _e(money(record['agreed_aud_cents'])))]
+          if record.get('agreed_aud_cents') is not None else []),
         ('付款凭证', links('payment_evidence', '查看付款凭证') or '待补'),
         ('收据', links('external_receipt', '查看历史服务费收据')
          or ('系统收据已生成' if record.get('system_receipt') else '未生成')),

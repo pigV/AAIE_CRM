@@ -58,6 +58,18 @@ def summary(r):
         return '已收款 · AUD 待核对'
     return '历史已收清' if r['settled_aud_cents'] >= r['agreed_aud_cents'] else '历史部分收款'
 
+def list_summary(record):
+    if record['status'] == 'cancelled':
+        return '已取消'
+    if record['status'] == 'draft':
+        return '历史收款资料'
+    if record['status'] == 'confirmed' and (
+        record['agreed_aud_cents'] is None or record['settled_aud_cents'] is None
+    ):
+        return '历史已收款'
+    return summary(record)
+
+
 class HistoricalReceiptService:
 
     def __init__(self, repository, actor_user_id, actor_role, *, actor_has_revenue_access=False):

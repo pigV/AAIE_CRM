@@ -210,6 +210,23 @@ class RevenueWorkbench:
         payment_refund_details(self.connection, [row for row in payment_history if row["refundable"]])
         combined_groups, combined_options = self._combined_collections(case_id, client_billing_summary)
         receipt_records = [self._receipt_summary(item) for item in receipts]
+        invoice_document_urls = {
+            doc["id"]: doc["protected_view_url"] for doc in documents
+            if doc.get("protected_view_url") and doc.get("mime_type") in {
+                "application/pdf", "image/png", "image/jpeg",
+            }
+        }
+        historical_client_invoices = [
+            {
+                "invoice_number": invoice["invoice_number"],
+                "issue_date": invoice["issue_date"],
+                "currency_code": invoice["currency_code"],
+                "gross_cents": invoice["gross_cents"],
+                "original_view_url": invoice_document_urls.get(invoice["document_id"]),
+            }
+            for invoice in invoices
+            if invoice["document_kind"] == "client_invoice" and invoice["status"] == "issued"
+        ]
         evidence_records = [
             {
                 "label": self._document_label(item),
@@ -227,9 +244,7 @@ class RevenueWorkbench:
             "tuition_commencement": tuition + commencement,
             "direct_commission": commissions,
             "master_agent": statements,
-            # Keep historical invoices in the authorized read model for audit
-            # compatibility. The business renderer intentionally presents only
-            # Payment/Receipt summaries and keeps invoice rows in audit details.
+            # Preserve the existing section rows for authorized read-model callers.
             "invoice_payment_receipt": invoices + payment_history + receipt_records,
             "documents_evidence": evidence_records,
             "exceptions": exceptions,
@@ -252,6 +267,7 @@ class RevenueWorkbench:
             "combined_collection_groups": combined_groups,
             "combined_collection_options": combined_options,
             "receipt_records": receipt_records,
+            "historical_client_invoices": historical_client_invoices,
             "evidence_records": evidence_records,
             "technical_information": {
                 "case": case,
@@ -572,6 +588,8 @@ class RevenueWorkbench:
             LEFT JOIN revenue_invoices i ON i.id=il.invoice_id
             LEFT JOIN revenue_commission_lines c ON c.id=a.commission_line_id
                 WHERE (cf.commercial_case_id=? OR i.commercial_case_id=? OR c.commercial_case_id=?)
+                  AND NOT (p.status='reversed' AND p.counterparty_kind='client'
+                           AND p.payment_direction='received')
                   AND COALESCE(ed.document_kind,'') NOT IN ('toorak_school_remittance_evidence',
                                                          'school_commission_remittance_evidence')
                 ORDER BY p.id""",
@@ -586,9 +604,11 @@ class RevenueWorkbench:
                                  WHERE da.fee_item_id=f.id),0) discount_cents,
                       COALESCE((SELECT SUM(a.allocated_base_cents)
                                   FROM revenue_client_payment_allocations a
+                                  JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                                  WHERE a.fee_item_id=f.id),0) base_received_cents,
                       COALESCE((SELECT SUM(a.gst_cents)
                                   FROM revenue_client_payment_allocations a
+                                  JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                                  WHERE a.fee_item_id=f.id),0) gst_collected_cents
                  FROM revenue_fee_items f
                 WHERE f.commercial_case_id=? AND f.status!='cancelled' ORDER BY f.id""",

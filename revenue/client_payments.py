@@ -273,8 +273,9 @@ class ClientPaymentService:
         totals = self.connection.execute(
             """SELECT COALESCE(SUM(allocated_base_cents),0) AS base_received,
                       COALESCE(SUM(gst_cents),0) AS gst_collected
-                 FROM revenue_client_payment_allocations
-                WHERE fee_item_id=?""",
+                 FROM revenue_client_payment_allocations a
+                 JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
+                WHERE a.fee_item_id=?""",
             (fee["id"],),
         ).fetchone()
         discount_cents = int(self.connection.execute(
@@ -372,7 +373,10 @@ class ClientPaymentService:
             if unverified:
                 raise ValueError("该收费项目已有历史收款，GST分摊尚未明确，请先核对历史记录。")
             prior_base = int(self.connection.execute(
-                "SELECT COALESCE(SUM(allocated_base_cents),0) FROM revenue_client_payment_allocations WHERE fee_item_id=?",
+                """SELECT COALESCE(SUM(a.allocated_base_cents),0)
+                     FROM revenue_client_payment_allocations a
+                     JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
+                    WHERE a.fee_item_id=?""",
                 (fee["id"],)).fetchone()[0]) + legacy_base
             if legacy_base and prior_base + base > int(fee["net_cents"]):
                 raise ValueError("该项目已有历史收款，本次收款超过未收基础费，不能重复收款。")

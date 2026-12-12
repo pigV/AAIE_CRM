@@ -560,8 +560,8 @@ class RevenueReadModels:
             ),
             "billing": (
                 ("收费项目", "SELECT COUNT(*) FROM revenue_fee_items f JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id WHERE f.status!='cancelled' AND " + visible_case, None),
-                ("待收收费项目", "SELECT COUNT(*) FROM revenue_fee_items f JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id WHERE f.status!='cancelled' AND f.net_cents>COALESCE((SELECT SUM(a.allocated_base_cents) FROM revenue_client_payment_allocations a WHERE a.fee_item_id=f.id),0) AND " + visible_case, "/revenue/billing?filter=outstanding"),
-                ("客户收款", "SELECT COUNT(*) FROM revenue_client_payment_allocations a JOIN revenue_fee_items f ON f.id=a.fee_item_id JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id WHERE " + visible_case, None),
+                ("待收收费项目", "SELECT COUNT(*) FROM revenue_fee_items f JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id WHERE f.status!='cancelled' AND f.net_cents>COALESCE((SELECT SUM(a.allocated_base_cents) FROM revenue_client_payment_allocations a JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed' WHERE a.fee_item_id=f.id),0) AND " + visible_case, "/revenue/billing?filter=outstanding"),
+                ("客户收款", "SELECT COUNT(*) FROM revenue_client_payment_allocations a JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed' JOIN revenue_fee_items f ON f.id=a.fee_item_id JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id WHERE " + visible_case, None),
                 ("收据", "SELECT COUNT(*) FROM revenue_receipts", None),
                 ("退款", "SELECT COUNT(*) FROM revenue_refunds WHERE status='paid'", None),
                 ("收费规则", "SELECT COUNT(*) FROM revenue_fee_rule_versions", None),
@@ -778,6 +778,7 @@ class RevenueReadModels:
                 """SELECT f.id,f.uid,f.student_id,f.description,f.net_cents,c.uid case_uid,
                           COALESCE((SELECT SUM(a.allocated_base_cents)
                                       FROM revenue_client_payment_allocations a
+                                     JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                                      WHERE a.fee_item_id=f.id),0) base_received_cents
                      FROM revenue_fee_items f
                     JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id
@@ -838,7 +839,7 @@ class RevenueReadModels:
                      JOIN revenue_fee_items f ON f.id=a.fee_item_id
                      JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id
                 LEFT JOIN revenue_receipts r ON r.payment_id=p.id
-                    WHERE r.id IS NULL AND """ + case_predicate + """
+                    WHERE r.id IS NULL AND p.status='confirmed' AND """ + case_predicate + """
                  ORDER BY p.received_date DESC,p.id DESC""",
                 case_parameters,
             )]
@@ -1113,7 +1114,7 @@ class RevenueReadModels:
             name = " ".join(str(student[k] or "").strip() for k in ("passport_first_name", "passport_last_name")).strip() or "姓名待关联"
             self._student_name_cache[sid] = name
             if len(cases) == 1:
-                row = self._case_projection(cases[0])
+                row = self._case_projection(cases[0], student_list=True)
             else:
                 row = {"uid": sid, "student_id": sid, "student_name": name,
                        "status": self._missing_case_info(student["missing_case_reason"])["status"] if not cases else f"{len(cases)} 个申请周期档案",
@@ -1122,12 +1123,12 @@ class RevenueReadModels:
                     row["missing_case"] = self._missing_case_info(student["missing_case_reason"])
             self._complete_student_list_facts(row, sid, cases)
             row['student_education_label'] = self._student_education_label(sid)
-            from revenue.historical_receipts import reviews, summary
+            from revenue.historical_receipts import list_summary, reviews
             historical = [r for r in reviews(self.connection, student_id=sid) if r["status"] != "cancelled"]
             if historical and not cases:
                 cycle_ids = {r["application_cycle_id"] for r in historical}
                 row["billing_status"] = " / ".join(dict.fromkeys(
-                    (f"周期 #{r['application_cycle_id']}：" if len(cycle_ids) > 1 else "") + summary(r)
+                    (f"周期 #{r['application_cycle_id']}：" if len(cycle_ids) > 1 else "") + list_summary(r)
                     for r in historical))
             elif historical:
                 filed_cycles = {c["application_cycle_id"] for c in cases}
@@ -1137,7 +1138,7 @@ class RevenueReadModels:
                     if len(cases) == 1:
                         filed_status = f"周期 #{cases[0]['application_cycle_id']}：{filed_status}"
                     row["billing_status"] = "；".join([filed_status, *dict.fromkeys(
-                        f"周期 #{r['application_cycle_id']}：{summary(r)}" for r in unfiled)])
+                        f"周期 #{r['application_cycle_id']}：{list_summary(r)}" for r in unfiled)])
             rows.append(row)
         def link(number):
             return self.cases_href + "?" + urlencode({"q": q, "filter": active_filter, "page": number})
@@ -1151,13 +1152,11 @@ class RevenueReadModels:
                 case_rows = self.connection.execute(
                     "SELECT * FROM revenue_commercial_cases WHERE student_id=? ORDER BY application_cycle_id DESC,id DESC", (selected,)).fetchall()
                 detail = {"student_id": selected, "student_name": self._student_display_name(selected),
-                          "state": "found", "cases": [self._case_projection(c) for c in case_rows]}
+                          "state": "found", "cases": [self._case_projection(c, student_list=True) for c in case_rows]}
                 # Historical collection drafts can predate a commercial case.
                 # Keep their original amounts and evidence reachable after the
                 # application ends, without creating or repricing any finance facts.
                 detail["historical_receipts"] = self._student_historical_receipts(selected)
-                prefix = "/mobile/revenue" if self.case_surface == "mobile" else "/revenue"
-                detail["historical_receipts_href"] = prefix + "/historical-receipts?" + urlencode({"student": selected})
                 if not case_rows and self._table_exists("revenue_historical_receipts"):
                     from revenue.historical_receipt_views import page_data
                     detail["collection_entry"] = page_data(self.connection, selected)
@@ -1190,7 +1189,7 @@ class RevenueReadModels:
         """Read-only facts; a missing finance record never implies a fee or zero debt."""
         if len(cases) > 1:
             required = {"existing_aaie_k12", "opened_at", "closed_at"}
-            projections = ([self._case_projection(c) for c in cases]
+            projections = ([self._case_projection(c, student_list=True) for c in cases]
                            if required <= self._columns("revenue_commercial_cases") else [])
             for case, projection in zip(cases, projections):
                 self._complete_student_list_facts(projection, student_id, [case])
@@ -1286,9 +1285,11 @@ class RevenueReadModels:
                                  WHERE da.fee_item_id=f.id),0) discount_cents,
                       COALESCE((SELECT SUM(a.allocated_base_cents)
                                   FROM revenue_client_payment_allocations a
+                                 JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                                  WHERE a.fee_item_id=f.id),0) base_received_cents,
                       COALESCE((SELECT SUM(a.gst_cents)
                                   FROM revenue_client_payment_allocations a
+                                 JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                                  WHERE a.fee_item_id=f.id),0) gst_collected_cents
                  FROM revenue_fee_items f
                  JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id
@@ -2306,7 +2307,7 @@ class RevenueReadModels:
                 return year, "意向入学"
         return "—", ""
 
-    def _case_projection(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _case_projection(self, row: sqlite3.Row, *, student_list: bool = False) -> dict[str, Any]:
         case_id = int(row["id"])
         uid = str(row["uid"])
         institution, intake, business_type = self._case_authoritative_context(
@@ -2321,7 +2322,7 @@ class RevenueReadModels:
             "status": self._case_status_label(str(row["status"])),
             "institution": institution,
             "intake": intake,
-            "billing_status": self._billing_status(case_id),
+            "billing_status": self._billing_status(case_id, student_list=student_list),
             "commission_status": self._commission_status(case_id),
             "updated_at": row["closed_at"] or row["opened_at"],
             "updated_at_display": melbourne_datetime_display(row["closed_at"] or row["opened_at"]),
@@ -2541,11 +2542,12 @@ class RevenueReadModels:
             return f"{year} · {term}"
         return str(year or term or "—")
 
-    def _billing_status(self, case_id: int) -> str:
+    def _billing_status(self, case_id: int, *, student_list: bool = False) -> str:
         totals = self.connection.execute(
             """SELECT COUNT(*),COALESCE(SUM(f.net_cents),0),
                       COALESCE(SUM((SELECT SUM(a.allocated_base_cents)
                                       FROM revenue_client_payment_allocations a
+                                     JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                                      WHERE a.fee_item_id=f.id)),0)
                  FROM revenue_fee_items f
                 WHERE f.commercial_case_id=? AND f.status!='cancelled'""",
@@ -2558,11 +2560,12 @@ class RevenueReadModels:
         received += sum(value[0] for value in legacy.values())
         if any(value[2] for value in legacy.values()):
             return "已有收款，GST分摊待核对"
-        from revenue.historical_receipts import reviews, summary
+        from revenue.historical_receipts import list_summary, reviews, summary
         cycle_id = self.connection.execute("SELECT application_cycle_id FROM revenue_commercial_cases WHERE id=?", (case_id,)).fetchone()
         historical = [r for r in reviews(self.connection, cycle_id[0]) if r["status"] != "cancelled"] if cycle_id else []
         if not fee_count:
-            return " / ".join(dict.fromkeys(summary(r) for r in historical)) or "待核实（未建立收费项目）"
+            status = list_summary if student_list else summary
+            return " / ".join(dict.fromkeys(status(r) for r in historical)) or "待核实（未建立收费项目）"
         if received <= 0:
             return "待收款"
         if received < final_base:
@@ -2634,6 +2637,7 @@ class RevenueReadModels:
                        MAX(0,f.net_cents-COALESCE((
                            SELECT SUM(a.allocated_base_cents)
                              FROM revenue_client_payment_allocations a
+                            JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                             WHERE a.fee_item_id=f.id
                        ),0))
                    ),0)
