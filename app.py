@@ -14592,10 +14592,12 @@ def academic_results_auto_publish_matched_rows(
                     ("Matched school no longer exists. Auto publish skipped.", stamp, row["id"]),
                 )
                 continue
+            from academic_groups import check_publication
+            check_publication(conn, ranking_import, row)
             existing = one(
                 """SELECT id FROM school_academic_rankings
-                   WHERE school_id=? AND data_year=? AND source_name=? AND version_key=?""",
-                (school["id"], ranking_import["data_year"], ranking_import["source_name"], ranking_import["version_key"] or ""),
+                   WHERE school_id=? AND data_year=? AND source_name=? AND version_key=? AND group_id IS ?""",
+                (school["id"], ranking_import["data_year"], ranking_import["source_name"], ranking_import["version_key"] or "", row["group_id"]),
             )
             if existing and one("SELECT import_row_id FROM school_academic_rankings WHERE id=?", (existing["id"],))["import_row_id"] != row["id"]:
                 raise ValueError("Conflicting authoritative row already exists for this version.")
@@ -14606,7 +14608,7 @@ def academic_results_auto_publish_matched_rows(
                 ranking_import["source_name"], ranking_import["source_type"], ranking_import["source_url"],
                 ranking_import["stored_file_path"], import_id, row["id"], stamp, user_id, "Confirmed", user_id, stamp,
                 row["notes"] or "Auto imported high-confidence match.", ranking_import["version_key"] or "",
-                ranking_import["version_number"] if "version_number" in ranking_import.keys() else 0, 1,
+                ranking_import["version_number"] if "version_number" in ranking_import.keys() else 0, 1, row["group_id"],
             )
             if existing:
                 conn.execute(
@@ -14615,7 +14617,7 @@ def academic_results_auto_publish_matched_rows(
                            top_scores_percentage=?,percentile=?,result_metric_name=?,result_metric_value=?,
                            source_name=?,source_type=?,source_url=?,source_file_path=?,import_id=?,import_row_id=?,
                            imported_at=?,imported_by=?,review_status=?,reviewed_by=?,reviewed_at=?,notes=?,
-                           version_key=?,version_number=?,is_latest_verified=?
+                           version_key=?,version_number=?,is_latest_verified=?,group_id=?
                        WHERE id=?""",
                     (*values, existing["id"]),
                 )
@@ -14626,8 +14628,8 @@ def academic_results_auto_publish_matched_rows(
                        top_scores_percentage,percentile,result_metric_name,result_metric_value,
                        source_name,source_type,source_url,source_file_path,import_id,import_row_id,
                        imported_at,imported_by,review_status,reviewed_by,reviewed_at,notes,
-                       version_key,version_number,is_latest_verified
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       version_key,version_number,is_latest_verified,group_id
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     values,
                 )
             authoritative_id = existing["id"] if existing else inserted.lastrowid
@@ -14635,9 +14637,9 @@ def academic_results_auto_publish_matched_rows(
             conn.execute(
                 """UPDATE school_academic_rankings SET is_latest_verified=0
                    WHERE school_id=? AND state=? AND data_year=? AND source_name=?
-                     AND id<>? AND is_latest_verified=1""",
+                     AND id<>? AND is_latest_verified=1 AND group_id IS ?""",
                 (school["id"], ranking_import["state"], ranking_import["data_year"],
-                 ranking_import["source_name"], authoritative_id),
+                 ranking_import["source_name"], authoritative_id, row["group_id"]),
             )
             conn.execute(
                 """UPDATE school_ranking_import_rows
@@ -14650,7 +14652,7 @@ def academic_results_auto_publish_matched_rows(
                    suggested_school_id=?,suggested_school_name=? WHERE id=?""",
                 (row["school_name_raw"], row["rank"], school["id"], school["school_name"], row["id"]),
             )
-            published.append({"row_id": row["id"], "ranking_id": authoritative_id})
+            published.append({"row_id": row["id"], "ranking_id": authoritative_id, "group_id": row["group_id"]})
             confirmed += 1
         confirmed = one("SELECT COUNT(*) count FROM school_ranking_import_rows WHERE import_id=? AND review_status='Confirmed'", (import_id,))["count"]
         unresolved = one(
@@ -35492,6 +35494,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                    JOIN schools s ON s.id=a.school_id
                    WHERE s.deleted_at IS NULL
                      AND UPPER(COALESCE(s.state,''))=?
+                     AND (UPPER(s.state)<>'VIC' OR COALESCE(a.review_status,'') NOT IN ('Superseded','Rejected','Skipped'))
                    ORDER BY a.source_name""",
                 (selected_state,),
             )
@@ -35504,27 +35507,37 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if selected_source:
             source_filter = " AND a.source_name=?"
             params.append(selected_source)
+        # Count historical rows, but read each VIC source's metrics from a single version.
         rows = db.all(
-            f"""SELECT s.id,s.school_name,s.suburb,s.postcode,s.sector_key,s.school_type,
-                       COUNT(a.id) ranking_records,
-                       GROUP_CONCAT(DISTINCT a.source_name) sources,
-                       MAX(a.data_year) latest_year,
-                       MAX(CASE WHEN a.source_name='Better Education' THEN a.rank ELSE '' END) better_rank,
-                       MAX(CASE WHEN a.source_name='Better Education' THEN a.data_year ELSE '' END) better_year,
-                       MAX(CASE WHEN a.source_name='VCAA SSCAI' THEN a.data_year ELSE '' END) vcaa_year,
-                       MAX(CASE WHEN a.source_name='VCAA SSCAI' THEN a.median_score ELSE '' END) median_score,
-                       MAX(CASE WHEN a.source_name='VCAA SSCAI' THEN a.top_scores_percentage ELSE '' END) top_scores_percentage,
-                       MAX(CASE WHEN a.source_name='VCAA SSCAI' AND a.result_metric_name LIKE '%satisfactory%' THEN a.result_metric_value ELSE '' END) completion_rate
-                FROM schools s
-                JOIN school_academic_rankings a ON a.school_id=s.id
-                WHERE s.deleted_at IS NULL
-                  AND UPPER(COALESCE(s.state,''))=?
-                  {source_filter}
-                GROUP BY s.id,s.school_name,s.suburb,s.postcode,s.sector_key,s.school_type
-                ORDER BY
-                  CASE WHEN MAX(CASE WHEN a.source_name='Better Education' THEN NULLIF(a.rank,'') ELSE NULL END) IS NULL THEN 1 ELSE 0 END,
-                  CAST(MAX(CASE WHEN a.source_name='Better Education' THEN NULLIF(a.rank,'') ELSE NULL END) AS INTEGER),
-                  s.school_name COLLATE NOCASE
+            f"""WITH results AS (
+                    SELECT s.id, s.school_name, s.suburb, s.postcode, s.sector_key, s.school_type,
+                           a.source_name, a.data_year, a.rank, a.median_score, a.top_scores_percentage,
+                           a.result_metric_name, a.result_metric_value,
+                           CASE WHEN UPPER(s.state)='VIC' THEN ROW_NUMBER() OVER (
+                               PARTITION BY s.id, a.source_name
+                               ORDER BY CAST(a.data_year AS INTEGER) DESC, a.is_latest_verified DESC,
+                                        a.version_number DESC, a.imported_at DESC, a.id DESC
+                           ) ELSE 1 END AS source_position
+                    FROM schools s
+                    JOIN school_academic_rankings a ON a.school_id=s.id
+                    WHERE s.deleted_at IS NULL AND UPPER(COALESCE(s.state,''))=?
+                      AND (UPPER(s.state)<>'VIC' OR COALESCE(a.review_status,'') NOT IN ('Superseded','Rejected','Skipped'))
+                      {source_filter}
+                )
+                SELECT id,school_name,suburb,postcode,sector_key,school_type,
+                       COUNT(*) ranking_records, GROUP_CONCAT(DISTINCT source_name) sources,
+                       MAX(data_year) latest_year,
+                       MAX(CASE WHEN source_name='Better Education' AND source_position=1 THEN rank END) better_rank,
+                       MAX(CASE WHEN source_name='Better Education' THEN data_year END) better_year,
+                       MAX(CASE WHEN source_name='VCAA SSCAI' THEN data_year END) vcaa_year,
+                       MAX(CASE WHEN source_name='VCAA SSCAI' AND source_position=1 THEN median_score END) median_score,
+                       MAX(CASE WHEN source_name='VCAA SSCAI' AND source_position=1 THEN top_scores_percentage END) top_scores_percentage,
+                       MAX(CASE WHEN source_name='VCAA SSCAI' AND source_position=1
+                                     AND result_metric_name LIKE '%satisfactory%' THEN result_metric_value END) completion_rate
+                FROM results
+                GROUP BY id,school_name,suburb,postcode,sector_key,school_type
+                ORDER BY NULLIF(better_rank,'') IS NULL, CAST(NULLIF(better_rank,'') AS INTEGER),
+                         school_name COLLATE NOCASE
                 LIMIT 1000""",
             params,
         )
@@ -35536,6 +35549,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                    JOIN schools s ON s.id=a.school_id
                    WHERE s.deleted_at IS NULL
                      AND UPPER(COALESCE(s.state,''))=?
+                     AND (UPPER(s.state)<>'VIC' OR COALESCE(a.review_status,'') NOT IN ('Superseded','Rejected','Skipped'))
                    GROUP BY a.source_name""",
                 (selected_state,),
             )
@@ -35548,9 +35562,14 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             f'<option value="{esc(source)}" {"selected" if selected_source == source else ""}>{esc(source)}</option>'
             for source in available_sources
         )
+        from academic_groups import catalog, coverage, published
+        by_group = (published(db) if selected_state == "VIC"
+                    and selected_source in ("", "VCAA SSCAI") and catalog(db) else {})
         table_rows = []
         for row in rows:
             better = f"Better rank {esc(row['better_rank'])}" if row["better_rank"] else ""
+            if selected_state == "VIC" and better and row["better_year"]:
+                better = f"{esc(row['better_year'])} {better}"
             vcaa_parts = []
             if row["median_score"]:
                 vcaa_parts.append(f"Median VCE study score {esc(row['median_score'])}")
@@ -35559,13 +35578,15 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             if row["completion_rate"]:
                 vcaa_parts.append(f"VCE completion {esc(row['completion_rate'])}%")
             vcaa = " · ".join(vcaa_parts)
+            if vcaa and row["vcaa_year"]:
+                vcaa = f"{esc(row['vcaa_year'])} {vcaa}"
             table_rows.append(
                 f"""<tr>
                   <td><strong><a href="/schools/{esc(row['id'])}">{esc(row['school_name'])}</a></strong><small>{esc(row['sector_key'] or row['school_type'] or '')}</small></td>
                   <td>{esc(row['suburb'] or '')} {esc(row['postcode'] or '')}</td>
                   <td>{esc(row['latest_year'] or '')}</td>
                   <td>{esc(better)}</td>
-                  <td>{esc(vcaa)}</td>
+                  <td>{coverage(by_group[row["id"]]) if row["id"] in by_group else esc(vcaa)}</td>
                   <td>{esc(row['sources'] or '')}</td>
                   <td>{esc(row['ranking_records'] or 0)}</td>
                 </tr>"""
@@ -36231,7 +36252,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         unique_sample = {pixel for pixel in pixels[:120]}
         return len(unique_sample) > 3
 
-    def school_plan_snapshot_static_map_data_uri(self, school, _area_profile=None):
+    def school_plan_snapshot_static_map_data_uri(self, school, _area_profile=None, *, viewport_offset_x=0):
         width, height = 1200, 800
         tile_size = 256
 
@@ -36298,7 +36319,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         world_points = {name: lat_lng_to_world(point_lat, point_lng, chosen_zoom) for name, point_lat, point_lng in points}
         center_x = (min(item[0] for item in world_points.values()) + max(item[0] for item in world_points.values())) / 2
         center_y = (min(item[1] for item in world_points.values()) + max(item[1] for item in world_points.values())) / 2
-        top_left_x = center_x - width / 2
+        top_left_x = center_x - width / 2 + viewport_offset_x
         top_left_y = center_y - height / 2
         first_tile_x = math.floor(top_left_x / tile_size)
         first_tile_y = math.floor(top_left_y / tile_size)
@@ -36749,10 +36770,26 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           <article class="report-academic-chart report-academic-vce-chart"><h4>{esc(median_label)}近 3 年趋势</h4><p>已记录的最近 3 年 {esc(median_label)}。</p>{median_chart()}</article>
         </div>"""
 
+    def school_ranking_study_value(self, row, field):
+        value = self.school_ranking_row_get(row, field)
+        source = str(self.school_ranking_row_get(row, "source_name")).lower()
+        if "vcaa" in source:
+            # Suppressed counts, I/D and missing results are never numeric scores.
+            text = str(value).strip()
+            if not re.fullmatch(r"\d+(?:\.\d+)?", text):
+                return ""
+            return text if float(text) <= (50 if field == "median_score" else 100) else ""
+        if field == "median_score" and value in (None, ""):
+            return self.school_ranking_row_get(row, "result_metric_value")
+        return value
+
     def school_plan_overview_academic_results_text(self, school):
         rows = self.school_plan_recent_academic_result_rows((school or {}).get("rankings") or [])
         if not rows:
             return ""
+        if rows[0].get("academic_groups"):
+            from academic_groups import summary
+            return summary(rows[0])
         academic_context = self.school_plan_academic_results_context(school, rows)
         latest_year = str(self.school_ranking_row_get(rows[0], "data_year") or "").strip()
         latest_rows = [
@@ -36788,8 +36825,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 text += f"，Percentile {percentile}"
             parts.append(text)
         if official_row is not None:
-            median = row_text(official_row, "median_score") or row_text(official_row, "result_metric_value")
-            top_scores = row_text(official_row, "top_scores_percentage")
+            median = self.school_ranking_study_value(official_row, "median_score")
+            top_scores = self.school_ranking_study_value(official_row, "top_scores_percentage")
             source_name = row_text(official_row, "source_name") or academic_context["official_source_label"]
             text = f"{source_name}：{latest_year}"
             if median:
@@ -37188,6 +37225,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         raw = (row or {}).get("raw") or {}
         rows = self.school_plan_recent_academic_result_rows(raw.get("rankings") or [])
         latest_year = ""
+        rank_year = ""
         rank = median = top_scores = None
         for item in rows:
             year = str(self.school_ranking_row_get(item, "data_year") or "").strip()
@@ -37200,15 +37238,18 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             if rank is None and self.school_ranking_is_bettereducation_row(item):
                 rank = self.school_plan_report_numeric_value(self.school_ranking_row_get(item, "rank"))
             if median is None:
-                median = self.school_plan_report_numeric_value(self.school_ranking_row_get(item, "median_score") or self.school_ranking_row_get(item, "result_metric_value"))
+                median = self.school_plan_report_numeric_value(self.school_ranking_study_value(item, "median_score"))
             if top_scores is None:
-                top_scores = self.school_plan_report_numeric_value(self.school_ranking_row_get(item, "top_scores_percentage"))
-        if rank is None:
+                top_scores = self.school_plan_report_numeric_value(self.school_ranking_study_value(item, "top_scores_percentage"))
+        if rank is not None:
+            rank_year = latest_year
+        else:
             for item in rows:
                 rank = self.school_plan_report_numeric_value(self.school_ranking_row_get(item, "rank"))
                 if rank is not None:
+                    rank_year = str(self.school_ranking_row_get(item, "data_year")).strip()
                     break
-        return {"year": latest_year, "rank": rank, "median": median, "top_scores": top_scores}
+        return {"year": latest_year, "rank_year": rank_year, "rank": rank, "median": median, "top_scores": top_scores}
 
     def school_plan_enrich_comparison_context(self, rows):
         rows = list(rows or [])
@@ -37847,6 +37888,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
 
     def school_plan_snapshot_rankings_html(self, school):
         rows = self.school_plan_recent_academic_result_rows(school.get("rankings") or [])
+        import academic_groups
+        if academic_groups.has_groups(rows):
+            return '<section class="panel"><h3>Academic Results</h3>' + academic_groups.report(rows) + '</section>'
         academic_context = self.school_plan_academic_results_context(school, rows)
         latest = rows[0] if rows else None
         latest_card = self.school_plan_snapshot_metric("最新记录", f"{latest.get('rank')}" if latest and latest.get("rank") else "CRM 暂无 Academic Results 记录", f"{latest.get('source_name') if latest else ''} {latest.get('data_year') if latest else ''}")
@@ -39268,6 +39312,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
 
     def school_plan_snapshot_ranking_module_html(self, school):
         rows = self.school_plan_recent_academic_result_rows(school.get("rankings") or [])
+        import academic_groups
+        if academic_groups.has_groups(rows):
+            return '<section class="panel"><h3>Academic Results</h3>' + academic_groups.report(rows) + '</section>'
         body = "".join(f"<tr><td>{esc(row.get('data_year') or '')}</td><td><strong>{esc(row.get('rank') or '')}</strong></td><td>{esc(row.get('median_score') or '')}</td><td>{esc(row.get('top_scores_percentage') or '')}</td><td>{esc(row.get('percentile') or '')}</td><td>{esc(self.school_ranking_result_metric_text(row))}</td><td>{esc(row.get('source_name') or '')}</td><td>{esc(row.get('review_status') or '')}</td></tr>" for row in rows) or '<tr><td colspan="8" class="empty">CRM 暂无 Academic Results 记录</td></tr>'
         return f"""<section class="panel" id="ranking-history"><div class="panel-head"><div><h2>Academic Results</h2><p>只显示 CRM 中最近有记录的 3 个年份；同一年如有 Better Education 和 VCAA SSCAI，会合并显示；历史年份会保留，不自动覆盖。</p></div><span class="status neutral">Academic Results</span></div><div class="table-wrap"><table><thead><tr><th>Data year</th><th>Better Education Rank</th><th>Median VCE Score</th><th>Study Scores 40%+</th><th>Percentile</th><th>Result metric</th><th>Source</th><th>Status</th></tr></thead><tbody>{body}</tbody></table></div></section>"""
 
@@ -39357,7 +39404,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         area_population = self.school_plan_report_numeric_value(row.get("area_total_population"))
         clauses = []
         if analysis.get("rank_best") and rank is not None:
-            clauses.append(f"学术排名在本组更靠前，{analysis.get('year') or '最新'} Better Education 排名 {self.school_plan_report_number(rank)}")
+            clauses.append(f"学术排名在本组更靠前，{analysis.get('rank_year') or analysis.get('year') or '最新'} Better Education 排名 {self.school_plan_report_number(rank)}")
         elif icsea is not None and icsea >= 1100:
             clauses.append(f"ICSEA {self.school_plan_report_number(icsea)}，学术背景数据较稳")
         elif analysis.get("enrolments_highest"):
@@ -39470,6 +39517,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return "距 CBD 较远，住宿位置和通勤方式要提前规划。"
         if analysis.get("safety_highest"):
             return "区域记录犯罪总数较高，需细化到具体街区理解。"
+        if any(r.get("academic_groups") for r in raw.get("rankings") or []):
+            return "不同分组的成绩不能直接代表全校，需核对就读组别。"
         if analysis.get("rank") is None and analysis.get("median") is None:
             return "近三年学术结果暂未完整收录，申请前需补充确认。"
         return "申请年级、费用年份和学校最新要求需在递交前复核。"
@@ -39486,6 +39535,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return "先核算租金预算并筛选住宿区域。"
         if analysis.get("distance_farthest"):
             return "先确认通勤时间、交通方式和住宿点。"
+        if any(r.get("academic_groups") for r in raw.get("rankings") or []):
+            return "先确认就读组别和校区，再核对课程安排。"
         if analysis.get("rank") is None and analysis.get("median") is None:
             return "先补充最新学术记录和课程信息。"
         return "先复核名额、费用年份和住宿方案。"
@@ -39504,6 +39555,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return "提醒：住宿点和通勤方式需提前规划"
         if analysis.get("safety_highest"):
             return "提醒：居住街区需进一步细化"
+        if any(r.get("academic_groups") for r in raw.get("rankings") or []):
+            return "请按实际就读组别查看成绩"
         if analysis.get("rank") is None and analysis.get("median") is None:
             return "提醒：申请前补充最新学术记录"
         return "提醒：递交前复核名额、费用年份和材料清单"
@@ -39542,14 +39595,19 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 parts.append(f"5km 独立屋租金约 {self.school_plan_report_money(rent, ' / 周')}，相对更适合预算控制较明确的家庭。")
             else:
                 parts.append(f"5km 独立屋租金约 {self.school_plan_report_money(rent, ' / 周')}，居住成本处于本组中间水平。")
-        if rank is not None or median is not None or icsea is not None:
+        if any(r.get("academic_groups") for r in raw.get("rankings") or []):
+            parts.append(f"学术成绩按组列出。{academic}。")
+            if rank is not None and analysis.get("rank_year"):
+                parts.append(f"{analysis['rank_year']} Better Education 排名 {self.school_plan_report_number(rank)}。")
+        elif rank is not None or median is not None or icsea is not None:
             academic_bits = []
             if icsea is not None:
                 academic_bits.append(f"ICSEA {self.school_plan_report_number(icsea)}")
             if rank is not None:
-                academic_bits.append(f"{analysis.get('year') or '最新'} Better Education 排名 {self.school_plan_report_number(rank)}")
+                academic_bits.append(f"{analysis.get('rank_year') or analysis.get('year') or '最新'} Better Education 排名 {self.school_plan_report_number(rank)}")
             if median is not None:
-                academic_bits.append(f"{academic_context['median_label']} {self.school_plan_report_number(median)}")
+                score_year = analysis.get("year") if academic_context["system"] == "VCE" and analysis.get("rank_year") and analysis["rank_year"] != analysis.get("year") else ""
+                academic_bits.append(f"{score_year or ''} {academic_context['median_label']} {self.school_plan_report_number(median)}".strip())
             if analysis.get("rank_best"):
                 parts.append("学术方面，" + "，".join(academic_bits) + "，在本组更适合作为学术优先的选项。")
             elif rank is None and median is None:
@@ -39824,6 +39882,48 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             for row in comparison
         ) or table_empty(8, "该报告暂未收录学校对比数据")
         dashboard_visuals = self.school_plan_comparison_visuals_html(comparison)
+        grouped_report = any(r.get("academic_groups") for school in schools for r in school.get("rankings", []))
+        if grouped_report:
+            from academic_groups import comparison_table
+            dashboard_visuals = comparison_table(comparison, self.school_plan_overview_academic_results_text) + dashboard_visuals
+            # Keep the rotated watermark within its own section on the last sheet.
+            css += """
+            .school-plan-snapshot-report section[data-report-watermark]::after {
+                inset: 50% auto auto 50%; width: 285px; height: auto; text-align:center;
+                transform: translate(-50%,-50%) rotate(-28deg); font-size:17px; line-height:1.65;
+            }
+            .vcaa-group-pdf .report-school-overview-page { zoom:.80; }
+            .vcaa-group-pdf .report-comparison-visuals { break-before:page; zoom:.81; }
+            .vcaa-group-pdf .report-comparison-vertical-chart .report-comparison-column-grid { height:224px; }
+            .vcaa-group-pdf .report-comparison-vertical-chart .report-comparison-column { grid-template-rows:22px 146px 40px; }
+            .vcaa-group-pdf .report-comparison-vertical-chart .report-comparison-column-track { height:146px; }
+            .vcaa-group-pdf .report-comparison-vertical-chart .report-comparison-column > span { display:block; font-size:11px; }
+            .vcaa-group-pdf .report-comparison-column-inside-label { display:none; }
+            .vcaa-group-pdf .report-school-detail .report-community-page { zoom:1.08; }
+            .vcaa-group-pdf .report-school-detail .report-living-cost-page { zoom:1.03; break-before:page; }
+            .vcaa-group-pdf .report-school-detail .report-school-basic-page { zoom:.92; }
+            .vcaa-group-pdf .report-school-detail .report-academic-page + .report-safety-page { break-before:page; }
+            .vcaa-group-pdf .report-school-detail .report-safety-page { zoom:1.03; }
+            .vcaa-group-pdf .report-school-detail .report-map img { max-height:470px; }
+            .vcaa-group-pdf .vcaa-group-report td,.vcaa-group-pdf .vcaa-group-report th { padding:11px 8px; font-size:12px; }
+            .vcaa-group-pdf .vcaa-plot { padding:16px 6px !important; }
+            .vcaa-group-pdf .vcaa-group-report .report-muted { margin-top:10px; }
+            .vcaa-group-pdf .report-comparison-chart { break-inside:avoid; }
+            .vcaa-group-pdf .vcaa-comparison { zoom:.88; }
+            .vcaa-group-pdf .vcaa-plots { flex-wrap:nowrap !important; }
+            .vcaa-group-pdf .report-school-detail { zoom:.76; position:relative; }
+            .vcaa-group-pdf .report-school-detail > .report-card { overflow:clip; }
+            .vcaa-group-pdf .report-school-detail .report-academic-page { break-before:page; zoom:1.12; }
+            .vcaa-group-pdf .report-school-detail .report-school-basic-page td,
+            .vcaa-group-pdf .report-school-detail .report-after-basic td { padding:4px 7px; }
+            .school-plan-snapshot-report .report-card.report-after-basic { break-before:auto; page-break-before:auto; }
+            .school-plan-snapshot-report .report-card.report-community-page { overflow:clip; }
+            .vcaa-comparison th,.vcaa-comparison td { font-size:13px; padding:12px; }
+            .vcaa-comparison table,.vcaa-group-report table { min-width:460px; }
+            .vcaa-group-report svg { margin:auto; }
+            @media(max-width:600px) {
+                .vcaa-comparison,.vcaa-group-report { min-width:0; max-width:100%; }
+            }"""
         school_sections = []
         for index, row in enumerate(comparison, 1):
             school = row["raw"]
@@ -39890,6 +39990,15 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 if value
             )
 
+            import academic_groups
+            if academic_groups.has_groups(ranking_rows):
+                academic_html = academic_groups.report(ranking_rows)
+            else:
+                academic_html = f"""                {self.school_plan_academic_advice_html(ranking_rows, academic_context)}
+	                <p class="report-muted">仅显示当前已收录数据中最近有记录的 3 个年份。同一年如有 Better Education 和 {esc(academic_context['official_source_label'])}，会合并显示。</p>
+                {ranking_charts_html}
+                <table><thead><tr><th>数据年份</th><th>Better Education 排名</th><th>{esc(academic_context['median_label'])}</th><th>{esc(academic_context['top_scores_label'])}</th><th>数据来源</th></tr></thead><tbody>{ranking_body}</tbody></table>"""
+            section_school = f" · {esc(row['name'])}" if grouped_report else ""
             school_sections.append(f"""
             <section class="report-page report-school-detail">
               <div class="report-school-basic-page">
@@ -39929,7 +40038,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               </section>
               </div>
 	              <section class="report-card report-after-basic report-living-cost-page">
-                <h3>E. 学校所在区与周边居住成本</h3>
+                <h3>E. 学校所在区与周边居住成本{section_school}</h3>
                 <div class="report-advisor-note">
                   <strong>居住参考</strong>
                   <p>该区域适合希望兼顾通勤、生活便利和社区支持的家庭。租金和房价仅作为周边居住成本参考，实际需要根据房源、交通和住宿安排确认。</p>
@@ -39938,14 +40047,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 <div class="report-map"><h4>与所在城市 CBD 相对位置</h4><div class="report-map-summary">{map_summary_html}</div>{map_html}</div>
               </section>
 	              <section class="report-card report-academic-page">
-                <h3>F. 学术成绩</h3>
-                {self.school_plan_academic_advice_html(ranking_rows, academic_context)}
-	                <p class="report-muted">仅显示当前已收录数据中最近有记录的 3 个年份。同一年如有 Better Education 和 {esc(academic_context['official_source_label'])}，会合并显示。</p>
-                {ranking_charts_html}
-                <table><thead><tr><th>数据年份</th><th>Better Education 排名</th><th>{esc(academic_context['median_label'])}</th><th>{esc(academic_context['top_scores_label'])}</th><th>数据来源</th></tr></thead><tbody>{ranking_body}</tbody></table>
+                <h3>F. 学术成绩{section_school}</h3>
+                {academic_html}
               </section>
 	              <section class="report-card report-safety-page">
-                <h3>G. 学校所在区域安全数据</h3>
+                <h3>G. 学校所在区域安全数据{section_school}</h3>
                 <p class="report-muted">区域犯罪数据仅用于了解学校周边居住环境，不代表学校本身安全程度，也不应单独作为择校依据。不同统计口径或不同州数据不宜直接等同比较。</p>
                 <div class="report-advisor-note">
                   <strong>顾问解释</strong>
@@ -39955,7 +40061,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 {safety_comparison_html}
               </section>
 	              <section class="report-card report-area-profile-section report-community-page">
-                <h3>H. 学校所在区域资料</h3>
+                <h3>H. 学校所在区域资料{section_school}</h3>
                 {area_profile_report_html}
               </section>
             </section>""")
@@ -40051,6 +40157,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
   await page.route(/^https?:/, route => route.abort());
   await page.goto(pathToFileURL(htmlPath).href, { waitUntil: 'networkidle' });
   await page.emulateMedia({ media: 'screen' });
+  if (!archive && source.includes('class="vcaa-comparison"')) {
+    await page.evaluate(() => document.body.classList.add('vcaa-group-pdf'));
+  }
   await page.evaluate(() => document.fonts.ready);
   await page.evaluate(async () => {
     await Promise.all(Array.from(document.images, img => img.decode().catch(() => {})));
@@ -45568,6 +45677,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         )
         summary = {"checked": 0, "matched": 0, "possible": 0, "unmatched": 0, "renamed": 0, "imports": set()}
         for row in rows:
+            if "group_id" in row.keys() and row["group_id"] is not None:
+                continue
             summary["checked"] += 1
             try:
                 raw_payload = json.loads(row["raw_row_json"] or "{}")
@@ -45679,17 +45790,33 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         confirm_button = ""
         ranking_datalist_id = "school-ranking-import-school-options"
         ranking_datalist = self.school_datalist_html(ranking_datalist_id) if import_rows else ""
+        from academic_groups import catalog, display
+        grouped = any(dict(r).get("group_id") for r in import_rows)
+        group_labels = {g["id"]: g["display_name"] for g in catalog(db).values()} if grouped else {}
         if selected_import and import_rows:
             confirm_action = f"/schools/rankings/imports/{selected_import['id']}/confirm-all"
             confirm_form_open = f"""<form method="post" action="{esc(confirm_action)}" onsubmit="return confirm('你即将导入 {len(import_rows)} 条学校排名预览记录。系统只会写入已匹配或你手动选择了学校的行；未匹配行会继续保留待处理。确认继续？');">
               <input type="hidden" name="csrf" value="{esc(self.csrf)}">"""
             confirm_button = '<button class="primary">确认全部导入</button>'
+            if grouped:
+                confirm_form_open = f'<form method="post" action="{esc(confirm_action)}" onsubmit="return confirm(&quot;确认发布所选成绩？&quot;);"><input type="hidden" name="csrf" value="{esc(self.csrf)}">'
+                confirm_button = '<button class="primary">确认所选成绩</button>'
             confirm_form_close = "</form>"
         for row in import_rows:
             status_class = "ok" if row["review_status"] == "Confirmed" else ("warn" if row["match_status"] != "Matched" else "info")
             suggested_school_id = row["suggested_school_id"] or ""
+            if grouped:
+                select = (f'<input type="checkbox" name="row_ids" value="{row["id"]}">' if row["review_status"] != "Confirmed" else "✓")
+                if row["group_id"]:
+                    row_table += f"""<tr><td>{select} {esc(row['row_number'])}</td>
+                      <td>VCE {display(row['median_score'])} · 40+ {display(row['top_scores_percentage'], '%')} · 完成率 {display(row['result_metric_value'], '%')}</td>
+                      <td>{esc(row['school_name_raw'])}</td><td>{esc(row['suggested_school_name'])} · {esc(group_labels.get(row['group_id'], '待核实'))}</td>
+                      <td>{esc(row['review_status'])}</td><td><input name="notes_{row['id']}" value="{esc(row['notes'] or '')}"></td></tr>"""
+                    continue
+            else:
+                select = f'<input type="hidden" name="row_ids" value="{row["id"]}">'
             row_table += f"""<tr>
-              <td><input type="hidden" name="row_ids" value="{row['id']}">{esc(row['row_number'])}</td>
+              <td>{select}{esc(row['row_number'])}</td>
               <td><input name="rank_{row['id']}" value="{esc(row['rank'] or '')}" placeholder="排名"></td>
               <td><input name="school_name_raw_{row['id']}" value="{esc(row['school_name_raw'])}" placeholder="学校名"></td>
               <td><input list="{ranking_datalist_id}" name="school_id_{row['id']}" value="{esc(suggested_school_id)}" placeholder="留空保持未匹配"><small>建议：{esc(row['suggested_school_name'] or '未匹配')} · Confidence {esc(row['confidence_score'] if row['confidence_score'] is not None else '—')}</small></td>
@@ -45697,6 +45824,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               <td><input name="notes_{row['id']}" value="{esc(row['notes'] or '')}" placeholder="备注"></td>
             </tr>"""
         row_cards = f"""{confirm_form_open}<p class="muted-line">人工确认学校匹配后，点击一次“确认全部导入”；系统只保存学校名、年份、排名。</p>{ranking_datalist}<div class="table-wrap ranking-preview-table school-rankings-table-wrap"><table><thead><tr><th>Row</th><th>Ranking</th><th>School Name</th><th>Suggested CRM School</th><th>Match</th><th>Notes</th></tr></thead><tbody>{row_table}</tbody></table></div><div class="form-actions">{confirm_button}</div>{confirm_form_close}""" if row_table else '<div class="empty compact">上传文件后，这里会显示一张待确认的排名预览表。</div>'
+        if grouped:
+            row_cards = row_cards.replace("人工确认学校匹配后，点击一次“确认全部导入”；系统只保存学校名、年份、排名。", "请逐组核对原始学校名、CRM 学校和成绩，勾选后发布。").replace("<th>Ranking</th>", "<th>成绩</th>")
         upload_panel = ""
         if can_school_action(self.user, "upload_ranking_source") and can_school_action(self.user, "import_rankings"):
             upload_panel = f"""<section class="panel school-rankings-upload-panel">
@@ -45787,7 +45916,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         {upload_panel}
         <section class="ranking-import-layout school-rankings-layout">
           <div class="panel ranking-import-list"><div class="panel-head"><div><h2>导入批次</h2><p>保留源文件、来源、系统和导入报告。</p></div></div>{import_cards}</div>
-          <div class="panel ranking-import-review school-rankings-review-panel"><div class="panel-head"><div><h2>排名预览表</h2><p>只确认学校名、年份、排名。未匹配行不会自动写入正式排名。</p></div></div>{selected_summary}{row_cards}</div>
+          <div class="panel ranking-import-review school-rankings-review-panel"><div class="panel-head"><div><h2>{'分组成绩预览' if grouped else '排名预览表'}</h2><p>{'仅发布勾选的分组。' if grouped else '只确认学校名、年份、排名。未匹配行不会自动写入正式排名。'}</p></div></div>{selected_summary}{row_cards}</div>
         </section>
         {ranking_history_panel}
         </div>
@@ -45822,6 +45951,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             data_year = str(self.form.get("data_year", "")).strip() or self.school_ranking_detect_year(upload.filename, canonical_rows, source_url)
             if not re.fullmatch(r"20\d{2}", data_year or ""):
                 raise ValueError("未能识别排名年份，请手动填写 Ranking Year / 排名年份后再导入。")
+            from academic_groups import catalog, bind_upload
+            groups = catalog(db) if (state, source_name, source_type) == ("VIC", "VCAA SSCAI", "official_academic_results") else {}
+            bindings = [bind_upload(groups, row) for row in canonical_rows]
+            ids = [g["id"] for g in bindings if g]
+            if len(ids) != len(set(ids)):
+                raise ValueError("同一导入批次含重复的 VCAA 分组。")
             import_id = db.execute(
                 """INSERT INTO school_ranking_imports(source_name,source_type,original_filename,stored_file_path,source_url,ranking_system,state,data_year,total_rows,import_status,review_status,imported_by,imported_at,updated_at,notes,data_update_job_id,update_policy,version_key,version_number)
                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -45833,16 +45968,23 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             )
             counts = {"Matched": 0, "Possible Match": 0, "Unmatched": 0}
             for index, row in enumerate(canonical_rows, start=1):
-                school_id, school_name, confidence, match_status = self.school_ranking_match_school(row.get("school_name_raw", ""), state, row.get("locality", ""))
+                group = bindings[index - 1]
+                if group:
+                    school_id, school_name, confidence, match_status = group["school_id"], group["school_name"], 1.0, "Matched"
+                else:
+                    school_id, school_name, confidence, match_status = self.school_ranking_match_school(row.get("school_name_raw", ""), state, row.get("locality", ""))
                 counts[match_status] = counts.get(match_status, 0) + 1
+                group_column = ",group_id" if group else ""
+                group_slot = ",?" if group else ""
+                group_args = (row["group_id"],) if group else ()
                 db.execute(
-                    """INSERT INTO school_ranking_import_rows(import_id,row_number,school_name_raw,suggested_school_id,suggested_school_name,confidence_score,match_status,ranking_system,state,data_year,rank,score,median_score,top_scores_percentage,percentile,result_metric_name,result_metric_value,raw_row_json,review_status,notes,created_at,updated_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    f"""INSERT INTO school_ranking_import_rows(import_id,row_number,school_name_raw,suggested_school_id,suggested_school_name,confidence_score,match_status,ranking_system,state,data_year,rank,score,median_score,top_scores_percentage,percentile,result_metric_name,result_metric_value,raw_row_json,review_status,notes,created_at,updated_at{group_column})
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?{group_slot})""",
                     (
                         import_id, index, row.get("school_name_raw", ""), school_id, school_name, confidence, match_status,
                         ranking_system, state, data_year, row.get("rank", ""), row.get("score", ""), row.get("median_score", ""),
                         row.get("top_scores_percentage", ""), row.get("percentile", ""), row.get("result_metric_name", ""), row.get("result_metric_value", ""),
-                        json.dumps(row.get("raw", {}), ensure_ascii=False), "Needs Review", "", now_iso(), now_iso(),
+                        json.dumps(row.get("raw", {}), ensure_ascii=False), "Needs Review", "", now_iso(), now_iso(), *group_args,
                     ),
                 )
                 db.audit(self.user, "ranking_row_matched" if school_id else "ranking_row_unmatched", "school_library", record_id=import_id, new_value=json.dumps({"row": index, "school": row.get("school_name_raw", ""), "suggested_school_id": school_id, "confidence": confidence}, ensure_ascii=False), ip=self.client_address[0], device=self.headers.get("User-Agent"))
@@ -47255,6 +47397,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if not can_school_action(self.user, "view_rankings"):
             return ""
         rows = self.school_ranking_rows_for_school(school)
+        from academic_groups import detail_rows
+        rows = detail_rows(rows)
         body = "".join(
             f"""<tr>
               <td>{esc(row['data_year'] or '')}</td>
@@ -47367,12 +47511,20 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     str(row.get("source_name") or "").lower(),
                 ),
             )
+            vcaa = next((r for r in ordered if "vcaa" in str(r.get("source_name")).lower()), None)
+            # Keep the official year's missing values, even if a third party supplied a number.
+            if vcaa:
+                median = self.school_ranking_study_value(vcaa, "median_score")
+                top_scores = self.school_ranking_study_value(vcaa, "top_scores_percentage")
+            else:
+                median = self.school_ranking_pick_field(ordered, "median_score", prefer_official=True)
+                top_scores = self.school_ranking_pick_field(ordered, "top_scores_percentage", prefer_official=True)
             merged_rows.append(
                 {
                     "data_year": year,
                     "rank": self.school_ranking_pick_field(ordered, "rank", prefer_bettereducation=True),
-                    "median_score": self.school_ranking_pick_field(ordered, "median_score", prefer_official=True),
-                    "top_scores_percentage": self.school_ranking_pick_field(ordered, "top_scores_percentage", prefer_official=True),
+                    "median_score": median,
+                    "top_scores_percentage": top_scores,
                     "percentile": self.school_ranking_pick_field(ordered, "percentile", prefer_bettereducation=True),
                     "result_metric_name": result_metric_name,
                     "result_metric_value": result_metric_value,
@@ -47446,7 +47598,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (school_id,),
             )
         year_limit = limit or 3
-        return self.school_ranking_merge_year_rows(list(ranking_rows) + list(imported_rows))[:year_limit]
+        from academic_groups import annual_rows
+        return annual_rows(db, school_id, list(ranking_rows) + list(imported_rows),
+                           self.school_ranking_merge_year_rows)[:year_limit]
 
     def school_ranking_year_sort(self, value):
         text = str(value or "").strip()

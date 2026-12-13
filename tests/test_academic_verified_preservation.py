@@ -26,6 +26,7 @@ class FixtureDB:
             self.conn.execute('ALTER TABLE ' + table + ' ADD COLUMN version_number INTEGER')
         self.conn.execute('ALTER TABLE school_academic_rankings ADD COLUMN is_latest_verified INTEGER')
         self.conn.execute('ALTER TABLE school_ranking_imports ADD COLUMN data_update_job_id INTEGER')
+        self.conn.executescript((ROOT / 'migrations/20261213_068_academic_result_groups.sql').read_text())
         self.conn.execute('CREATE TABLE roles(id INTEGER PRIMARY KEY,name TEXT)')
         self.conn.execute('CREATE TABLE users(id INTEGER PRIMARY KEY,username TEXT,role_id INTEGER,is_active INTEGER,deleted_at TEXT)')
         self.conn.execute("INSERT INTO roles VALUES(1,'Admin'),(2,'Manager'),(3,'Staff')")

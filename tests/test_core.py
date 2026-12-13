@@ -5812,7 +5812,9 @@ class CoreTests(unittest.TestCase):
                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (report_id, viewer_id, "TSEC004", "TSEC004", "hash", "hash", "http://127.0.0.1:8781/school-plan-share/test", "active", stamp, stamp, "openid123456", "张妈妈"),
                 )
-                signature = root / "signature.png"
+                signature_dir = app_module.SCHOOL_PLAN_CONFIRMATION_DIR / str(report_id)
+                signature_dir.mkdir(parents=True, exist_ok=True)
+                signature = signature_dir / "signature.png"
                 image = Image.new("RGB", (360, 120), "white")
                 image.save(signature)
                 confirmation_id = db.execute(
@@ -5827,7 +5829,10 @@ class CoreTests(unittest.TestCase):
                 )
                 handler = object.__new__(app_module.CRMHandler)
 
+                self.assertEqual(handler.school_plan_report_signature_data_uri(report_pdf), "")
+                self.assertTrue(handler.school_plan_report_signature_data_uri(signature).startswith("data:image/png"))
                 first = handler.school_plan_archive_confirmation_documents(confirmation_id)
+                first_hash = hashlib.sha256(Path(first["final_document_path"]).read_bytes()).hexdigest()
                 second = handler.school_plan_archive_confirmation_documents(confirmation_id)
 
                 docs = db.all(
@@ -5852,9 +5857,21 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(first["final_document_path"], second["final_document_path"])
                 self.assertEqual(first["signature_document_path"], second["signature_document_path"])
                 final_reader = app_module.PdfReader(str(first["final_document_path"]))
-                self.assertEqual(len(final_reader.pages), 2)
+                # The current archive renders the frozen parent view, including its confirmation.
+                frozen = signature_dir / "archive" / f"confirmation_{confirmation_id}_parent.html"
+                document = frozen.read_text(encoding="utf-8")
+                self.assertIn("data-school-plan-archive", document)
+                self.assertIn("AAIE 客户专属报告", document)
+                self.assertIn("data:image/png;base64,", document)
+                self.assertNotIn("<script", document)
+                self.assertEqual(first_hash, hashlib.sha256(Path(second["final_document_path"]).read_bytes()).hexdigest())
+                self.assertGreaterEqual(len(final_reader.pages), 2)
                 final_text = "\n".join(page.extract_text() or "" for page in final_reader.pages)
-                self.assertIn("AAIE 客户专属报告", final_text)
+                # Chromium embeds ligatures such as the fi in "Confirm".
+                import unicodedata
+                final_text = unicodedata.normalize("NFKC", final_text)
+                self.assertIn("***123456", final_text)
+                self.assertIn("First Confirm School", final_text)
                 self.assertIn("张妈妈", final_text)
         finally:
             app_module.db = old_db
@@ -6515,8 +6532,20 @@ class CoreTests(unittest.TestCase):
         self.assertIn("report-static-watermark", source)
         self.assertIn("AAIE Confidential", source)
         self.assertIn("Appendix: Official School Brochures", source)
-        self.assertIn("school_plan_render_pdf_reportlab_fallback", render_source)
-        self.assertIn("school_plan_browser_pdf_failed_using_reportlab_fallback", render_source)
+        self.assertNotIn("school_plan_render_pdf_reportlab_fallback", render_source)
+        self.assertIn("school_plan_browser_pdf_failed_preserving_layout", render_source)
+        from unittest.mock import patch
+        handler = object.__new__(app_module.CRMHandler)
+        with tempfile.TemporaryDirectory() as folder, patch.object(app_module, "append_service_log") as log, \
+                patch.object(handler, "school_plan_render_html", return_value="<html></html>"), \
+                patch.object(handler, "school_plan_render_html_pdf_with_playwright", side_effect=RuntimeError("offline")), \
+                patch.object(handler, "school_plan_render_pdf_reportlab_fallback") as fallback:
+            target = Path(folder) / "failed.pdf"
+            with self.assertRaisesRegex(RuntimeError, "未生成替代排版"):
+                handler.school_plan_render_pdf({}, target)
+            fallback.assert_not_called()
+            self.assertFalse(target.exists())
+            self.assertEqual(log.call_args.args[1], "school_plan_browser_pdf_failed_preserving_layout")
         self.assertIn("PLAYWRIGHT_BROWSERS_PATH", source)
         self.assertIn("ReportLabComparisonChartsFlowable", source)
         self.assertIn("draw_vertical_chart", source)
