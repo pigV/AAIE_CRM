@@ -118,8 +118,9 @@ class NoCaseHistoricalCollectionViewTests(HistoricalReceiptFixture, unittest.Tes
                          'application_cycle_id': 90, 'evidence': []}]}})
         html = render_revenue_workspace_page(data, 'csrf', 'token')
         self.assertIn('CNY 8,800.50', html)
-        self.assertIn('收款待核实', html)
-        self.assertIn('已取消核对', html)
+        self.assertIn('历史收款资料 · 原币金额：CNY 8,800.50', html)
+        self.assertIn('已取消 · 原币金额：AUD 2,200.00', html)
+        self.assertNotIn('收款待核实', html)
         self.assertIn('href="/revenue/documents/doc-proof/view"', html)
         self.assertNotIn('历史已收清', html)
 

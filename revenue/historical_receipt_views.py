@@ -4,7 +4,7 @@ from urllib.parse import urlencode
 from decimal import Decimal
 import json
 from revenue.client_payments import CLIENT_PAYMENT_METHODS
-from revenue.historical_receipts import reviews, summary, KINDS, available
+from revenue.historical_receipts import reviews, summary, KINDS, available, service_label, supported_kinds
 from revenue.operational_visibility import RevenueOperationalVisibility
 
 def money(cents, currency='AUD'):
@@ -29,8 +29,19 @@ def page_data(c, student_id='', review_uid='', *, cycle_id=None):
         row['summary'] = summary(row)
         row['evidence'] = [dict(r) for r in c.execute('SELECT e.evidence_kind,d.uid document_uid FROM revenue_historical_receipt_evidence e JOIN revenue_documents d ON d.id=e.document_id WHERE e.historical_receipt_id=? ORDER BY e.id', (row['id'],))]
         row['system_receipt'] = bool(row['payment_id'] and c.execute('SELECT 1 FROM revenue_receipts WHERE payment_id=?', (row['payment_id'],)).fetchone())
+    # Keep separate historical slots available without inviting another payment
+    # for a service that already has its own formal collection window.
+    occupied = {}
+    if cycles and c.execute("SELECT 1 FROM sqlite_master WHERE name='revenue_fee_items'").fetchone():
+        from revenue.historical_receipts import fee_kind
+        for fee in c.execute('''SELECT cc.application_cycle_id, f.milestone_code
+                FROM revenue_fee_items f JOIN revenue_commercial_cases cc ON cc.id=f.commercial_case_id
+                WHERE cc.student_id=? AND f.student_id=cc.student_id AND f.status<>'cancelled' ''', (student_id,)):
+            kind = fee_kind(fee['milestone_code'])
+            if kind in ('guardian_590', 'visitor_600') or fee['milestone_code'] == 'approved-student-visa':
+                occupied.setdefault(str(fee['application_cycle_id']), []).append(kind)
     selected = next((r for r in rows if r['uid'] == review_uid), None)
-    return {'available': available(c), 'student': student, 'student_id': student_id, 'cycles': cycles, 'rows': rows[:100], 'selected': selected}
+    return {'available': available(c), 'kinds': supported_kinds(c), 'occupied': occupied, 'student': student, 'student_id': student_id, 'cycles': cycles, 'rows': rows[:100], 'selected': selected}
 
 def _e(value):
     return escape(str(value if value is not None else ''), quote=True)
@@ -53,7 +64,9 @@ def _case_return_field(case_uid):
 def _editor(data, csrf, token, record=None, *, new_label="新增历史收款核对", compact=False, case_uid=None):
     from revenue.views import _hidden_security
     record = record or {}
-    slots = {str(c['id']): [kind for kind in KINDS if not any(
+    kinds = data.get('kinds', KINDS)
+    slots = {str(c['id']): [kind for kind in kinds
+        if kind not in data.get('occupied', {}).get(str(c['id']), []) and not any(
         r['application_cycle_id'] == c['id'] and r['service_kind'] == kind
         for r in data['rows'])] for c in data['cycles']}
     if not record:
@@ -84,7 +97,7 @@ def _editor(data, csrf, token, record=None, *, new_label="新增历史收款核�
 
     cycles = [(str(c['id']), f"周期 #{c['id']} · " + {'initial':'首次申请','transfer':'转学','progression':'升学','future':'未来申请'}.get(c['cycle_type'], c['cycle_type']) + (' · 已关闭' if c['status']=='closed' else ' · 进行中')) for c in data['cycles'] if editing or slots[str(c['id'])]]
     identity = select('application_cycle_id', '原申请周期', cycles, locked=editing)
-    identity += select('service_kind', '核对费用类别', list(KINDS.items()), 'client_service', editing)
+    identity += select('service_kind', '核对费用类别', list(kinds.items()), 'client_service', editing)
     identity += select('contract_state', '历史合同情况', [('historical_missing','历史未生成 / 未找到'),('documented','原合同已记录'),('not_required','本项无需服务合同')], 'historical_missing')
     identity += f'<label data-hcr-visa>独立学生签证案件编号（签证项必填）<input name="visa_case_id" type="number" min="1" value="{value("visa_case_id")}"><small>仅关联本学生、本周期的500学生签证。</small></label>'
     receipt_confirmation = select('claimed_received', '收款确认', [('0','是否收款尚待核实'),('1','用户已确认收过款')], 0)
@@ -226,7 +239,7 @@ def render(data, csrf, token, *, mobile=False, can_administer=False, can_record=
             confirm = f'<div class="hcr-confirm-area">{reason}{form}{cancel_form}</div>'
         editor = _editor(data,csrf,token,r) if editable and selected and selected['uid']==uid and r['status'] in ('draft','cancelled') else ''
         owner = f'<p class="hcr-record-owner">{_e(r["student_name"])} {_e(r["student_id"])}</p>' if not sid else ''
-        cards.append(f'''<article class="revenue-panel hcr-record"><header class="hcr-record-heading"><div>{owner}<h2>{_e(KINDS[r['service_kind']])}</h2><p>原申请周期 #{r['application_cycle_id']}</p></div><span class="hcr-badge hcr-badge--{badge_class}">{_e(r['summary'])}</span></header><div class="hcr-record-grid"><div class="hcr-record-main">{money_html}{pending}{facts}{source}{editor}</div><aside class="hcr-record-side"><div class="hcr-side-heading"><h3>凭证与收据</h3>{edit_link}</div><dl class="hcr-documents">{''.join(document_rows)}</dl>{upload}</aside></div>{confirm}</article>''')
+        cards.append(f'''<article class="revenue-panel hcr-record"><header class="hcr-record-heading"><div>{owner}<h2>{_e(service_label(r))}</h2><p>原申请周期 #{r['application_cycle_id']}</p></div><span class="hcr-badge hcr-badge--{badge_class}">{_e(r['summary'])}</span></header><div class="hcr-record-grid"><div class="hcr-record-main">{money_html}{pending}{facts}{source}{editor}</div><aside class="hcr-record-side"><div class="hcr-side-heading"><h3>凭证与收据</h3>{edit_link}</div><dl class="hcr-documents">{''.join(document_rows)}</dl>{upload}</aside></div>{confirm}</article>''')
     new_editor = ''
     if editable and data['cycles'] and not selected and data['available']:
         new_editor = _editor(data,csrf,token)

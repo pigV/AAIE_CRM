@@ -19,6 +19,7 @@ VISA_FEE_KINDS = {
 }
 VISA_FEE_KINDS[STUDENT_VISA_PACKAGE] = "student_visa"
 VISA_FEE_KINDS["visitor-600"] = "visitor_600"
+VISA_FEE_KINDS["approved-student-visa"] = "student_visa"
 VISA_CATEGORY_LABELS = {"590": "陪读签证", "600": "旅游签证", "500": "学生签证"}
 
 

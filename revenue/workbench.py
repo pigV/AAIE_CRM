@@ -191,6 +191,7 @@ class RevenueWorkbench:
         )
         business_summary = {
             "student_name": case_projection["student_name"],
+            "student_education_label": RevenueReadModels(self.connection)._student_education_label(student_id),
             "student_id": student_id,
             "classification": case_projection["classification"],
             "business_type": case_projection["business_type"],
@@ -345,6 +346,10 @@ class RevenueWorkbench:
         return {
             "fee_item_uid": uid,
             "description": str(item.get("description") or "基础服务费"),
+            **({"is_approved_visa_fee": True} if (
+                item.get("milestone_code") == "approved-student-visa"
+                or item.get("source_rule_uid") == "approved-parent-service"
+            ) else {}),
             "final_base_cents": int(item["final_base_cents"]),
             "base_received_cents": int(item["base_received_cents"]),
             "gst_collected_cents": int(item["gst_collected_cents"]),
@@ -599,6 +604,7 @@ class RevenueWorkbench:
     def _client_fee_items(self, case_id):
         rows = self._rows(
             """SELECT f.*,
+                      (SELECT s.source_rule_uid FROM revenue_rule_snapshots s WHERE s.id=f.rule_snapshot_id) source_rule_uid,
                       COALESCE((SELECT SUM(da.allocated_cents)
                                   FROM revenue_discount_allocations da
                                  WHERE da.fee_item_id=f.id),0) discount_cents,

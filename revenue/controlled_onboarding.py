@@ -389,7 +389,11 @@ class ControlledOnboardingService:
             matching = self.service.visa_fee_matches(
                 cases[0]["id"], visa["id"], resolved.milestone_code
             ) if cases else []
-            if matching:
+            from revenue.historical_receipts import blocks_repricing
+            if blocks_repricing(self.connection, cycle["id"], facts.service_kind, visa["id"]):
+                status, reason = "blocked", "historical_collection_review"
+                exception_codes.append(reason)
+            elif matching:
                 if len(matching) == 1 and self.service.visa_fee_matches_amount(matching[0], resolved.net_cents, 0):
                     status, reason = "existing", "existing_revenue_fee_item"
                 else:

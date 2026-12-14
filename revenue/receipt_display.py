@@ -2,7 +2,7 @@
 from collections import defaultdict
 
 
-def original_currency_receipts(connection, fee_ids):
+def original_currency_receipts(connection, fee_ids, *, by_payment=False):
     requested = set(fee_ids)
     if not requested:
         return {}
@@ -46,7 +46,10 @@ def original_currency_receipts(connection, fee_ids):
         for allocation, share in zip(allocations, shares):
             fee_id = allocation['fee_item_id']
             if fee_id in requested:
-                totals[fee_id][allocation['currency_code']] += share
+                key = allocation['id'] if by_payment else allocation['currency_code']
+                totals[fee_id][key] += share
+    if by_payment:
+        return totals
     return {fee_id: [{'currency_code': currency, 'amount_cents': amount}
                      for currency, amount in sorted(by_currency.items())]
             for fee_id, by_currency in totals.items()}
@@ -103,3 +106,43 @@ def legacy_fee_receipt_totals(connection, case_uid):
         else:
             totals[row['id']][2] += received
     return dict(totals)
+
+def student_collection_lines(connection, student_ids):
+    """Attribute each payment once per student, respecting shared invoice allocations."""
+    if not student_ids:
+        return {}
+    marks = ','.join('?' for _ in student_ids)
+    owners = dict(connection.execute(f"""
+        SELECT id,student_id FROM revenue_fee_items
+        WHERE student_id IN ({marks}) AND status<>'cancelled'
+    """, tuple(student_ids)))
+    amounts = defaultdict(lambda: defaultdict(int))
+    for fee, payments in original_currency_receipts(connection, owners, by_payment=True).items():
+        for payment_id, amount in payments.items():
+            amounts[owners[fee]][payment_id] += amount
+    if not amounts:
+        return {}
+    ids = sorted({pid for payments in amounts.values() for pid in payments})
+    combined = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='revenue_combined_collections'").fetchone()
+    group_key = 'coalesce(g.source_payment_id,p.id)' if combined else 'p.id'
+    join = 'LEFT JOIN revenue_combined_collections g ON g.supplementary_payment_id=p.id' if combined else ''
+    payment_data = {}
+    for offset in range(0, len(ids), 500):
+        chunk = ids[offset:offset+500]
+        params = ','.join('?' for _ in chunk)
+        for row in connection.execute(f"""
+            SELECT p.id, p.received_date, p.currency_code, m.method_code, {group_key} AS collection_id
+            FROM revenue_payments p LEFT JOIN revenue_payment_methods m ON m.id=p.payment_method_id
+            {join} WHERE p.id IN ({params})
+        """, chunk):
+            payment_data[row['id']] = row
+    result = {}
+    for student, payments in amounts.items():
+        grouped = defaultdict(int)
+        for pid, cents in payments.items():
+            p = payment_data[pid]
+            grouped[(p['received_date'], p['collection_id'], p['currency_code'], p['method_code'])] += cents
+        result[student] = [(day, currency, method, amount) for (day, _, currency, method), amount
+                           in grouped.items() if amount]
+    return result

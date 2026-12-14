@@ -29,7 +29,7 @@ _FEE_GROUPS = {
     )
     for rule in CLIENT_FEE_RULES_2026
 }
-_FEE_GROUPS.update({"visa": "visa_service_fee", "visitor-600": "visa_service_fee"})
+_FEE_GROUPS.update({"approved-student-visa": "visa_service_fee", "visa": "visa_service_fee", "visitor-600": "visa_service_fee"})
 _FEE_DESCRIPTIONS = {
     "client service fee": "client_service_fee",
     "visa service fee": "visa_service_fee",
@@ -83,7 +83,7 @@ WORKSPACE_DEFINITIONS = {
             ("student_name", "学生"), ("student_id", "学生编号"),
             ("classification", "客户分类"), ("business_type", "业务类型"),
             ("institution", "院校"), ("intake", "入学期"),
-            ("billing_status", "收费状态"), ("commission_status", "佣金状态"),
+            ("collection_lines", "收费金额"), ("commission_status", "佣金状态"),
             ("status", "档案状态"), ("updated_at_display", "最后更新"),
         ),
         "filters": (("all", "全部"), ("open", "进行中"), ("on_hold", "已暂停"), ("closed", "已关闭"),
@@ -1107,6 +1107,10 @@ class RevenueReadModels:
                     "SELECT * FROM revenue_commercial_cases WHERE student_id IN (" + marks + ") ORDER BY application_cycle_id DESC,id DESC",
                     list(cases_by_student)):
                 cases_by_student[str(case["student_id"])].append(case)
+        from revenue.receipt_display import student_collection_lines
+        collections = (student_collection_lines(self.connection, cases_by_student)
+                       if all(self._table_exists(t) for t in ("revenue_fee_items", "revenue_payments",
+                               "revenue_client_payment_allocations", "revenue_payment_methods")) else {})
         rows = []
         for student in students:
             sid = str(student["student_id"])
@@ -1125,6 +1129,10 @@ class RevenueReadModels:
             row['student_education_label'] = self._student_education_label(sid)
             from revenue.historical_receipts import list_summary, reviews
             historical = [r for r in reviews(self.connection, student_id=sid) if r["status"] != "cancelled"]
+            lines = list(collections.get(sid, []))
+            lines.extend((r["received_date"], r["currency_code"], r["method_code"], r["actual_cents"])
+                         for r in historical if r["actual_cents"])
+            row["collection_lines"] = sorted(lines, key=lambda line: line[0] or "", reverse=True)
             if historical and not cases:
                 cycle_ids = {r["application_cycle_id"] for r in historical}
                 row["billing_status"] = " / ".join(dict.fromkeys(
@@ -1152,6 +1160,7 @@ class RevenueReadModels:
                 case_rows = self.connection.execute(
                     "SELECT * FROM revenue_commercial_cases WHERE student_id=? ORDER BY application_cycle_id DESC,id DESC", (selected,)).fetchall()
                 detail = {"student_id": selected, "student_name": self._student_display_name(selected),
+                          "student_education_label": self._student_education_label(selected),
                           "state": "found", "cases": [self._case_projection(c, student_list=True) for c in case_rows]}
                 # Historical collection drafts can predate a commercial case.
                 # Keep their original amounts and evidence reachable after the
@@ -1914,7 +1923,7 @@ class RevenueReadModels:
                 (row["application_cycle_id"],),
             )
             item["student_visa_package_included"] = bool(
-                signed_student_visa_package(contracts, row["student_id"])
+                not item.get("student_visa_only") and signed_student_visa_package(contracts, row["student_id"])
             )
             item["school_commission"] = self._recent_school_commission(
                 row["id"], item["institution_source"]
@@ -2018,6 +2027,8 @@ class RevenueReadModels:
             legacy_payments.setdefault(entry["id"], []).append(entry)
         visa_sources = set()
         for fee_id, milestone, description, net, received, gst, visa_case_id in rows:
+            if milestone == "approved-student-visa":
+                result["student_visa_only"] = True
             key = _FEE_GROUPS.get(milestone) or _FEE_DESCRIPTIONS.get(str(description).strip().casefold())
             if not key:
                 other_count += 1
@@ -2063,12 +2074,15 @@ class RevenueReadModels:
         cycle = self.connection.execute("SELECT application_cycle_id FROM revenue_commercial_cases WHERE id=?", (case_id,)).fetchone()
         for record in reviews(self.connection, cycle[0]) if cycle else []:
             if record["status"] == "cancelled": continue
-            key = "visa_service_fee" if record["service_kind"] == "student_visa" else "client_service_fee"
+            visa_group = {"student_visa":"student_visa_fee", "guardian_590":"guardian_visa_fee",
+                          "visitor_600":"other_visa_fee"}.get(record["service_kind"])
+            key = "visa_service_fee" if visa_group else "client_service_fee"
             raw = (record["currency_code"] or "币种待核实") + (" " + format(record["actual_cents"] / 100, ",.2f") if record["actual_cents"] is not None else " 金额待核实")
-            groups = (key, "student_visa_fee") if record["service_kind"] == "student_visa" else (key,)
+            groups = (key, visa_group) if visa_group else (key,)
             for group in groups:
                 if result.get(group) is not None:
-                    result[group]["historical_note"] = summary(record) + " · " + raw
+                    note = summary(record) + " · " + raw
+                    result[group]["historical_note"] = "；".join(filter(None, (result[group].get("historical_note"), note)))
                 else:
                     result[group] = {"received_cents":0,"outstanding_cents":0,"historical_label":summary(record)+" · "+raw}
         if other_count:

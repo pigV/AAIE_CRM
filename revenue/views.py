@@ -830,6 +830,24 @@ def _student_case_status_badge(label: str) -> str:
     return f'<span class="revenue-status-pill revenue-status-pill--{tone}">{escape(label)}</span>'
 
 
+def _student_link(row):
+    sid = quote(str(row.get("student_id") or ""), safe="")
+    name = escape(str(row.get("student_name") or "姓名待关联"))
+    if not sid:
+        return name
+    return f'<a class="revenue-row-link" href="/students/{sid}">{name}</a>' + _student_education_badge(row)
+
+
+def _collection_lines(row):
+    from revenue.client_payments import CLIENT_PAYMENT_METHODS
+    from revenue.historical_receipt_views import money
+    lines = []
+    for _, currency, method, amount in row.get("collection_lines") or []:
+        label = CLIENT_PAYMENT_METHODS.get(method, ("", method or "方式未填写"))[1]
+        lines.append(escape(label + " " + money(amount, currency or "币种未填写")))
+    return "<br>".join(lines) or "未收款"
+
+
 def _student_case_cards(rows, columns, empty_message: str, *, hidden: bool) -> str:
     labels = {column["key"]: column["label"] for column in columns}
     cards = []
@@ -837,10 +855,9 @@ def _student_case_cards(rows, columns, empty_message: str, *, hidden: bool) -> s
         name = escape(str(row.get("student_name") or "—")) + _student_education_badge(row)
         student_id = escape(str(row.get("student_id") or "—"))
         status = _student_case_status_badge(str(row.get("status") or "—"))
-        financial = "".join(
-            f'<div><dt>{escape(labels.get(key, {"billing_status":"收费状态", "commission_status":"佣金状态"}.get(key, key)))}</dt>'
-            f'<dd>{_student_case_status_badge(str(row.get(key) or "—"))}</dd></div>'
-            for key in ("billing_status", "commission_status")
+        financial = (
+            f'<div><dt>收费金额</dt><dd>{_collection_lines(row)}</dd></div>'
+            f'<div><dt>佣金状态</dt><dd>{_student_case_status_badge(str(row.get("commission_status") or "—"))}</dd></div>'
         )
         details = "".join(
             f'<div><dt>{escape(labels.get(key, {"billing_status":"收费状态", "commission_status":"佣金状态"}.get(key, key)))}</dt><dd>{escape(str(row.get(key) or "—"))}</dd></div>'
@@ -909,7 +926,9 @@ def render_revenue_workspace_page(
                     f'<a class="revenue-row-link" href="{escape(str(row["href"]), quote=True)}">'
                     f'{content}</a>'
                 )
-            if billing and key == "status" and value in _PAYMENT_STATUS_TONES:
+            if case_list and key == "collection_lines":
+                content = _collection_lines(row)
+            elif billing and key == "status" and value in _PAYMENT_STATUS_TONES:
                 content = _payment_status_badge(value)
             elif case_list and key in {"billing_status", "commission_status", "status"}:
                 content = _student_case_status_badge(value)
@@ -990,7 +1009,7 @@ def render_revenue_workspace_page(
         if detail["state"] == "not_found":
             content = "未找到符合条件的学生。"
         else:
-            content = f'<h2>{escape(str(detail["student_name"]))} · {escape(str(detail["student_id"]))}</h2>'
+            content = f'<h2>{_student_link(detail)} · {escape(str(detail["student_id"]))}</h2>'
             cases = detail.get("cases") or []
             if cases:
                 content += "<ul>" + "".join(
@@ -1011,7 +1030,7 @@ def render_revenue_workspace_page(
             historical = detail.get("historical_receipts") or []
             if historical:
                 from revenue.historical_receipt_views import money as historical_money
-                from revenue.historical_receipts import KINDS, list_summary
+                from revenue.historical_receipts import service_label, list_summary
                 content += '<div class="revenue-history-group"><h3>历史收款与凭证</h3>'
                 for receipt in historical:
                     status = list_summary(receipt)
@@ -1022,7 +1041,7 @@ def render_revenue_workspace_page(
                     ) or '付款凭证待补'
                     content += (
                         '<article class="revenue-payment-entry">'
-                        f'<h4>{escape(KINDS.get(receipt.get("service_kind"), "历史收款"))} · 周期 #{escape(str(receipt.get("application_cycle_id") or "待核实"))}</h4>'
+                        f'<h4>{escape(service_label(receipt))} · 周期 #{escape(str(receipt.get("application_cycle_id") or "待核实"))}</h4>'
                         f'<p>{escape(status)} · 原币金额：{escape(amount)}</p>'
                         f'<p>收款日期：{escape(str(receipt.get("received_date") or "待核实"))} · {proofs}</p></article>'
                     )
@@ -1631,24 +1650,31 @@ def render_revenue_case_workbench(
                     f'<div><dt>净收基础费</dt><dd>{_aud_money(item["base_received_cents"] - refunded_base)}</dd></div>'
                     f'<div><dt>净收 GST</dt><dd>{_aud_money(item["gst_collected_cents"] - refunded_gst)}</dd></div>'
                 )
+            fee_label = "签证服务费" if item.get("is_approved_visa_fee") else "基础服务费"
             received_field = "" if item.get("hide_base_balances") else (
-                f'<div><dt>基础服务费已收</dt><dd>{billing_money("base_received_cents")}</dd></div>'
+                f'<div><dt>{fee_label}已收</dt><dd>{billing_money("base_received_cents")}</dd></div>'
             )
             outstanding_field = "" if item.get("hide_base_balances") else (
-                f'<div class="is-outstanding"><dt>未收基础服务费</dt><dd>{billing_money("outstanding_base_cents")}</dd></div>'
+                f'<div class="is-outstanding"><dt>未收{fee_label}</dt><dd>{billing_money("outstanding_base_cents")}</dd></div>'
             )
             cards.append(
                 '<article class="revenue-billing-card">'
-                f'<header><div><span class="revenue-eyebrow">基础服务费</span><h3>{escape(str(item.get("description") or "基础服务费"))}</h3></div>'
+                f'<header><div><span class="revenue-eyebrow">{fee_label}</span><h3>{escape(str(item.get("description") or fee_label))}</h3></div>'
                 f'{_payment_status_badge(status)}</header>'
                 '<dl class="revenue-money-summary">'
-                f'<div><dt>基础服务费</dt><dd>{_aud_money(int(item.get("final_base_cents") or 0))}</dd></div>'
+                f'<div><dt>{fee_label}</dt><dd>{_aud_money(int(item.get("final_base_cents") or 0))}</dd></div>'
                 f'{received_field}'
                 f'<div><dt>GST 已收</dt><dd>{billing_money("gst_collected_cents")}</dd></div>'
                 f'{net}{outstanding_field}'
                 f'</dl>{add_payment}{correction}</article>'
             )
         if cards:
+            if not mobile and data.get("can_record_historical_receipts", data.get("can_administer", False)):
+                from revenue.historical_receipt_views import _editor
+                entry = data.get("collection_entry") or {}
+                if entry.get("available") and entry.get("cycles"):
+                    cards.append(_editor(entry, csrf, action_token, new_label="补录其他历史收款", compact=True,
+                                         case_uid=(data.get("case") or {}).get("uid")))
             return "".join(cards)
         status = (data.get("business_summary") or {}).get("billing_status") or "待核实（未建立收费项目）"
         pending = f'<p class="revenue-empty">收费状态：{escape(str(status))}。暂无普通收费项目。</p>'
@@ -1663,7 +1689,7 @@ def render_revenue_case_workbench(
 
     def payment_receipt_content() -> str:
         from revenue.historical_receipt_views import case_payment_controls, case_payment_facts
-        from revenue.historical_receipts import KINDS
+        from revenue.historical_receipts import service_label
 
         payment_cards = []
         case_uid = (data.get("case") or {}).get("uid")
@@ -1740,7 +1766,7 @@ def render_revenue_case_workbench(
         for record in data.get("historical_collections") or []:
             if record["status"] == "cancelled":
                 continue
-            kind = KINDS.get(record.get("service_kind"), "服务费")
+            kind = service_label(record)
             controls = (
                 case_payment_controls(record, data.get("collection_entry") or {}, csrf, action_token, case_uid)
                 if can_record_history else ""
@@ -1909,7 +1935,6 @@ def render_revenue_case_workbench(
     case_list_href = cases_url(surface)
     home_href = revenue_home_url(surface)
     summary = data.get("business_summary") or {}
-    student_name = str(summary.get("student_name") or "姓名待关联")
     student_id = str(summary.get("student_id") or "—")
     from revenue.historical_receipt_views import render_case_summary
     historical_records = data.get("historical_collections") or []
@@ -1924,7 +1949,7 @@ def render_revenue_case_workbench(
     <script src="/assets/revenue-payment.js?v=20261210b" defer></script>
     <main class="revenue-workspace revenue-case-workbench{variant}" data-revenue-schema="{escape(str(data['schema_version']))}">
       <nav class="revenue-breadcrumb" aria-label="面包屑"><a href="{escape(home_href, quote=True)}">收入与佣金</a><span>/</span><a href="{escape(case_list_href, quote=True)}">收费与佣金档案</a></nav>
-      <header class="revenue-page-heading revenue-case-identity"><div><span class="revenue-eyebrow">{access_badge}</span><h1>{escape(str(data['title']))}</h1><p><strong>{escape(student_name)}</strong><span>{escape(student_id)}</span></p></div><a class="revenue-back-link" href="{escape(case_list_href, quote=True)}">返回档案列表</a></header>
+      <header class="revenue-page-heading revenue-case-identity"><div><span class="revenue-eyebrow">{access_badge}</span><h1>{escape(str(data['title']))}</h1><p><strong>{_student_link(summary)}</strong><span>{escape(student_id)}</span></p></div><a class="revenue-back-link" href="{escape(case_list_href, quote=True)}">返回档案列表</a></header>
       <nav class="revenue-case-contexts" aria-label="权威业务上下文">{contexts}</nav>
       {actions}
       {historical_html}

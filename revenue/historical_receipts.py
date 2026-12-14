@@ -9,10 +9,30 @@ from revenue.operational_visibility import RevenueOperationalVisibility
 from revenue.client_payments import CLIENT_PAYMENT_METHODS
 from revenue.access_policy import HISTORICAL_RECEIPT_MANAGER_ROLES
 TABLE = 'revenue_historical_receipts'
-KINDS = {'client_service': '院校申请服务费', 'student_visa': '独立学生签证服务费'}
+KINDS = {
+    'client_service': '院校申请服务费', 'student_visa': '独立学生签证服务费',
+    'guardian_590': '陪读签证服务费', 'visitor_600': '旅游签证服务费',
+    'other_application': '其他申请服务费',
+}
+
+
+def service_label(record):
+    name = record.get('service_subject')
+    kind = record.get('service_kind')
+    label = KINDS.get(kind, '服务费')
+    if not name:
+        return label
+    code = {'guardian_590': '590', 'visitor_600': '600'}.get(kind, '')
+    return f'{name} {code} {label}'
 
 def available(c):
     return c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone() is not None
+
+def supported_kinds(c):
+    if any(col[1] == 'service_subject' for col in c.execute('PRAGMA table_info(revenue_historical_receipts)')):
+        return KINDS
+    return {k: KINDS[k] for k in ('client_service', 'student_visa')}
+
 
 def reviews(c, cycle_id=None, student_id=None):
     if not available(c):
@@ -29,13 +49,24 @@ def reviews(c, cycle_id=None, student_id=None):
 
 def fee_kind(milestone):
     from revenue.visa_fee_policy import VISA_FEE_KINDS
-    if milestone in VISA_FEE_KINDS:
-        return 'student_visa' if VISA_FEE_KINDS[milestone] == 'student_visa' else None
-    return 'client_service'
+    return VISA_FEE_KINDS.get(milestone, 'client_service')
 
 def blocks_repricing(c, cycle_id, kind, visa_case_id=None):
     if kind is None:
         return False
+    # Explicit service-only corrections supersede both the base and a later
+    # automatic visa fee. Unbound parent fees must be reconciled before repricing.
+    if kind in ('client_service', 'student_visa', 'guardian_590', 'visitor_600'):
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='revenue_rule_snapshots'").fetchone():
+            manual = c.execute('''SELECT f.milestone_code FROM revenue_fee_items f
+                JOIN revenue_commercial_cases cc ON cc.id=f.commercial_case_id
+                JOIN revenue_rule_snapshots s ON s.id=f.rule_snapshot_id
+                WHERE cc.application_cycle_id=? AND f.status<>'cancelled'
+                  AND (f.milestone_code='approved-student-visa'
+                       OR s.source_rule_uid='approved-parent-service')''', (cycle_id,))
+            for fee in manual:
+                if fee_kind(fee[0]) == kind or (fee[0] == 'approved-student-visa' and kind == 'client_service'):
+                    return True
     for record in reviews(c, cycle_id):
         if record['service_kind'] != kind or record['status'] == 'cancelled':
             continue
@@ -142,7 +173,7 @@ class HistoricalReceiptService:
             raise ValueError('请选择申请周期')
         self._cycle(sid, cid)
         kind = data.get('service_kind')
-        if kind not in KINDS:
+        if kind not in supported_kinds(self.c):
             raise ValueError('请选择收费类别')
         note = str(data.get('source_note') or '').strip()
         if not 10 <= len(note) <= 2000:
@@ -190,6 +221,14 @@ class HistoricalReceiptService:
                 raise ValueError('记录已确认或版本变化，请刷新')
             if not prior and expected != 0:
                 raise ValueError('核对版本已变化')
+            if payload['service_kind'] == 'student_visa' and self.c.execute(
+                "SELECT 1 FROM revenue_fee_items f JOIN revenue_commercial_cases cc ON f.commercial_case_id=cc.id "
+                "WHERE cc.application_cycle_id=? AND f.milestone_code='approved-student-visa' AND f.status<>'cancelled'",
+                (payload['application_cycle_id'],)
+            ).fetchone():
+                raise ValueError('已有独立学生签证收费，请从该收费项目登记收款')
+            if payload['service_kind'] in ('guardian_590','visitor_600'):
+                self._no_overlap(payload)
             now = self.repo.now()
             fields = list(payload)
             if prior:

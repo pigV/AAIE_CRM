@@ -283,7 +283,8 @@ class RevenueOperationalOrchestrator:
         )
         from revenue.historical_receipts import blocks_repricing
         from revenue.visa_fee_policy import visa_subclass
-        if visa_subclass(dict(visa)) == "500" and blocks_repricing(self.connection, cycle.id, "student_visa", fact.id):
+        service_kind = {"500": "student_visa", "590": "guardian_590", "600": "visitor_600"}.get(visa_subclass(dict(visa)))
+        if service_kind and blocks_repricing(self.connection, cycle.id, service_kind, fact.id):
             return {**event, "fee_status":"HISTORICAL_REVIEW", "reason":"historical_collection_review", "visa_fee_cents":None, "fee_items":[]}
         if visa_subclass(dict(visa)) == "590":
             from revenue.parent_guardian_intake import bind_guardian_intake_fee

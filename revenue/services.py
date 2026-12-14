@@ -471,8 +471,8 @@ class RevenueService:
     def ensure_visa_fee(self, case_uid, account_uid, item, actor, key, rule_uid):
         with self.repository.fee_write_transaction():
             case = self.repository.require_by_uid("revenue_commercial_cases", case_uid)
-            from revenue.historical_receipts import blocks_repricing
-            if blocks_repricing(self.connection, case["application_cycle_id"], "student_visa", item.get("visa_case_id")):
+            from revenue.historical_receipts import blocks_repricing, fee_kind
+            if blocks_repricing(self.connection, case["application_cycle_id"], fee_kind(item.get("milestone_code", "standalone-student-visa")), item.get("visa_case_id")):
                 return "NEEDS_ATTENTION", []
             visa_id = item["visa_case_id"]
             if not self.connection.execute(

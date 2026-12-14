@@ -166,6 +166,15 @@ class ClientPaymentService:
                 or item.get("gst_cents", 0) != fee["gst_cents"]):
             # Preserve the established fail-closed contract diagnostic.
             return self._ensure_fee_item_contract_link(fee, actor_user_id)
+        if item.get("approved_parent_id") and self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='view' AND name='revenue_approved_parent_fees'"
+        ).fetchone():
+            approved = self.connection.execute(
+                "SELECT * FROM revenue_approved_parent_fees WHERE fee_item_id=?", (fee["id"],)
+            ).fetchone()
+            if not approved:
+                raise ValueError("家长服务费的审批记录或归属已变化，请核对。")
+            return dict(approved)
         visa_case_id = item.get("visa_case_id")
         if not visa_case_id and fee["milestone_code"] == "guardian-590" and item.get("parent_guardian_intake"):
             if self.connection.execute(
