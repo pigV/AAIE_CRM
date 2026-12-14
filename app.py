@@ -8,6 +8,8 @@ from agent_reach_permissions import can_access_agent_reach
 from agent_reach_controller import handle_agent_reach
 from business_changes.contracts import BusinessPermissionError
 import argparse
+import atar_results
+import atar_views
 import base64
 import copy
 import csv
@@ -27901,6 +27903,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/schools/data-import/batches/(\d+)/download$", self.school_data_batch_download),
                 (r"^/schools/documents/batch-upload$", self.school_documents_batch_upload),
                 (r"^/schools/collection$", self.school_collection_center),
+                (r"^/schools/collection/atar$", self.school_atar_review),
                 (r"^/schools/collection/state-fee-schedules$", self.state_fee_schedules),
                 (r"^/schools/collection/create$", self.school_collection_create),
                 (r"^/schools/collection/url-fetch$", self.school_collection_url_fetch),
@@ -36463,6 +36466,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 "school_profile_data": rowdict(profile),
                 "market_cost": [rowdict(row) for row in market],
                 "rankings": [rowdict(row) for row in rankings],
+                "atar": atar_results.snapshot(db, school_id) if school["state"] == "VIC" else [],
                 "crime_snapshot": [rowdict(row) for row in crime],
                 "area_safety_reference": [rowdict(row) for row in crime],
                 "area_crime_profile_snapshot": rowdict(crime_profile),
@@ -37634,6 +37638,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           <div class="panel-head"><div><h2>学校对比</h2><p>包含学费、ACARA 学校数据、居住成本、排名记录和区域犯罪数据参考。</p></div></div>
           <div class="table-wrap"><table><thead><tr><th>学校</th><th>地点</th><th>学费</th><th>ACARA 学校数据</th><th>居住成本</th><th>学术成绩</th><th>区域犯罪数据参考</th></tr></thead><tbody>{comparison_rows}</tbody></table></div>
         </section>
+        {atar_views.comparison(snapshot.get("schools") or [])}
         {school_sections_html}
         <section class="panel">
           <div class="panel-head"><div><h2>顾问建议和方案总结</h2><p>顾问可基于上方对比数据与学生情况，在后续版本中加入手写建议。</p></div><span class="status neutral">快照参考</span></div>
@@ -38073,6 +38078,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               {self.school_plan_snapshot_school_profile_html(school.get('school_profile_data') or {})}
               {self.school_plan_snapshot_living_html(school, basic)}
               {self.school_plan_snapshot_rankings_html(school)}
+              {atar_views.panel(school.get("atar") or [])}
               {self.school_plan_snapshot_area_safety_html(school)}
               {self.school_plan_snapshot_area_profile_html(school)}
               <div class="pdf-module"><div class="pdf-section-title"><h3>Consultant notes</h3><p>For adviser use</p></div><div class="pdf-placeholder">Consultant notes not recorded in this CRM report version.</div></div>
@@ -39382,6 +39388,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               {self.school_plan_snapshot_profile_data_module_html(school)}
               {self.school_plan_snapshot_living_cost_module_html(school, row)}
               {self.school_plan_snapshot_ranking_module_html(school)}
+              {atar_views.panel(school.get("atar") or [])}
               <div class="school-management-grid school-plan-system-grid">
                 {self.school_plan_snapshot_area_safety_module_html(school)}
                 {self.school_plan_snapshot_area_profile_module_html(school)}
@@ -39998,6 +40005,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
 	                <p class="report-muted">仅显示当前已收录数据中最近有记录的 3 个年份。同一年如有 Better Education 和 {esc(academic_context['official_source_label'])}，会合并显示。</p>
                 {ranking_charts_html}
                 <table><thead><tr><th>数据年份</th><th>Better Education 排名</th><th>{esc(academic_context['median_label'])}</th><th>{esc(academic_context['top_scores_label'])}</th><th>数据来源</th></tr></thead><tbody>{ranking_body}</tbody></table>"""
+            academic_html += atar_views.panel(school.get("atar") or [])
             section_school = f" · {esc(row['name'])}" if grouped_report else ""
             school_sections.append(f"""
             <section class="report-page report-school-detail">
@@ -40085,6 +40093,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             <section class="report-section report-page report-dashboard-page">
               <h2>学校对比看板</h2>
               {dashboard_visuals}
+              {atar_views.comparison(schools)}
               <p class="report-data-note">数据仅作为择校参考，最终仍需结合孩子英文、性格、预算、名额、住宿安排和签证路径判断。</p>
             </section>
             {''.join(school_sections)}
@@ -43595,6 +43604,33 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           {self.school_area_third_party_cross_check_panel(school)}
         </section>"""
 
+    def school_atar_review(self, method):
+        if not self.require_school_action("view_collection_center") or not self.require_school_action("view_rankings"):
+            return
+        admin = self.user.get("role_name") == "Admin"
+        if method == "POST":
+            if not admin:
+                return self.school_action_denied("review_ranking_matches")
+            if not self.require_school_action("review_ranking_matches"):
+                return
+            if not atar_results.available(db):
+                return self.error_page("尚未建立 ATAR 批次。", HTTPStatus.BAD_REQUEST)
+            try:
+                with db.transaction() as conn:
+                    atar_results.authenticated_review(conn, self.user, self.form)
+                    sid, year = conn.execute("SELECT school_id,year FROM atar_evidence WHERE id=?",
+                                             (int(self.form["evidence_id"]),)).fetchone()
+            except PermissionError:
+                return self.error_page("请管理员重新登录并确认。", HTTPStatus.FORBIDDEN)
+            except (KeyError, ValueError, TypeError) as exc:
+                return self.error_page(esc(str(exc)), HTTPStatus.BAD_REQUEST)
+            return self.flash_redirect(f"{atar_views.PATH}?school={sid}&year={year}", "审核已记录。")
+        if method != "GET":
+            return self.error_page("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED)
+        body = atar_views.dashboard(db, self.query, self.csrf, admin)
+        message, kind = self.message()
+        self.send_html(page("ATAR 核验", body, self.user, self.csrf, "schools", nas.status(), message, kind))
+
     def school_collection_center(self, method):
         if method != "GET":
             return self.error_page("Method Not Allowed", HTTPStatus.METHOD_NOT_ALLOWED)
@@ -43615,6 +43651,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           <div><span class="eyebrow">Collection Framework</span><h2>信息采集中心</h2><p>给 URL、上传文件/截图、或调用 ABS 官方 API。所有结果先进入待确认资料，人工确认后才进入正式学校资料。</p></div>
           <span class="status warn">No random scraping</span>
         </section>
+        {('<a class="secondary button-link" href="/schools/collection/atar">维州 ATAR · 批量进度与核验</a>' if can_school_action(self.user, "view_rankings") and atar_results.available(db) else '')}
         <section class="school-collection-action-grid school-collection-actions">
           <article class="panel school-collection-action-card">
             <div class="panel-head"><div><h2>03 ABS 官方数据 API</h2><p>用于学区/社区数据。MVP 先支持 ABS 2021 Census SAL 数据；需要确认 SAL code 后再下载。</p></div></div>
@@ -46909,6 +46946,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         {self.school_profile_data_panel(school)}
         {self.school_living_cost_panel(school)}
         {self.school_ranking_history_panel(school)}
+        {atar_views.panel(atar_results.snapshot(db, school["id"])) if school["state"] == "VIC" and can_school_action(self.user, "view_rankings") else ""}
         {self.school_fee_collection_tools(school) if self.school_is_private_school(school) else ""}
         <div class="school-management-grid school-detail-grid">
           {self.school_documents_panel(school)}
