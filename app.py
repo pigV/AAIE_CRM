@@ -64361,9 +64361,17 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         return "student"
 
     def visa_material_template(self, case):
+        if self.visa_material_profile(case) == "visitor":
+            # Reuse the shared upload and result slots without asserting student requirements.
+            return [dict(item, application_type="Visitor Visa", owner_type=(
+                "Applicant" if item["owner_type"] == "Student" else item["owner_type"]))
+                for item in self.visa_material_student_template()
+                if item["category"] in ("Other", "Visa Result / S56")]
         return self.visa_material_guardian_template() if self.visa_material_profile(case) == "guardian" else self.visa_material_student_template()
 
     def visa_material_profile_label(self, case):
+        if self.visa_material_profile(case) == "visitor":
+            return "600 旅游签证"
         return "亲属陪读" if self.visa_material_profile(case) == "guardian" else "学生单独"
 
     def visa_material_case_or_404(self, student_id, case_id):
@@ -64460,9 +64468,22 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 "notes": stored["notes"] if stored else "",
                 "is_initialized": bool(stored),
             })
+        visitor = self.visa_material_profile(case) == "visitor"
+        linked = set()
+        if visitor:
+            linked = {row["document_role"] for row in db.all(
+                "SELECT document_role FROM visa_case_document_links WHERE visa_case_id=?", (case["id"],))}
+            linked.update(f"material_item:{row['item_id']}" for row in db.all(
+                "SELECT item_id FROM visa_only_material_uploads WHERE visa_case_id=?", (case["id"],)))
         for stored in stored_rows:
             stored_key = str((stored["item_key"] if "item_key" in stored.keys() else "") or "").strip()
             if stored_key and stored_key in template_keys:
+                continue
+            if (visitor and stored_key.startswith("student_")
+                    and stored["status"] == "missing" and not stored["notes"]
+                    and not stored["linked_document_id"] and not stored["completed_at"]
+                    and stored["item_status"] == "missing" and not stored["due_date"]
+                    and f"material_item:{stored['id']}" not in linked):
                 continue
             title = stored["title"] if "title" in stored.keys() else ""
             item_name = stored["item_name"] if "item_name" in stored.keys() else ""
@@ -65417,6 +65438,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
 
     def visa_information_collection_default_form_types_for_case(self, case):
         profile = self.visa_material_profile(case) if case else "student"
+        if profile == "visitor":
+            return ()  # No approved default 600 form.
         if profile == "guardian":
             return (
                 "visa_application_info_500_590_485",

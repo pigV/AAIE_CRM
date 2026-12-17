@@ -84,10 +84,39 @@ def backfill_fees(connection, actor, occurred_at):
         return {case_id: ensure_fee(connection, case_id, actor, occurred_at) for case_id in case_ids}
 
 
-def fee_rows(connection):
+def directory_cases(connection, active_filter, query):
+    if active_filter not in ('all', 'open', 'closed') or not available(connection):
+        return []
+    pattern = '%' + query.replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
+    return [row[0] for row in connection.execute("""
+        SELECT v.id FROM visa_cases v JOIN visa_applicants a ON a.id=v.applicant_id
+        LEFT JOIN revenue_independent_visa_fees f ON f.visa_case_id=v.id AND f.applicant_id=a.id
+        WHERE v.student_id IS NULL AND v.application_cycle_id IS NULL
+          AND (v.archived_at IS NULL OR f.id IS NOT NULL)
+          AND (?='all' OR ?=CASE WHEN v.archived_at IS NULL THEN 'open' ELSE 'closed' END)
+          AND (a.name LIKE ? ESCAPE '!' OR 'Visa Case #'||v.id LIKE ? ESCAPE '!')
+        ORDER BY v.id DESC""", (active_filter, active_filter, pattern, pattern))]
+
+
+def directory_rows(connection, ids):
+    if not ids:
+        return []
+    return [dict(uid=f"visa-{r['case_id']}", student_name=r['name'], student_id=None,
+                 href=f"/revenue/visa-fees#visa-fee-{r['case_id']}",
+                 classification='独立签证', business_type=f"{r['label']} · Visa Case #{r['case_id']}",
+                 commission_status='不适用', status='已关闭' if r['archived_at'] else '进行中',
+                 updated_at_display=str(r['updated_at'] or '')[:10],
+                 visa_fee={key: r[key] for key in ('net_cents', 'outstanding_base_cents')})
+            for r in fee_rows(connection, ids=ids)]
+
+
+def fee_rows(connection, *, ids=None):
     if not available(connection):
         return []
-    rows = connection.execute("""SELECT v.id AS case_id,v.visa_subclass,v.visa_type,v.status,v.archived_at,
+    if ids is not None and not ids:
+        return []
+    scope = ' AND v.id IN (' + ','.join('?' for _ in ids) + ')' if ids else ''
+    rows = connection.execute("""SELECT v.id AS case_id,v.updated_at,v.visa_subclass,v.visa_type,v.status,v.archived_at,
         a.name,f.uid,f.net_cents,
         json_extract(f.rule_json,'$.milestone_code') AS milestone_code,
         COALESCE((SELECT SUM(l.allocated_base_cents) FROM revenue_independent_visa_allocations l
@@ -96,7 +125,7 @@ def fee_rows(connection):
         FROM visa_cases v JOIN visa_applicants a ON a.id=v.applicant_id
         LEFT JOIN revenue_independent_visa_fees f ON f.visa_case_id=v.id AND f.applicant_id=a.id
         WHERE v.student_id IS NULL AND v.application_cycle_id IS NULL AND (v.archived_at IS NULL OR f.id IS NOT NULL)
-        ORDER BY v.id DESC""").fetchall()
+        """ + scope + " ORDER BY v.id DESC", ids or ()).fetchall()
     result = []
     for record in rows:
         row = dict(record)
@@ -107,6 +136,9 @@ def fee_rows(connection):
         row['label'] = f'{subclass} {category}服务费'
         row['outstanding_base_cents'] = (row['net_cents'] - row['received_cents']
                                          if row['net_cents'] is not None else None)
+        if ids is not None:  # The directory needs totals only, never receipt evidence.
+            result.append(row)
+            continue
         row['payments'] = [dict(payment) for payment in connection.execute("""SELECT p.received_date,
             p.amount_cents,p.currency_code,d.uid AS document_uid
             FROM revenue_independent_visa_allocations l JOIN revenue_independent_visa_fees f ON f.id=l.fee_id

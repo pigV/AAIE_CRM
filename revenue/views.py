@@ -839,6 +839,14 @@ def _student_link(row):
 
 
 def _collection_lines(row):
+    visa = row.get("visa_fee")
+    if visa:
+        if visa["net_cents"] is None:
+            return "费用待核对"
+        amount = _aud_money(visa["net_cents"])
+        remaining = visa["outstanding_base_cents"]
+        status = "已收齐" if not remaining else "待收 " + _aud_money(remaining)
+        return escape(f"应收 {amount} · {status}")
     from revenue.client_payments import CLIENT_PAYMENT_METHODS
     from revenue.historical_receipt_views import money
     lines = []
@@ -992,7 +1000,7 @@ def render_revenue_workspace_page(
     if case_list:
         contract_search = f"""<form method="get" action="{escape(str(data.get('cases_href') or '/revenue/cases'), quote=True)}" class="revenue-search-form" aria-label="学生搜索">
           <input type="hidden" name="filter" value="{escape(str(data.get('active_filter') or 'all'), quote=True)}">
-          <label>学生编号或姓名<input name="q" value="{escape(str(controls.get('q') or ''), quote=True)}" placeholder="Student Number / Student Name"></label>
+          <label>学生编号、姓名或 Visa Case<input name="q" value="{escape(str(controls.get('q') or ''), quote=True)}" placeholder="Student Number / Student Name"></label>
           <button type="submit" class="secondary">搜索</button></form>"""
     pagination = data.get("pagination") or {}
     paging = ""
@@ -1000,6 +1008,8 @@ def render_revenue_workspace_page(
         links = " ".join(f'<a href="{escape(str(pagination[key]), quote=True)}">{label}</a>'
                          for key, label in (("previous", "上一页"), ("next", "下一页")) if pagination.get(key))
         page_summary = f'共 {int(pagination["total"])} 位学生 · 第 {int(pagination["page"])} / {int(pagination["pages"])} 页'
+        if pagination.get("visa_count"):
+            page_summary = f'共 {int(pagination["total"])} 份档案（含 {pagination["visa_count"]} 宗独立签证） · 第 {pagination["page"]} / {pagination["pages"]} 页'
         page_links = f'<div class="revenue-pagination__links">{links}</div>' if links else ""
         paging = f'<nav class="revenue-pagination" aria-label="学生分页"><span>{page_summary}</span>{page_links}</nav>'
     student_detail = ""
@@ -1035,6 +1045,8 @@ def render_revenue_workspace_page(
                 for receipt in historical:
                     status = list_summary(receipt)
                     amount = historical_money(receipt.get("actual_cents"), receipt.get("currency_code") or "币种待核实")
+                    agreed = receipt.get("agreed_aud_cents")
+                    agreed_text = f' · 议定金额：{historical_money(agreed, "AUD")}' if agreed is not None else ''
                     proofs = ''.join(
                         f'<a href="{escape(str(proof["view_url"]), quote=True)}" target="_blank" rel="noopener">查看{"历史服务费收据" if proof.get("evidence_kind") == "external_receipt" else "付款凭证"}</a> '
                         for proof in receipt.get("evidence") or [] if proof.get("view_url")
@@ -1042,7 +1054,7 @@ def render_revenue_workspace_page(
                     content += (
                         '<article class="revenue-payment-entry">'
                         f'<h4>{escape(service_label(receipt))} · 周期 #{escape(str(receipt.get("application_cycle_id") or "待核实"))}</h4>'
-                        f'<p>{escape(status)} · 原币金额：{escape(amount)}</p>'
+                        f'<p>{escape(status)} · 原币金额：{escape(amount)}{escape(agreed_text)}</p>'
                         f'<p>收款日期：{escape(str(receipt.get("received_date") or "待核实"))} · {proofs}</p></article>'
                     )
                 content += '</div>'

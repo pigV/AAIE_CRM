@@ -1030,9 +1030,16 @@ class RevenueReadModels:
         return str(value or "").strip()
 
     def _student_page(self, active_filter: str, parameters: dict[str, Any]) -> dict[str, Any]:
-        # Student Master defines membership. Case status only filters this view;
-        # no case is created, selected as current, or discarded from history.
-        where = self.visibility.student_predicate("s")
+        # Directory-only exclusions are audited separately from Student lifecycle.
+        visible = self.visibility.student_predicate("s")
+        if self._table_exists("revenue_audit_events"):
+            visible += """ AND NOT EXISTS (
+                SELECT 1 FROM revenue_audit_events e
+                WHERE e.aggregate_type='revenue_directory' AND e.aggregate_uid=s.student_id
+                AND e.action='directory_hidden' AND NOT EXISTS (
+                    SELECT 1 FROM revenue_audit_events r WHERE r.aggregate_type=e.aggregate_type
+                    AND r.aggregate_uid=e.aggregate_uid AND r.action='directory_restored' AND r.id>e.id))"""
+        where = visible
         values: list[Any] = []
         # Match the existing display-name adapter for identifier-only fixtures.
         has_names = {"passport_first_name", "passport_last_name"}.issubset(self._columns("students"))
@@ -1060,15 +1067,20 @@ class RevenueReadModels:
             where += " AND EXISTS(SELECT 1 FROM revenue_commercial_cases sc WHERE sc.student_id=s.student_id AND sc.status=?)"
             values.append(active_filter)
         total = self.connection.execute("SELECT COUNT(*) FROM students s WHERE " + where, values).fetchone()[0]
+        from revenue.independent_visa_fees import directory_cases, directory_rows
+        visa_ids = directory_cases(self.connection, active_filter, q)
+        total += len(visa_ids)
         page_size = 25
         pages = max(1, (total + page_size - 1) // page_size)
         try:
             page = max(1, min(pages, int(self._student_parameter(parameters, "page") or "1")))
         except ValueError:
             page = 1
+        offset = (page - 1) * page_size
+        visas = directory_rows(self.connection, visa_ids[offset:offset + page_size])
         students = self.connection.execute(
             student_select + where
-            + " ORDER BY s.student_id LIMIT ? OFFSET ?", [*values, page_size, (page-1)*page_size]).fetchall()
+            + " ORDER BY s.student_id LIMIT ? OFFSET ?", [*values, page_size - len(visas), max(0, offset - len(visa_ids))]).fetchall()
         cases_by_student: dict[str, list] = {str(s["student_id"]): [] for s in students}
         if cases_by_student:
             marks = ",".join("?" for _ in cases_by_student)
@@ -1124,7 +1136,7 @@ class RevenueReadModels:
         if selected:
             student = self.connection.execute(
                 student_select + "s.student_id=? AND "
-                + self.visibility.student_predicate("s"), (selected,)).fetchone()
+                + visible, (selected,)).fetchone()
             if student:
                 case_rows = self.connection.execute(
                     "SELECT * FROM revenue_commercial_cases WHERE student_id=? ORDER BY application_cycle_id DESC,id DESC", (selected,)).fetchall()
@@ -1142,7 +1154,8 @@ class RevenueReadModels:
                     detail["missing_case"] = self._missing_case_info(student["missing_case_reason"])
             else:
                 detail = {"state": "not_found", "cases": []}
-        return {"rows": rows, "student_detail": detail, "pagination": {
+        return {"rows": visas + rows, "student_detail": detail, "pagination": {
+            "visa_count": len(visa_ids),
             "total": total, "page": page, "pages": pages, "page_size": page_size,
             "previous": link(page-1) if page > 1 else None,
             "next": link(page+1) if page < pages else None}}

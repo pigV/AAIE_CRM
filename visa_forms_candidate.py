@@ -16,6 +16,9 @@ class VisaFormsCandidateMixin:
         return super().visa_aic_500_upsert_draft.__func__.__globals__
 
     def visa_material_profile(self, case):
+        if ('applicant_id' in case.keys() and case['applicant_id'] and
+                'visa_subclass' in case.keys() and str(case['visa_subclass']) == '600'):
+            return 'visitor'
         # Guardian arrangements on a 500 case describe another person, not subclass.
         for key in ('visa_subclass', 'visa_type', 'case_type'):
             value = str(case[key] or '').lower() if key in case.keys() else ''

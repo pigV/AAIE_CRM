@@ -31,6 +31,11 @@ class FormsCandidateTests(unittest.TestCase):
         self.assertEqual(self.h.visa_material_profile(case),'student')
         self.assertIn('genuine_student_statement_raw',self.h.visa_information_collection_default_form_types_for_case(case))
         self.assertNotIn('gte_statement_guardian_raw',self.h.visa_information_collection_default_form_types_for_case(case))
+    def test_visitor_does_not_default_to_student_forms(self):
+        case = dict(visa_subclass='600', visa_type='600', applicant_id=12, case_type='Visitor Visa')
+        self.assertEqual('visitor', self.h.visa_material_profile(case))
+        self.assertEqual((), self.h.visa_information_collection_default_form_types_for_case(case))
+
     def test_actual_590_still_receives_guardian_forms(self):
         case={'visa_type':'Student Guardian Visa (590)','case_type':'Guardian','visa_subclass':'590'}
         self.assertIn('gte_statement_guardian_raw',self.h.visa_information_collection_default_form_types_for_case(case))

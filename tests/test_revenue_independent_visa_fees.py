@@ -99,3 +99,41 @@ class IndependentVisaFeesTests(RevenueDatabaseFixture, unittest.TestCase):
                            'currency_code':'CNY','document_uid':proof['uid']}], row['payments'])
         self.assertEqual(1, self.db.execute('SELECT COUNT(*) FROM revenue_payments').fetchone()[0])
         self.assertEqual(4, self.db.execute('SELECT COUNT(*) FROM revenue_ledger_entries').fetchone()[0])
+
+    def test_directory_search_visitor_and_draft_charges(self):
+        from revenue.read_models import RevenueReadModels
+        from revenue.views import render_revenue_workspace_page
+        self.activate()
+        from revenue.visitor_fee_activation import activate_visitor_600
+        activate_visitor_600(self.db, actor_user_id=1, actor_role='Admin',
+                             effective_from='2026-01-01', idempotency_key='enable-visitor')
+        ids = [self.case(kind) for kind in ('500', '590', '600')]
+        self.assertEqual('Visitor Visa', self.db.execute(
+            'SELECT case_type FROM visa_cases WHERE id=?', (ids[-1],)).fetchone()[0])
+        for surface in ('desktop','mobile'):
+            model = RevenueReadModels(self.db, case_surface=surface)
+            data = model.workspace('cases', {'q':'fixture visa applicant'})
+            self.assertEqual(3, data['pagination']['total'])
+            self.assertEqual([None]*3, [row['student_id'] for row in data['rows']])
+            html = render_revenue_workspace_page(data, 'csrf', mobile=surface=='mobile')
+            self.assertIn('600 旅游签证服务费', html)
+            self.assertTrue(all(row['visa_fee']['net_cents']==90000 for row in data['rows']))
+            for cid in ids:
+                self.assertIn(f'/revenue/visa-fees#visa-fee-{cid}', html)
+            self.assertEqual([], model.workspace('cases', {'q':'Fixture%', 'filter':'open'})['rows'])
+            self.assertEqual([], model.workspace('cases', {'q':'Fixture', 'filter':'closed'})['rows'])
+        self.assertEqual(3, len(fee_rows(self.db)))
+        self.assertEqual({}, backfill_fees(self.db, 1, self.stamp))
+
+    def test_audited_directory_exclusion_leaves_student_available(self):
+        from revenue.read_models import RevenueReadModels
+        model = RevenueReadModels(self.db)
+        sid = 'S-REVENUE'
+        for state in ('hidden', 'restored'):
+            self.repo.command(idempotency_key='directory:'+state, command_type='directory_'+state,
+                aggregate_type='revenue_directory', actor_user_id=1,
+                payload={'student':sid}, operation=lambda:dict(uid=sid))
+            page = model.workspace('cases', dict(q=sid, student=sid))
+            self.assertTrue(model.visibility.is_student_visible(sid))
+            self.assertEqual(state == 'restored', bool(page['rows']))
+            self.assertEqual(state == 'restored', page['student_detail']['state']=='found')

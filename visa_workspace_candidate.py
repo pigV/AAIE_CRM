@@ -368,7 +368,7 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
                         self.visa_material_initialize_checklist(case, connection=conn)
                 return self.redirect(f'/visa-management/cases/{cid}/workspace')
             except ValueError as exc:return self.error_page(str(exc),400)
-        return self._visa_send('Create Visa-only Applicant',f'<section class="panel"><h2>Create Visa-only Applicant → Create Visa Case</h2><form method="post"><input type="hidden" name="csrf" value="{escape(self.csrf)}"><label>Applicant name<input name="name" required maxlength="200"></label><label>Email<input name="email" type="email"></label><label>Subclass<select name="subclass"><option>500</option><option>590</option><option>485</option></select></label><button>Create Applicant and Visa Case</button></form></section>')
+        return self._visa_send('Create Visa-only Applicant',f'<section class="panel"><h2>Create Visa-only Applicant → Create Visa Case</h2><form method="post"><input type="hidden" name="csrf" value="{escape(self.csrf)}"><label>Applicant name<input name="name" required maxlength="200"></label><label>Email<input name="email" type="email"></label><label>Subclass<select name="subclass"><option>500</option><option>590</option><option>600</option><option>485</option></select></label><button>Create Applicant and Visa Case</button></form></section>')
 
     def visa_management_case_detail(self,method,case_id):
         if method!='GET':return self.error_page('Method Not Allowed',405)
