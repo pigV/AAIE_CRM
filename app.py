@@ -5305,7 +5305,7 @@ def write_student_profile(conn, student, data, user, changed_at):
         previous_profile = json.loads(saved_profile[0] or "{}")
         previous_service = student_application_service(previous_profile)
         stored_intent = previous_profile.get("manual_application_intent")
-        if stored_intent in {"initial", "transfer"}:
+        if stored_intent in {"initial", "transfer", "progression"}:
             data_for_storage["manual_application_intent"] = stored_intent
     except (ValueError, AttributeError):
         previous_service = "school"
@@ -11958,6 +11958,10 @@ def student_management_application_row_html(student, summary, csrf, can_edit, ca
         saved_intent = json.loads(stored or "{}").get("manual_application_intent")
     except (AttributeError, ValueError):
         saved_intent = None
+    if "original_intent" in student.keys():
+        saved_intent = student["original_intent"]
+    if saved_intent == "progression" and summary.lifecycle_type != "progression":
+        intake_badge = '<span class="student-transfer-name-badge">升学申请</span>'
     if saved_intent == "transfer" and summary.lifecycle_type != "transfer" and not historical_transfer:
         intake_badge = '<span class="student-transfer-name-badge">转学申请</span>'
     return f"""
@@ -27636,7 +27640,16 @@ class _HeadBodySink:
         return self.target.flush()
 
 
+import prior_materials
+
+
 class CRMLegacyHandler(BaseHTTPRequestHandler):
+    def prior_material_action(self, method, student_id, module, action, record_id=None):
+        return prior_materials.handle(sys.modules[__name__], self, method, student_id, module, action, record_id)
+
+    def prior_material_panel(self, student_id, module, history=False):
+        return prior_materials.panel(sys.modules[__name__], self, student_id, module, history)
+
     server_version = "AAIECRM/1.0"
 
     def parse_request(self):
@@ -28149,6 +28162,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/students/(\d+)/upload-review/([^/]+)/(\d+)/preview$", self.upload_review_preview),
                 (r"^/students/(\d+)/upload-review/([^/]+)/(\d+)/preview/download$", self.upload_review_download),
                 (r"^/students/(\d+)/materials-complete$", self.materials_complete),
+                (r"^/students/(\d+)/prior/(offer|coe|visa)/(upload|review|void|preview|download)(?:/(\d+))?$", self.prior_material_action),
                 (r"^/students/(\d+)/offer$", self.offer_create),
                 (r"^/students/(\d+)/offer/first-year-tuition$", self.student_first_year_tuition_update),
                 (r"^/students/(\d+)/coe/course-tuition/([A-Za-z0-9_-]+)$", self.student_course_tuition_update),
@@ -56195,7 +56209,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if lifecycle_type_filter not in {"", "initial", "transfer", "progression"}:
             lifecycle_type_filter = ""
         intake_filter = (self.query.get("intake_intent") or [""])[0]
-        intake_labels = {"initial": "首次申请", "transfer": "转学申请"}
+        intake_labels = {"initial": "首次申请", "transfer": "转学申请", "progression": "升学申请"}
         if intake_filter not in intake_labels:
             intake_filter = ""
         consultant_filter = (self.query.get("consultant_id") or [""])[0]
@@ -56242,8 +56256,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             params.extend([like] * 11)
         if intake_filter:
             where_parts.append(
-                "CASE WHEN json_valid(s.form_data_json) "
-                "THEN json_extract(s.form_data_json,'$.manual_application_intent') END=?"
+                prior_materials.INTENT_SQL + "=?"
             )
             params.append(intake_filter)
         if consultant_filter:
@@ -56269,7 +56282,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             params.append(updated_to)
         where = "WHERE " + " AND ".join(where_parts) if where_parts else ""
         rows_data = db.all(
-            f"""SELECT s.*,u.display_name consultant_name,w.materials_checked,w.current_stage
+            f"""SELECT s.*,({prior_materials.INTENT_SQL}) AS original_intent,u.display_name consultant_name,w.materials_checked,w.current_stage
                 FROM students s LEFT JOIN users u ON u.id=s.consultant_id
                 LEFT JOIN workflow_status w ON w.student_id=s.student_id {where}
                 ORDER BY s.updated_at DESC""",
@@ -56858,7 +56871,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         missing_names = missing_student_fields(data)
         missing = missing_student_labels(missing_names)
         intent = form_text_value(self.form, "manual_application_intent")
-        if intent not in {"initial", "transfer"}:
+        if intent not in {"initial", "transfer", "progression"}:
             missing_names = [*missing_names, "manual_application_intent"]
             missing = [*missing, "申请类型"]
         else:
@@ -62569,6 +62582,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 for row in change_logs
             )
             return f"""
+        {"".join(self.prior_material_panel(student_id, key, history=True) for key in prior_materials.MODULES)}
         <section class="detail-section student-change-history"><h2>学生资料修改历史</h2>
           <div class="table-wrap"><table><thead><tr><th>修改时间</th><th>修改人</th><th>资料分区</th><th>字段</th><th>原值</th><th>新值</th></tr></thead><tbody>{change_rows or '<tr><td colspan="6" class="empty">暂无修改记录</td></tr>'}</tbody></table></div>
         </section>"""
@@ -63266,6 +63280,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             <input type="hidden" name="csrf" value="{esc(self.csrf)}"><input type="hidden" name="offer_status" value="received">
             {transfer_branch_field}<input type="file" name="file" accept=".pdf,.docx,.txt,.jpg,.jpeg,.png" required><button class="primary">上传 Offer 并自动识别</button>
           </form>
+          {self.prior_material_panel(student_id, "offer")}
           {resume_selection}
           {self.final_school_submission_panel(student_id)}
           {self.student_intake_tuition_panel(student_id)}
@@ -63579,6 +63594,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             <input type="file" name="file" accept=".pdf,.docx,.txt,.jpg,.jpeg,.png" multiple required>
             <button class="primary" type="submit">上传 COE / CAAW / OSHC / Letter of Confirmation 并进入 Review</button>
           </form>
+          {self.prior_material_panel(student_id, "coe")}
           {self.coe_enrolment_controls(student_id)}
           {self.student_course_tuition_panel(student_id)}
           <div class="coe-sections">{coe_section}{caaw_section}{oshc_section}{letter_section}</div>
@@ -63914,6 +63930,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               <small class="full">该记录用于“沿用现有签证”，不会建立或模拟本轮 Visa Case。</small>
             </div><div class="dialog-actions"><button type="button" class="ghost" data-dialog-close>取消</button><button class="primary">保存已有签证</button></div></form></dialog>"""
         return f"""<section class="panel"><div class="panel-head"><div><h2>VISA 管理</h2><p>MVP 基础记录与文件归档；递交、S56、结果文件会同步到 VISA Management。</p></div><div class="row-actions">{existing_action}<button class="secondary" type="button" data-dialog-open="visa-dialog">新增本轮签证记录</button></div></div>
+        {self.prior_material_panel(student_id, "visa")}
         <div class="student-file-list">{rows}</div></section>
         <dialog id="visa-dialog"><form method="post" enctype="multipart/form-data" action="/students/{student_id}/visa"><input type="hidden" name="csrf" value="{esc(self.csrf)}">{getattr(self,"business_change_record_hidden_fields",lambda *args:"")("Visa",student_id)}<input type="hidden" name="visa_record_purpose" value="current_application"><div class="dialog-head"><h2>新增本轮 VISA 管理</h2><button type="button" class="icon-button" data-dialog-close>×</button></div><div class="dialog-grid">{"".join(controls)}</div><div class="dialog-actions"><button type="button" class="ghost" data-dialog-close>取消</button><button class="primary">保存</button></div></form></dialog>{existing_dialog}{extra_html}"""
 
@@ -80181,7 +80198,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     '<label>申请类型<select name="intake_type" required>'
                     '<option value="">请选择</option>'
                     '<option value="ordinary_new_application">普通新申请</option>'
-                    '<option value="new_student_transfer">新学生转学</option>'
+                    '<option value="new_student_transfer">新学生转学</option><option value="new_student_progression">升学申请</option>'
                     '</select></label>'
                     if item_intake_type is None
                     else f'<input type="hidden" name="intake_type" value="{esc(item_intake_type)}">'
@@ -80193,6 +80210,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     for value, label in (
                         ("ordinary_new_application", "普通新申请"),
                         ("new_student_transfer", "新学生转学"),
+                        ("new_student_progression", "升学申请"),
                     )
                 )
                 actions += (
@@ -80258,7 +80276,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             <input type="hidden" name="csrf" value="{esc(self.csrf)}">
             <label>学生姓名提示<input name="student_hint" placeholder="例如 Jesse Zhang"></label>
             <label>负责顾问<select name="consultant_id">{options}</select></label>
-            <label>申请类型<select name="intake_type" required><option value="">请选择</option><option value="ordinary_new_application">普通新申请</option><option value="new_student_transfer">新学生转学</option></select></label>
+            <label>申请类型<select name="intake_type" required><option value="">请选择</option><option value="ordinary_new_application">普通新申请</option><option value="new_student_transfer">新学生转学</option><option value="new_student_progression">升学申请</option></select></label>
             <label>有效期<input value="固定 7 天" readonly aria-readonly="true"></label>
             <button class="primary">生成链接</button>
           </form>

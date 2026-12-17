@@ -293,6 +293,24 @@
     }
   };
 
+  // Upload redirects reach the page before its lazy student tab exists.
+  const revealPriorFile = (panel) => {
+    const match = /^#prior-(offer|coe|visa)-(\d+)$/.exec(location.hash);
+    if (!match || panel.dataset.panel !== match[1] || !panel.classList.contains("active")) return;
+    const file = panel.querySelector(location.hash);
+    if (!file) return;
+    const review = file.querySelector(".prior-review");
+    if (review) {
+      panel.querySelectorAll(".prior-review[open]").forEach(item => { item.open = false; });
+      review.open = true;
+    }
+    requestAnimationFrame(() => {
+      if (panel.classList.contains("active") && location.hash === match[0]) {
+        file.scrollIntoView({block: "start", behavior: "instant"});
+      }
+    });
+  };
+
   const loadLazyTabPanel = async (panel) => {
     if (!panel || !panel.dataset.lazyTabUrl || panel.dataset.lazyTabLoaded === "true") {
       hydrateLazyImages(panel || document);
@@ -307,6 +325,7 @@
       const elapsed = Math.round(performance.now() - startedAt);
       if (window.console && elapsed > 500) console.info("student tab fetch", panel.dataset.panel, `${elapsed}ms`);
       releasePanelMinHeightIfStable(panel);
+      revealPriorFile(panel);
     } catch (error) {
       panel.innerHTML = `<div class="notice error">内容加载失败，请刷新页面后重试。</div>`;
     } finally {

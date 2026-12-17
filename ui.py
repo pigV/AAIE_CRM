@@ -451,7 +451,7 @@ def internal_student_form(action, csrf, errors=None, values=None, error_names=No
     if action == "/students/new":
         application_intent = field_html(
             "manual_application_intent", "申请类型", "select", True,
-            ("initial|首次申请", "transfer|转学申请"),
+            ("initial|首次申请", "transfer|转学申请", "progression|升学申请"),
             values.get("manual_application_intent", ""),
             invalid="manual_application_intent" in error_names,
         )

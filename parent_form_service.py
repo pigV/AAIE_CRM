@@ -14,7 +14,7 @@ from parent_form_repository import BindingIdentityConflict, LinkRegenerationConf
 
 PARENT_FORM_LINK_DAYS = 7
 PARENT_FORM_INTAKE_TYPES = frozenset(
-    {"ordinary_new_application", "new_student_transfer"}
+    {"ordinary_new_application", "new_student_transfer", "new_student_progression"}
 )
 
 

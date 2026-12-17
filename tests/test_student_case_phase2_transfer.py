@@ -470,6 +470,17 @@ def apply_all_test_migrations_with_rebuild_backup(
                 source_commit="phase2-transfer-test", formal_database_path=None,
                 required_backup_metadata=rebuild_backup("047-offer"),through="20261125_054",
             )
+            if through is None or through >= "20261217_073":
+                migration_runner.apply_migrations(
+                    database_path, MIGRATIONS_DIR, applied_by="phase2-transfer-test",
+                    source_commit="phase2-transfer-test", formal_database_path=None,
+                    required_backup_metadata=rebuild_backup("055-public-language"), through="20261215_072",
+                )
+                return migration_runner.apply_migrations(
+                    database_path, MIGRATIONS_DIR, applied_by="phase2-transfer-test",
+                    source_commit="phase2-transfer-test", formal_database_path=None,
+                    required_backup_metadata=rebuild_backup("073-prior-materials"), through=through,
+                )
             return migration_runner.apply_migrations(
                 database_path, MIGRATIONS_DIR, applied_by="phase2-transfer-test",
                 source_commit="phase2-transfer-test", formal_database_path=None,
@@ -501,7 +512,7 @@ def complete_base_fixture_columns(database_path):
             for table in (
                 "visa_cases", "payments", "student_documents", "visas",
                 "users", "contracts", "students", "offers", "coe_oshc",
-                "parent_form_tokens",
+                "parent_form_tokens", "school_plan_reports",
             )
         }
     with closing(sqlite3.connect(database_path)) as connection:
@@ -524,12 +535,14 @@ def complete_base_fixture_columns(database_path):
         )
         for statement in migration_runner.split_sql_statements(SCHEMA):
             if re.match(
-                r"CREATE TABLE IF NOT EXISTS (?:visa_evidence_profiles|audit_logs)\b",
+                r"CREATE TABLE IF NOT EXISTS (?:parents|visa_evidence_profiles|audit_logs|visa_checklist_items|school_ranking_imports|school_ranking_import_rows|school_academic_rankings)\b",
                 statement.strip(),
                 re.I,
             ):
-                # Both are original base tables required by later migrations.
+                # Original base tables required by later migrations.
                 connection.execute(statement)
+        if "version_key" not in {row[1] for row in connection.execute("PRAGMA table_info(school_academic_rankings)")}:
+            connection.execute("ALTER TABLE school_academic_rankings ADD COLUMN version_key TEXT")
         connection.commit()
         from tests.visa_test_schema import prepare_production_visa_schema
         prepare_production_visa_schema(connection)

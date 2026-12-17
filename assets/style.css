@@ -12252,3 +12252,16 @@ body.backup-running .backup-control-card.is-backup-running .backup-control-panel
 @media(min-width:1000px) {
  .upload-review [data-school-course-kind] { grid-template-columns:repeat(3,minmax(0,1fr)); }
 }
+
+.prior-file { scroll-margin-top: 115px; overflow-wrap: anywhere; }
+.prior-file:target { border-color: #5688df; }
+.prior-file .prior-file-head, .prior-file .prior-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.prior-file .prior-file-head { column-gap: 24px; margin-bottom: 10px; }
+.prior-file .prior-actions .button-link { min-width: 68px; min-height: 36px; }
+.prior-file summary { cursor: pointer; padding: 6px 0; }
+.prior-file .prior-reviewed summary { color: #285ea9; }
