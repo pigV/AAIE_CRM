@@ -2,7 +2,6 @@
 import io
 import base64
 import json
-import sqlite3
 from urllib.parse import urlencode
 import tempfile
 import time
@@ -307,13 +306,10 @@ class ParentSubmissionTests(ParentCompletionFixture):
 
     def test_signature_record_failure_does_not_promise_recoverable_signature(self):
         self.prepare_submission()
-        execute=self.db.execute
-        def failing_insert(sql,params=()):
-            if 'INSERT INTO contract_signatures(' in sql:
-                raise sqlite3.OperationalError('database is locked')
-            return execute(sql,params)
-        with patch.object(self.db,'execute',side_effect=failing_insert):
-            self.h.contract_signing_submit('POST',self.token)
+        # The signature is inserted directly through the transaction connection.
+        self.db.execute("""CREATE TRIGGER simulate_signature_failure BEFORE INSERT ON contract_signatures
+                           BEGIN SELECT RAISE(ABORT,'signature write failed'); END""")
+        self.h.contract_signing_submit('POST',self.token)
         self.assertEqual(self.output['status'],503)
         self.assertNotIn('无需重新签名',self.output['html'])
         self.assertIn('签署未完成',self.output['html'])

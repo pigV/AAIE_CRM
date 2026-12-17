@@ -82,6 +82,8 @@ class ContractDownloadTests(unittest.TestCase):
         conn.execute('INSERT INTO contracts VALUES(22,?,?)', ('FullyExecuted',str(self.path)))
         conn.execute("INSERT INTO contract_signatures VALUES(33,11,'signed','archived')")
         self.ns['db'] = SimpleNamespace(one=lambda sql,args:conn.execute(sql,args).fetchone())
+        from contract_access_policy import parent_contract_closed
+        self.ns['parent_contract_link_closed'] = lambda cid: parent_contract_closed(conn, cid)
         h.conn = conn
         h.contract_center_file_path = lambda contract,kind:Path(contract['final_signed_file_path'])
         h.contract_signing_login_required_page = lambda *a:('login-required', 200)
@@ -270,11 +272,20 @@ class ContractDownloadTests(unittest.TestCase):
         h.conn.execute('''CREATE TABLE contract_signatures(id INTEGER PRIMARY KEY, contract_id,student_id,link_id,signed_at,
             signed_ip,user_agent,wechat_openid,wechat_unionid,wechat_nickname,signature_image_path,
             confirmation_statement,status,archive_status,created_at,updated_at,archive_error)''')
+        h.conn.executescript("""
+            ALTER TABLE contract_signing_links ADD COLUMN contract_id;
+            ALTER TABLE contract_signing_links ADD COLUMN status;
+            ALTER TABLE contract_signing_links ADD COLUMN invalidated_at;
+            UPDATE contract_signing_links SET contract_id=22,status='active';
+            CREATE TABLE audit_logs(action_type,contract_id);
+        """)
+        self.ns['db'].transaction=lambda: h.conn
+        self.ns['resolve_signed_contract_waiting_reminders']=lambda *args: None
         self.link.update(status='active',signed_signature_id=None)
         h.client_address=('127.0.0.1',10000)
         self.ns['parse_request_body']=lambda _:({'declaration':'yes','signature_data':'synthetic'},[])
         h.contract_signing_save_signature_image=lambda *a:self.path
-        def archive(signature_id,user=None):
+        def archive(signature_id,user=None, *, silent_archive=False):
             h.conn.execute("UPDATE contract_signatures SET archive_status='archived'")
             h.conn.execute("UPDATE contracts SET contract_status='FullyExecuted'")
             return dict(final_document_path=str(self.path),final_document_id=55,signed_document_id=56)

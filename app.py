@@ -8743,6 +8743,15 @@ def school_plan_share_token_hash(token):
     return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
 
 
+def parent_contract_link_closed(contract_id):
+    from contract_access_policy import parent_contract_closed
+    connection = db.connect()
+    try:
+        return parent_contract_closed(connection, contract_id)
+    finally:
+        db._release_connection(connection)
+
+
 def contract_signing_url(token):
     return f"{parent_form_base_url()}/contract-sign/{quote(token)}"
 
@@ -76776,6 +76785,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 if pending_transfer_was_withdrawn(connection, contract_id):
                     raise ValueError("该轮转学已停止办理，请为新一轮转学建立新合同。")
         require_transfer_contract_signable(contract)
+        if parent_contract_link_closed(contract_id):
+            raise ValueError("本轮申请已结束，无法生成合同签署链接。")
         if normalize_contract_status(contract["contract_status"]) in {"Deleted", "Voided", "Revoked", "Superseded"} or contract["deleted_at"] or contract["voided_at"]:
             raise ValueError("该合同已失效，请重新生成新合同。")
         source_pdf = self.contract_signing_source_pdf(contract)
@@ -76808,6 +76819,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             finally:
                 db._release_connection(connection)
         require_transfer_contract_signable(contract)
+        if parent_contract_link_closed(contract_id):
+            raise ValueError("本轮申请已结束，无法生成合同签署链接。")
         if normalize_contract_status(contract['contract_status']) in {'Deleted', 'Voided', 'Revoked', 'Superseded'} or contract['deleted_at'] or contract['voided_at']:
             raise ValueError('该合同已失效，请重新生成新合同。')
         stamp = now_iso()
@@ -76915,6 +76928,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return "合同已失效", "该合同已失效，请联系顾问", HTTPStatus.GONE
+        if parent_contract_link_closed(link["contract_id"]):
+            return "合同链接已失效", "本轮申请已结束，如需查阅合同，请联系 AAIE 顾问。", HTTPStatus.GONE
         status = str(link["status"] or "active").lower()
         if invalidated_at:
             try:
@@ -77690,7 +77705,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                                               WHERE signed.link_id=link.id AND signed.status='signed')""",
                         (active_link["id"],),
                     ).fetchone()
-                    if active is None:
+                    from contract_access_policy import parent_contract_closed
+                    if active is None or parent_contract_closed(connection, active_link["contract_id"]):
                         raise BusinessPermissionError("合同签署权限已变化。")
                     saved_signature_id = connection.execute(
                         """INSERT INTO contract_signatures(contract_id,student_id,link_id,signed_at,signed_ip,user_agent,
