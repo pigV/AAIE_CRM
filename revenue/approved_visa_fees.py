@@ -4,12 +4,16 @@ from revenue.historical_receipts import HistoricalReceiptService, fee_kind
 from revenue.services import RevenueService
 
 
-def _authorize(repo, actor, student_id, cycle_id):
+def _require_admin(repo, actor):
     if not repo.connection.execute(
         "SELECT 1 FROM users u JOIN roles r ON u.role_id=r.id "
         "WHERE u.id=? AND r.name='Admin' AND u.is_active=1 AND u.deleted_at IS NULL", (actor,)
     ).fetchone():
         raise PermissionError('需要在职管理员审批')
+
+
+def _authorize(repo, actor, student_id, cycle_id):
+    _require_admin(repo, actor)
     return HistoricalReceiptService(repo, actor, 'Admin')._cycle(student_id, cycle_id)
 
 

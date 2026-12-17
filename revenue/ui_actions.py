@@ -585,7 +585,11 @@ class RevenueUIActions:
             actor_has_revenue_access=self.actor_has_revenue_access,
         )
 
-    def record_client_payment(self, form: dict, upload=None) -> dict:
+    def record_client_payment(self, form: dict, upload=None, *, independent_visa=False) -> dict:
+        payment_service = self.client_payments
+        if independent_visa:
+            from revenue.independent_visa_fees import IndependentVisaPayments
+            payment_service = IndependentVisaPayments(self.repository)
         key = self._required(form, "idempotency_key")
         staged = None
         document = None
@@ -621,7 +625,7 @@ class RevenueUIActions:
                         raise DuplicateClientPaymentEvidence(
                             "此凭证已用于一笔收款，请先核对已有记录。"
                         ) from error
-                    result = self.client_payments.record_client_payment(
+                    result = payment_service.record_client_payment(
                         fee_item_uid=self._required(form, "fee_item_uid"),
                         payment_method_code=self._required(form, "payment_method_code"),
                         actual_currency_code=self._required(form, "actual_currency_code"),
@@ -636,7 +640,7 @@ class RevenueUIActions:
                         idempotency_key=key,
                     )
             else:
-                result = self.client_payments.record_client_payment(
+                result = payment_service.record_client_payment(
                     fee_item_uid=self._required(form, "fee_item_uid"),
                     payment_method_code=self._required(form, "payment_method_code"),
                     actual_currency_code=self._required(form, "actual_currency_code"),

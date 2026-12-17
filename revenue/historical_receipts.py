@@ -11,7 +11,7 @@ from revenue.access_policy import HISTORICAL_RECEIPT_MANAGER_ROLES
 TABLE = 'revenue_historical_receipts'
 KINDS = {
     'client_service': '院校申请服务费', 'student_visa': '独立学生签证服务费',
-    'guardian_590': '陪读签证服务费', 'visitor_600': '旅游签证服务费',
+    'guardian_590': '陪读签证服务费', 'visitor_600': '旅游签证申请服务费',
     'other_application': '其他申请服务费',
 }
 
@@ -22,8 +22,11 @@ def service_label(record):
     label = KINDS.get(kind, '服务费')
     if not name:
         return label
-    code = {'guardian_590': '590', 'visitor_600': '600'}.get(kind, '')
-    return f'{name} {code} {label}'
+    if kind == 'guardian_590':
+        return f'{name} 590 {label}'
+    if kind == 'visitor_600':
+        return f'{name}{label}'
+    return name
 
 def available(c):
     return c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone() is not None
@@ -51,6 +54,17 @@ def fee_kind(milestone):
     from revenue.visa_fee_policy import VISA_FEE_KINDS
     return VISA_FEE_KINDS.get(milestone, 'client_service')
 
+
+def _service_components(c, receipt_uid):
+    receipt = c.execute("""SELECT result_json FROM revenue_idempotency_receipts
+        WHERE aggregate_uid=? AND aggregate_type='historical_collection'
+          AND command_type='historical_collection_draft_corrected'
+        ORDER BY id DESC LIMIT 1""", (receipt_uid,)).fetchone()
+    if receipt is None:
+        return {}
+    return json.loads(receipt[0]).get('service_components') or {}
+
+
 def blocks_repricing(c, cycle_id, kind, visa_case_id=None):
     if kind is None:
         return False
@@ -68,7 +82,19 @@ def blocks_repricing(c, cycle_id, kind, visa_case_id=None):
                 if fee_kind(fee[0]) == kind or (fee[0] == 'approved-student-visa' and kind == 'client_service'):
                     return True
     for record in reviews(c, cycle_id):
-        if record['service_kind'] != kind or record['status'] == 'cancelled':
+        if record['status'] == 'cancelled':
+            continue
+        if record['service_kind'] != kind:
+            subject = record.get('service_subject')
+            if subject:
+                components = _service_components(c, record['uid'])
+                if kind in components:
+                    return True
+                # Older corrected drafts may describe a joint payment in the
+                # title. Hold pricing until its guardian component is reviewed.
+                if (not components and kind == 'guardian_590'
+                        and record['service_kind'] == 'client_service' and '陪读' in subject):
+                    return True
             continue
         if kind != 'student_visa' or visa_case_id is None or record['visa_case_id'] is None or record['visa_case_id'] == visa_case_id:
             return True
@@ -221,6 +247,10 @@ class HistoricalReceiptService:
                 raise ValueError('记录已确认或版本变化，请刷新')
             if not prior and expected != 0:
                 raise ValueError('核对版本已变化')
+            if prior and dict(prior).get('service_subject'):
+                components = _service_components(self.c, prior['uid'])
+                if components and payload['agreed_aud_cents'] != sum(components.values()):
+                    raise ValueError('更正历史议定金额时须一并核对已登记的服务分项')
             if payload['service_kind'] == 'student_visa' and self.c.execute(
                 "SELECT 1 FROM revenue_fee_items f JOIN revenue_commercial_cases cc ON f.commercial_case_id=cc.id "
                 "WHERE cc.application_cycle_id=? AND f.milestone_code='approved-student-visa' AND f.status<>'cancelled'",
@@ -241,15 +271,76 @@ class HistoricalReceiptService:
         with self._transaction():
             return self.repo.command(idempotency_key=key, command_type='historical_collection_review_saved', aggregate_type='historical_collection', payload=request, actor_user_id=self.actor, operation=operation)
 
-    def _no_overlap(self, row):
+    def correct_draft(self, uid, *, expected_revision, service_kind, service_subject,
+                      actual_cents, agreed_aud_cents, reason, key, service_components=None):
+        """Correct the identified draft in place so its original proof stays attached."""
+        self._authorize(cancel=True)
+        subject, reason = service_subject.strip(), reason.strip()
+        if not subject or len(subject) > 160 or not 10 <= len(reason) <= 600:
+            raise ValueError('请填写更正后的服务名称及依据')
+        request = dict(uid=uid, expected_revision=expected_revision, service_kind=service_kind,
+                       service_subject=subject, actual_cents=actual_cents,
+                       agreed_aud_cents=agreed_aud_cents, reason=reason)
+        if service_components is not None:
+            if not isinstance(service_components, dict):
+                raise ValueError('服务分项须按类别记录澳元议定金额')
+            request['service_components'] = dict(service_components)
+
+        def operation():
+            before = self._row(uid)
+            if before['status'] != 'draft' or before['revision'] != expected_revision or before['payment_id']:
+                raise ValueError('历史收款已入账或版本变化')
+            if service_kind != before['service_kind'] and self.c.execute(
+                'SELECT 1 FROM revenue_historical_receipts WHERE application_cycle_id=? AND service_kind=?',
+                (before['application_cycle_id'], service_kind),
+            ).fetchone():
+                raise ValueError('所选类别已有历史记录，请先核对归属')
+            corrected = dict(before, service_kind=service_kind, service_subject=subject,
+                             actual_cents=actual_cents, agreed_aud_cents=agreed_aud_cents)
+            self._validate(corrected)
+            components = request.get('service_components')
+            if components is None:
+                components = _service_components(self.c, uid)
+            if components:
+                if (len(components) < 2 or service_kind not in components or 'student_visa' in components
+                        or not components.keys() <= supported_kinds(self.c).keys()
+                        or any(self._integer(amount, '历史分项') is None for amount in components.values())
+                        or sum(components.values()) != agreed_aud_cents):
+                    raise ValueError('历史服务分项须包含原类别，且分项金额合计须等于历史议定金额')
+                if not actual_cents or not corrected['currency_code'] or not self.c.execute(
+                    'SELECT 1 FROM revenue_historical_receipt_evidence WHERE historical_receipt_id=?',
+                    (before['id'],),
+                ).fetchone():
+                    raise ValueError('登记合并收款分项须先核对原币金额与付款凭证')
+                for other in reviews(self.c, before['application_cycle_id']):
+                    if other['uid'] != uid and other['status'] != 'cancelled' and (
+                        other['service_kind'] in components
+                        or (other.get('service_subject') and components.keys() & _service_components(self.c, other['uid']).keys())
+                    ):
+                        raise ValueError('服务分项已有其他历史收款记录，请先核对归属')
+            self._no_overlap(corrected, additional_kinds=components)
+            if corrected['settled_aud_cents'] is not None and actual_cents != before['actual_cents']:
+                raise ValueError('已有澳元结算，请先核对结算依据')
+            self.c.execute("""UPDATE revenue_historical_receipts SET service_kind=?,service_subject=?,
+                actual_cents=?,agreed_aud_cents=?,revision=revision+1,updated_by=?,updated_at=? WHERE uid=?""",
+                (service_kind, subject, actual_cents, agreed_aud_cents, self.actor, self.repo.now(), uid))
+            return {**request, 'service_components': components, 'before': before, 'after': self._row(uid)}
+
+        with self._transaction():
+            return self.repo.command(idempotency_key=key, command_type='historical_collection_draft_corrected',
+                                     aggregate_type='historical_collection', payload=request,
+                                     actor_user_id=self.actor, operation=operation)
+
+    def _no_overlap(self, row, *, additional_kinds=()):
         from revenue.visa_fee_policy import signed_student_visa_package, fully_executed_contracts
+        historical_kinds = {row['service_kind'], *additional_kinds}
         case = self.c.execute('SELECT * FROM revenue_commercial_cases WHERE application_cycle_id=?', (row['application_cycle_id'],)).fetchone()
         if case and case['student_id'] != row['student_id']:
             raise ValueError('财务档案的学生归属不一致')
         if case:
             fees = self.c.execute("SELECT f.milestone_code,s.canonical_json FROM revenue_fee_items f JOIN revenue_rule_snapshots s ON s.id=f.rule_snapshot_id WHERE f.commercial_case_id=? AND f.status<>'cancelled'", (case['id'],))
             for fee in fees:
-                if fee_kind(fee[0]) != row['service_kind']:
+                if fee_kind(fee[0]) not in historical_kinds:
                     continue
                 if row['service_kind'] == 'student_visa':
                     try:
@@ -290,7 +381,7 @@ class HistoricalReceiptService:
                     raise ValueError('请核实独立500学生签证案件，不能关联陪读或未知签证类别')
                 if row['contract_state'] == 'not_required' and cy['education_stream'] != 'higher_education':
                     raise ValueError('大学免申请服务费的教育类别尚待核实')
-            self._no_overlap(row)
+            self._no_overlap(row, additional_kinds=_service_components(self.c, uid) if row.get('service_subject') else ())
             if row['settled_aud_cents'] is not None and row['agreed_aud_cents'] is None:
                 raise ValueError('AUD分配缺少原议定金额依据')
             if row['agreed_aud_cents'] is not None and row['settled_aud_cents'] is not None and (row['settled_aud_cents'] > row['agreed_aud_cents']):

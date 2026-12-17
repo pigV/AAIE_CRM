@@ -27790,6 +27790,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/revenue/cases/([^/]+)/toorak-claim/(evidence|preview|issue|invoice)$", self.revenue_case_toorak_claim),
                 (r"^/revenue/cases/([^/]+)/toorak-forecast/(preview|save)$", self.revenue_case_toorak_forecast),
                 (r"^/(?:mobile/)?revenue/historical-receipts$", self.revenue_historical_receipts),
+                (r"^/revenue/visa-fees$", self.revenue_independent_visa_fees),
+                (r"^/revenue/(visa-fees/payment)$", self.revenue_action),
                 (r"^/revenue/cases/([^/]+)/billing/(payment|receipt|refund|correct-service-fee)$", self.revenue_case_billing_action),
                 (r"^/revenue/cases/([^/]+)/billing$", self.revenue_case_billing),
                 (r"^/revenue/cases/([^/]+)$", self.revenue_case_workbench),
@@ -28975,6 +28977,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             data["can_administer"] = is_revenue_admin(self.user)
             data["can_record_client_refund"] = can_perform_revenue_action(self.user, "billing/refund")
             data["can_record_historical_receipts"] = can_perform_revenue_action(self.user, "historical/save")
+            if workspace_name == "billing":
+                from revenue.independent_visa_fees import available
+                data["independent_visa_fees_available"] = available(connection)
             if workspace_name=="contracts":
                 setup = school_commission_authority(self.user,"setup")
                 requested_school = self._school_commission_scope_id("school_id")
@@ -29591,6 +29596,30 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if mobile:
             return self.send_html(self.mobile_shell("历史收款核对", body, ""))
         return self.send_html(page("历史收款核对", body, self.user, self.csrf, REVENUE_MODULE_KEY, nas.status()),
+                              presentation_surface="desktop")
+
+    def revenue_independent_visa_fees(self, method):
+        if not can_access_revenue(self.user):
+            return self.error_page("无权限访问该功能。", HTTPStatus.FORBIDDEN)
+        if method != "GET":
+            return self.error_page("不支持此请求方式。", HTTPStatus.METHOD_NOT_ALLOWED)
+        from revenue.client_payments import client_payment_method_options
+        from revenue.independent_visa_fees import available, fee_rows
+        from revenue.independent_visa_views import render
+
+        connection = db.connect()
+        try:
+            if not available(connection):
+                return self.error_page("独立签证收费尚未启用。", HTTPStatus.NOT_FOUND)
+            mobile = self.request_view_mode() == MOBILE_MODE
+            can_record = not mobile and can_perform_revenue_action(self.user, "visa-fees/payment")
+            methods = client_payment_method_options(connection) if can_record else []
+            body = render(fee_rows(connection), methods, self.csrf, new_token(), can_record=can_record)
+        finally:
+            db._release_connection(connection)
+        if mobile:
+            return self.send_html(self.mobile_shell("独立签证收费", body, ""))
+        return self.send_html(page("独立签证收费", body, self.user, self.csrf, REVENUE_MODULE_KEY, nas.status()),
                               presentation_surface="desktop")
 
     def revenue_initialization(self, method):
@@ -30553,7 +30582,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             if pilot is False:
                 return self.error_page("学校佣金试点阶段未开放或无权限。",HTTPStatus.FORBIDDEN)
         headers = getattr(self, "headers", {})
-        payment_json = action_name == "billing/payment" and (
+        payment_json = action_name in {"billing/payment", "visa-fees/payment"} and (
             "application/json" in str(headers.get("Accept", "") or "").lower()
             or str(headers.get("X-Requested-With", "") or "").lower() == "fetch"
         )
@@ -30654,7 +30683,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 raise ValueError("请选择需要上传的文件。")
         if action_name in {"historical/save", "historical/evidence"}:
             upload = next((f for f in self.files if f.field_name == "historical_evidence" and f.filename), None)
-        if action_name == "billing/payment":
+        if action_name in {"billing/payment", "visa-fees/payment"}:
             upload = next(
                 (
                     item for item in self.files
@@ -30949,6 +30978,15 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     if return_case:
                         destination = desktop_case_url(return_case[0]) + "#revenue-case-invoice_payment_receipt"
                 message = "历史收款核对已保存。" if action_name != "historical/confirm" else "历史实际收款已确认；没有新增收费或发票。"
+            elif action_name == "visa-fees/payment":
+                from revenue.independent_visa_fees import available
+                if not available(connection):
+                    raise ValueError("独立签证收费尚未启用。")
+                if upload is None:
+                    raise ValueError("请选择付款凭证。")
+                result = actions.record_client_payment(self.form, upload, independent_visa=True)
+                destination = f"/revenue/visa-fees#visa-fee-{int(result['visa_case_id'])}"
+                message = "独立签证收款已确认并分配。"
             elif action_name == "billing/payment":
                 combined = "source_payment_uid" in self.form
                 if combined:
@@ -31055,7 +31093,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         finally:
             db._release_connection(connection)
         headers = getattr(self, "headers", {})
-        payment_json = action_name == "billing/payment" and (
+        payment_json = action_name in {"billing/payment", "visa-fees/payment"} and (
             "application/json" in str(headers.get("Accept", "") or "").lower()
             or str(headers.get("X-Requested-With", "") or "").lower() == "fetch"
         )

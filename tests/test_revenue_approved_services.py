@@ -6,9 +6,10 @@ import unittest
 from revenue.approved_visa_fees import approve_parent_fee, correct_university_visa_fee
 from revenue.client_payments import ClientPaymentService
 from revenue.historical_receipt_views import page_data
-from revenue.historical_receipts import HistoricalReceiptService, blocks_repricing
+from revenue.historical_receipts import HistoricalReceiptService, blocks_repricing, service_label
 from revenue.read_models import RevenueReadModels
 from revenue.repository import RevenueRepository
+from revenue.services import RevenueService
 from revenue.views import render_revenue_workspace_page
 from tests import test_revenue_client_payment_v1 as fixtures
 from tests.revenue_test_support import RevenueDatabaseFixture
@@ -88,6 +89,37 @@ class ApprovedServiceTests(RevenueDatabaseFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '归属'):
             self.pay(fee['uid'],'invalid')
         self.assertFalse(self.connection.execute('SELECT 1 FROM revenue_payments').fetchone())
+
+    def test_correct_draft_keeps_the_original_transaction_and_proof(self):
+        db = self.connection
+        draft = self.draft('other_application')
+        proof = RevenueService(self.repo).register_document(
+            'historical_payment_evidence', 'example.jpg', 'a' * 64, 'image/jpeg',
+            100, 'upload', 1, 'historical-proof',
+        )
+        self.history.attach(draft['uid'], proof['uid'], 'payment_evidence', 'link-historical-proof')
+        revision = self.history._row(draft['uid'])['revision']
+        details = dict(expected_revision=revision, service_kind='other_application',
+                       service_subject='学生 A$2,200＋妈妈陪读 A$900', actual_cents=1437857,
+                       agreed_aud_cents=310000, reason='Original receipt and service scope verified',
+                       key='correct-draft')
+        result = self.history.correct_draft(draft['uid'], **details)
+        self.assertEqual(result, self.history.correct_draft(draft['uid'], **details))
+        row = page_data(db, 'S-REVENUE')['rows'][0]
+        self.assertEqual('学生 A$2,200＋妈妈陪读 A$900', service_label(row))
+        self.assertEqual((1437857, 'CNY', 310000, None, 'draft'),
+                         (row['actual_cents'], row['currency_code'], row['agreed_aud_cents'],
+                          row['settled_aud_cents'], row['status']))
+        self.assertEqual(draft['uid'], row['uid'])
+        self.assertEqual(proof['uid'], row['evidence'][0]['document_uid'])
+        self.assertEqual(1, db.execute('SELECT count(*) FROM revenue_historical_receipts').fetchone()[0])
+        self.assertEqual(0, db.execute('SELECT count(*) FROM revenue_payments').fetchone()[0])
+        with self.assertRaisesRegex(ValueError, '版本'):
+            self.history.correct_draft(draft['uid'], **dict(details, key='stale-correction'))
+
+    def test_visitor_collection_label_uses_application_service_wording(self):
+        self.assertEqual('爸爸旅游签证申请服务费',
+                         service_label({'service_kind': 'visitor_600', 'service_subject': '爸爸'}))
 
     def test_visa_only_correction_leaves_contract_and_snapshot_unchanged(self):
         db = self.connection

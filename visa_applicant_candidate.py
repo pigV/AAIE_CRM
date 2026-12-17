@@ -25,8 +25,11 @@ def create_case(conn, *, applicant_id, subclass, actor_id, stamp):
     applicant=conn.execute('SELECT * FROM visa_applicants WHERE id=?',(applicant_id,)).fetchone()
     if not applicant: raise ValueError('Visa Applicant does not exist.')
     with transaction(conn):
-        return conn.execute('''INSERT INTO visa_cases(applicant_id,student_id,visa_case_name,visa_type,visa_subclass,case_type,applicant_name,main_applicant,case_owner,created_at,updated_at)
+        case_id = conn.execute('''INSERT INTO visa_cases(applicant_id,student_id,visa_case_name,visa_type,visa_subclass,case_type,applicant_name,main_applicant,case_owner,created_at,updated_at)
             VALUES(?,NULL,?,?,?,?,?,?,?,?,?)''',(applicant_id,f"{applicant['name']} — Visa {subclass}",subclass,subclass,'Guardian Visa' if subclass=='590' else 'Student Visa',applicant['name'],applicant['name'],str(actor_id),stamp,stamp)).lastrowid
+        from revenue.independent_visa_fees import ensure_fee
+        ensure_fee(conn, case_id, actor_id, stamp)
+        return case_id
 
 def link_student(conn, *, applicant_id, student_id, actor_id, stamp):
     if not conn.execute('SELECT 1 FROM visa_applicants WHERE id=?',(applicant_id,)).fetchone(): raise ValueError('Visa Applicant does not exist.')

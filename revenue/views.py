@@ -1060,6 +1060,8 @@ def render_revenue_workspace_page(
         selected_sid = (data.get("student_detail") or {}).get("student_id") or (data.get("search_controls") or {}).get("q", "")
         historical_href = ("/mobile/revenue/historical-receipts" if mobile else "/revenue/historical-receipts") + ("?" + urlencode({"student":selected_sid}) if selected_sid else "")
         action_content = '<section class="revenue-panel"><a href="' + escape(historical_href, quote=True) + '">历史收款与凭证核对</a></section>' + action_content
+        if data.get("independent_visa_fees_available"):
+            action_content = '<section class="revenue-panel"><a href="/revenue/visa-fees">独立签证收费</a></section>' + action_content
     multi = data.get("multischool_commission")
     if (not mobile and data.get("can_administer") and data.get("school_commission")
             and not multi):
