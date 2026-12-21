@@ -201,6 +201,27 @@ def load_student_workflow_projection_map(
         target = active if str(row[3]) == "active" else closed
         target.setdefault(str(row[1]), row)
 
+    local_admissions = set()
+    if closed and connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='school_enrolment_events' AND type='table'"
+    ).fetchone():
+        local_admissions = {
+            (str(row[0]), int(row[1]))
+            for row in connection.execute(f"""
+                SELECT event.student_id,event.application_cycle_id
+                  FROM school_enrolment_events event
+                  JOIN application_cycles cycle ON cycle.id=event.application_cycle_id
+                   AND cycle.student_id=event.student_id
+                 WHERE event.student_id IN ({marks})
+                   AND cycle.cycle_type='initial' AND cycle.status='closed'
+                   AND cycle.outcome='completed'
+                   AND event.event_type IN ('current_confirmed','upcoming_confirmed')
+                   AND CASE WHEN json_valid(event.new_value_json)
+                       THEN json_extract(event.new_value_json,'$.local_admission')=1
+                       ELSE 0 END
+            """, ids)
+        }
+
     projection_diagnostic = None
     try:
         projected = {
@@ -314,13 +335,14 @@ def load_student_workflow_projection_map(
         elif student_id in closed:
             row = closed[student_id]
             outcome = str(row[4] or "")
+            local_admission = (student_id, int(row[0])) in local_admissions
             label = {"granted": "已下签", "refused": "已拒签"}.get(
-                outcome, "申请已结案"
+                outcome, "成功结案 · 入学成功" if local_admission else "申请已结案"
             )
             results[student_id] = StudentWorkflowProjection(
                 student_id,
                 "closed",
-                "closed",
+                "admission_completed" if local_admission else "closed",
                 label,
                 100,
                 cycle_id=int(row[0]),
@@ -387,4 +409,37 @@ def load_student_workflow_projection_map(
                 results[student_id]=replace(current,stage_key='visa_result_needs_review',stage_label='签证材料需核实',
                     stage_order=99,issue_codes=tuple(dict.fromkeys((*current.issue_codes,issue['code']))),
                     diagnostic=issue['message'])
+    from cycle_closure import CLOSURE_LABELS, available as cycle_closure_available, reviewed_transfer_letters
+    has_closure_schema = cycle_closure_available(connection)
+    if has_closure_schema:
+        approvals = reviewed_transfer_letters(connection, tuple(int(row[0]) for row in active.values()))
+        for student_id, row in active.items():
+            current = results[student_id]
+            if current.cycle_id != int(row[0]) or current.stage_key in {
+                "10_visa_submission", "11_visa_result", "visa_result_needs_review",
+            }:
+                continue
+            proof = approvals.get(current.cycle_id)
+            if proof is not None:
+                results[student_id] = replace(
+                    current, state="active", cycle_type="transfer", stage_key="pending_completion",
+                    stage_label="转学已获批 · 待结案", final_school_name=proof["school_name"],
+                )
+    if has_closure_schema and closed:
+        keys = tuple(int(row[0]) for row in closed.values())
+        marks = ",".join("?" for _ in keys)
+        closures = dict(connection.execute(
+            f"SELECT application_cycle_id,result FROM application_cycle_closures WHERE application_cycle_id IN ({marks})",
+            keys,
+        ))
+        for student_id, row in closed.items():
+            if student_id in active:
+                continue
+            result = closures.get(int(row[0]))
+            current = results[student_id]
+            if result and current.cycle_id == int(row[0]):
+                results[student_id] = replace(
+                    current, state="closed", stage_key=result, stage_label=CLOSURE_LABELS[result],
+                    stage_order=100, outcome=str(row[4] or ""),
+                )
     return results

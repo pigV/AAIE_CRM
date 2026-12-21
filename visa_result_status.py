@@ -91,6 +91,7 @@ def _write_current(
     source_event_id,
     actor_user_id,
     occurred_at,
+    reconcile_cycle=True,
 ):
     conn.execute(
         """
@@ -132,6 +133,12 @@ def _write_current(
         from visa_cycle_assignment import reconcile_recorded_visa_grants
 
         reconcile_recorded_visa_grants(conn, timestamp=occurred_at, case_id=case_id)
+    if reconcile_cycle and effective_result in {"Granted", "Refused"} and not conflict:
+        from cycle_closure import available, reconcile_visa_cycle
+        if available(conn):
+            owner = conn.execute("SELECT application_cycle_id FROM visa_cases WHERE id=?", (case_id,)).fetchone()
+            if owner and owner[0]:
+                reconcile_visa_cycle(conn, owner[0], actor_user_id, occurred_at)
 
 
 def _result(conn, case_id, created):
@@ -274,6 +281,7 @@ def record_manual_result(
     actor_user_id,
     occurred_at,
     reason,
+    reconcile_cycle=True,
 ):
     _authorize(conn, case_id, actor_user_id, occurred_at)
     result = str(result or "").strip()
@@ -329,6 +337,7 @@ def record_manual_result(
             source_event_id=cursor.lastrowid,
             actor_user_id=actor_user_id,
             occurred_at=occurred_at,
+            reconcile_cycle=reconcile_cycle,
         )
         conn.execute("RELEASE visa_result_manual")
     except Exception:

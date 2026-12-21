@@ -270,14 +270,14 @@ def record_first_valid_visa_decision(
             decision_date=normalized_decision_date,
             updated_at=event_confirmed_at,
         )
-        close_cycle(
-            conn,
-            int(application_cycle_id),
-            outcome,
-            event_confirmed_at,
-            actor_user_id,
-            actor_name,
-        )
+        from cycle_closure import available, reconcile_visa_cycle
+        if available(conn):
+            reconcile_visa_cycle(conn, int(application_cycle_id), actor_user_id, event_confirmed_at)
+        else:
+            close_cycle(
+                conn, int(application_cycle_id), outcome, event_confirmed_at,
+                actor_user_id, actor_name,
+            )
         conn.execute("RELEASE SAVEPOINT first_valid_visa_decision")
     except Exception:
         conn.execute("ROLLBACK TO SAVEPOINT first_valid_visa_decision")

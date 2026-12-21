@@ -117,6 +117,13 @@ class SchoolMaterialChainTests(unittest.TestCase):
         self.assertIsNotNone(received);self.assertEqual(application.id,received['private_application_id'])
         self.assertEqual(self.cycle,received['application_cycle_id'])
         self.assertEqual('08_offer_acceptance',self.stage())
+        self.db.execute("UPDATE offers SET offer_expiry_date='2000-01-01' WHERE id=?", (offer,))
+        with self.db.read_snapshot() as conn:
+            from dashboard_confirmed_stages import load_dashboard_stages
+            self.assertEqual('offer_expired', load_dashboard_stages(conn, (self.cycle,))[self.cycle][0])
+        self.db.execute("UPDATE offers SET offer_status='accepted' WHERE id=?", (offer,))
+        self.assertEqual('09_waiting_coe',self.stage())
+        self.db.execute("UPDATE offers SET offer_status='received',offer_expiry_date=NULL WHERE id=?", (offer,))
         self.review('Offer','SignedOffer',{'school_name':self.school})
         self.review('Payments','OfferDepositReceipt',{'amount':'100.00','currency':'AUD','payment_method':'Bank Transfer','paid_date':self.stamp[:10]})
         with self.db.transaction() as conn:
@@ -127,11 +134,15 @@ class SchoolMaterialChainTests(unittest.TestCase):
         coe_doc=self.review('COE + OSHC','COE',{'school_name':self.school},
             {'intake_defer_0':'1','extract_coe_provider_0':self.school,'extract_school_name_0':self.school,'extract_coe_course_0':'Secondary Year 10',
              'extract_coe_start_date_0':'2027-01-25','extract_coe_end_date_0':'2035-12-31'})
-        self.assertEqual('10_visa_submission',self.stage())
+        self.assertEqual('09_waiting_coe',self.stage())
         self.assertEqual(0, self.db.one('SELECT count(*) FROM final_school_coe_confirmations')[0])
         html = self.h.coe_panel(self.sid, self.db.all("SELECT * FROM coe_oshc WHERE student_id=?", (self.sid,)))
-        self.assertNotIn("confirm-final-school", html)
+        self.assertIn("confirm-final-school", html)
         self.assertIn("当前 CoE", html)
+        coe_id = self.db.one("SELECT id FROM coe_oshc WHERE student_id=?", (self.sid,))[0]
+        self.h.form = {"acceptance_id": str(accepted.id), "evidence_reviewed": "yes"}
+        self.assertEqual("success", self.h.student_coe_confirm_final_school("POST", self.sid, coe_id)[2])
+        self.assertEqual('10_visa_submission',self.stage())
         # Removing the currently valid source must also remove readiness.
         self.db.execute("UPDATE student_documents SET is_active=0,document_status='voided',voided_at=? WHERE id=?",(self.stamp,coe_doc['id']))
         self.assertEqual('09_waiting_coe',self.stage())

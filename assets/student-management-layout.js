@@ -30,6 +30,23 @@
   root.aaieStudentManagementLayout = true;
   const doc = root.document;
   const scope = () => doc.querySelector('[data-student-management-application-summary]');
+  let stickyObserver;
+  function syncStickyOffsets() {
+    stickyObserver?.disconnect();
+    const page = scope();
+    const filters = page?.querySelector('.student-management-filters');
+    const topbar = page?.closest('.main')?.querySelector(':scope > .topbar');
+    if (!page || !filters || !topbar) return;
+    const measure = () => {
+      const toolbarTop = topbar.offsetHeight;
+      page.style.setProperty('--student-toolbar-top', toolbarTop + 'px');
+      page.style.setProperty('--student-table-top', (toolbarTop + filters.offsetHeight) + 'px');
+    };
+    stickyObserver = new ResizeObserver(measure);
+    stickyObserver.observe(topbar);
+    stickyObserver.observe(filters);
+    measure();
+  }
   const controller = createSelectionController({
     boxes: () => scope()?.querySelectorAll('input[name="student_ids"]') || [],
     changed: box => box.dispatchEvent(new Event('change', {bubbles: true})),
@@ -92,7 +109,11 @@
     });
   }, true);
   doc.addEventListener('aaie:business-fragments-ready', () => controller.sync());
-  doc.addEventListener('aaie:business-fragment-rendered', () => controller.sync());
+  doc.addEventListener('aaie:business-fragment-rendered', () => {
+    controller.sync();
+    syncStickyOffsets();
+  });
   root.addEventListener('pageshow', () => controller.sync());
   controller.sync();
+  syncStickyOffsets();
 })(typeof window === 'undefined' ? globalThis : window);

@@ -2091,7 +2091,7 @@ MODULE_DOCUMENT_TYPES = {
         "SignedContract", "ContractSignatureConfirmationPage", "Others",
     ],
     "Offer": ["Offer", "SignedOffer", "OfferAcceptance"],
-    "COE + OSHC": ["COE", "CAAW", "OSHC", "OSHCReceipt", "COE_CAAW", "LetterOfConfirmation", "Other"],
+    "COE + OSHC": ["COE", "CAAW", "OSHC", "OSHCReceipt", "COE_CAAW", "LetterOfConfirmation", "ConfirmationOfTransfer", "Other"],
     "Visa": [
         "VisaOther", "VisaGrantLetter", "VisaRefusalLetter",
         "VisaS56Request", "VisaS56Response", "VisaLodgementReceipt",
@@ -2168,6 +2168,7 @@ DOCUMENT_TYPE_LABELS = {
     "OSHCReceipt": "OSHC Receipt",
     "COE_CAAW": "COE + CAAW",
     "LetterOfConfirmation": "Letter of Confirmation",
+    "ConfirmationOfTransfer": "Confirmation of Transfer（转学确认信）",
     "Other": "Other",
     "ServiceFeeReceipt": "服务费收据 / 服务费付款证明",
     "ApplicationFeeReceipt": "学校申请费付款证明",
@@ -11478,20 +11479,34 @@ def resolve_completed_auto_reminders():
     completed_statuses = ("Completed", "Dismissed", "Cancelled")
     status_clause = ",".join("?" for _ in completed_statuses)
     params = [timestamp, timestamp, *completed_statuses]
-    db.execute(
-        f"""UPDATE reminders
-           SET status='Completed', completed_at=?, updated_at=?,
-               notes=TRIM(COALESCE(notes,'') || CASE WHEN COALESCE(notes,'')='' THEN '' ELSE '\n' END || 'Auto-resolved: offer accepted or signed.')
-           WHERE reminder_type IN ('offer_expiry','offer_missing_expiry')
-             AND status NOT IN ({status_clause})
-             AND student_id IN (
-                SELECT DISTINCT student_id FROM offers
-                WHERE lower(COALESCE(offer_status,'')) IN ('accepted','offeraccepted','signed')
-                   OR COALESCE(signed_offer_file_path,'') <> ''
-                   OR COALESCE(accepted_date,'') <> ''
-             )""",
-        tuple(params),
-    )
+    if is_workflow_v2_active(db):
+        from dashboard_confirmed_stages import load_offer_followups
+        with db.transaction() as connection:
+            eligible = json.dumps([row["id"] for row in load_offer_followups(connection)])
+            connection.execute(
+                f"""UPDATE reminders SET status='Completed', completed_at=?,updated_at=?
+                    WHERE source_type='offer' AND auto_generated=1
+                      AND reminder_type IN ('offer_expiry','offer_missing_expiry')
+                      AND status NOT IN ({status_clause})
+                      AND coalesce(related_record_id,'')<>''
+                      AND CAST(related_record_id AS INTEGER) NOT IN (SELECT value FROM json_each(?))""",
+                (*params, eligible),
+            )
+    else:
+        db.execute(
+            f"""UPDATE reminders
+               SET status='Completed', completed_at=?, updated_at=?,
+                   notes=TRIM(COALESCE(notes,'') || CASE WHEN COALESCE(notes,'')='' THEN '' ELSE '\n' END || 'Auto-resolved: offer accepted or signed.')
+               WHERE reminder_type IN ('offer_expiry','offer_missing_expiry')
+                 AND status NOT IN ({status_clause})
+                 AND student_id IN (
+                    SELECT DISTINCT student_id FROM offers
+                    WHERE lower(COALESCE(offer_status,'')) IN ('accepted','offeraccepted','signed')
+                       OR COALESCE(signed_offer_file_path,'') <> ''
+                       OR COALESCE(accepted_date,'') <> ''
+                 )""",
+            tuple(params),
+        )
     params = [timestamp, timestamp, *completed_statuses]
     db.execute(
         f"""UPDATE reminders
@@ -11589,23 +11604,30 @@ def run_reminder_engine():
             }) else 0
     if bool_setting("reminder_offer_enabled", True):
         days_list = setting_int_list("reminder_offer_days_before_expiry", [14, 7, 3, 1])
-        for row in db.all(
-            f"""SELECT o.*,s.passport_first_name,s.passport_last_name,s.consultant_id
-               FROM offers o LEFT JOIN students s ON s.student_id=o.student_id
-               WHERE COALESCE(lower(o.offer_status),'') NOT IN ('accepted','offeraccepted','signed','rejected','expired')
-                 AND COALESCE(o.signed_offer_file_path,'') = ''
-                 AND COALESCE(o.accepted_date,'') = ''
-                 {cycle_reminder_filter.format(alias="o")}
-                 AND NOT EXISTS (
-                    SELECT 1 FROM offers accepted_offer
-                    WHERE accepted_offer.student_id=o.student_id
-                      AND (
-                        lower(COALESCE(accepted_offer.offer_status,'')) IN ('accepted','offeraccepted','signed')
-                        OR COALESCE(accepted_offer.signed_offer_file_path,'') <> ''
-                        OR COALESCE(accepted_offer.accepted_date,'') <> ''
-                      )
-                 )"""
-        ):
+        if is_workflow_v2_active(db):
+            from business_changes.snapshots import read_scope
+            from dashboard_confirmed_stages import load_offer_followups
+            with read_scope(db) as connection:
+                reminder_offers = load_offer_followups(connection)
+        else:
+            reminder_offers = db.all(
+                f"""SELECT o.*,s.passport_first_name,s.passport_last_name,s.consultant_id
+                   FROM offers o LEFT JOIN students s ON s.student_id=o.student_id
+                   WHERE COALESCE(lower(o.offer_status),'') NOT IN ('accepted','offeraccepted','signed','rejected','expired')
+                     AND COALESCE(o.signed_offer_file_path,'') = ''
+                     AND COALESCE(o.accepted_date,'') = ''
+                     {cycle_reminder_filter.format(alias="o")}
+                     AND NOT EXISTS (
+                        SELECT 1 FROM offers accepted_offer
+                        WHERE accepted_offer.student_id=o.student_id
+                          AND (
+                            lower(COALESCE(accepted_offer.offer_status,'')) IN ('accepted','offeraccepted','signed')
+                            OR COALESCE(accepted_offer.signed_offer_file_path,'') <> ''
+                            OR COALESCE(accepted_offer.accepted_date,'') <> ''
+                          )
+                     )"""
+            )
+        for row in reminder_offers:
             if not reminder_source_on_or_after_baseline(row, "created_at", "offer_date"):
                 continue
             assignee_id, assignee_name = reminder_assignee_for_student(row)
@@ -24867,6 +24889,8 @@ def infer_document_kind(filename, text):
     filename_compact = re.sub(r"[^a-z0-9]", "", filename or "", flags=re.I).lower()
     haystack = f"{filename or ''}\n{text or ''}".lower()
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if any(re.fullmatch(r"confirmation\s+of\s+transfer", line, flags=re.I) for line in lines[:20]):
+        return "ConfirmationOfTransfer"
     if is_nsw_coe_cover_letter(text, filename):
         return "LetterOfConfirmation"
     if is_sa_gov_letter_of_confirmation(text):
@@ -28041,6 +28065,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/students$", self.students),
                 (r"^/students/withdrawn-applications$", self.withdrawn_applications),
                 (r"^/students/(\d+)/applications/(\d+)/withdraw$", self.student_application_withdraw),
+                (r"^/students/(\d+)/applications/(\d+)/close$", self.student_application_close),
                 (r"^/students/(\d+)/pending-transfer/(\d+)/withdraw$", self.student_pending_transfer_withdraw),
                 (r"^/students/external-transfer/new$", self.student_external_intake),
                 (r"^/students/external-progression/new$", self.student_external_intake),
@@ -28177,6 +28202,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/students/(\d+)/coe/course-tuition/([A-Za-z0-9_-]+)$", self.student_course_tuition_update),
                 (r"^/students/(\d+)/coe/course-tuition/([A-Za-z0-9_-]+)/profile$", self.student_course_profile_update),
                 (r"^/students/(\d+)/coe/enrolment/(\d+)/withdraw$", self.student_coe_enrolment_withdraw),
+                (r"^/students/(\d+)/coe/(\d+)/confirm-final-school$", self.student_coe_confirm_final_school),
                 (r"^/students/(\d+)/coe/(\d+)/course-tuition$", self.student_coe_course_confirmation),
                 (r"^/students/(\d+)/offer/(\d+)/update$", self.offer_update),
                 (r"^/students/(\d+)/offer/(\d+)/classify$", self.offer_classify),
@@ -32345,6 +32371,15 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             )
 
         rows = "".join(recent_student_row_html(row) for row in recent) or '<tr><td colspan="6" class="empty">尚无学生记录</td></tr>'
+        closure_statistics = ""
+        if allowed(self.user, "students.view"):
+            from cycle_closure import CLOSURE_LABELS, closure_counts
+            counts = closure_counts(read_context.connection)
+            if counts:
+                closure_statistics = '<p class="row-actions" aria-label="当前结案统计">' + "".join(
+                    f'<a href="/students?stage={key}">{stage_badge_html(key, f"{label} {counts[key]}")}</a>'
+                    for key, label in CLOSURE_LABELS.items() if key in counts
+                ) + "</p>"
         signed_institution_structure = dashboard_signed_institution_structure_data()
         signed_institution_structure_html = dashboard_signed_institution_structure_chart_html(signed_institution_structure)
         dashboard_workflow_chart_css = '<link rel="stylesheet" href="/assets/dashboard-workflow-distribution-chart-v1.css?v=12">'
@@ -32382,7 +32417,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         {signed_institution_structure_html}
         <div class="dashboard-chart-grid">
           <section class="panel dashboard-recent-panel"><div class="panel-head"><div><h2>最近学生</h2><p>按建档时间显示</p></div><a class="secondary button-link" href="/students">查看全部</a></div>
-          <div class="table-wrap"><table class="dashboard-recent-table"><thead><tr><th>Student ID</th><th>学生</th><th>申请阶段</th><th>最终确认学校</th><th>申请年级</th><th>创建日期</th></tr></thead><tbody>{rows}</tbody></table></div></section>
+          {closure_statistics}<div class="table-wrap"><table class="dashboard-recent-table"><thead><tr><th>Student ID</th><th>学生</th><th>申请阶段</th><th>最终确认学校</th><th>申请年级</th><th>创建日期</th></tr></thead><tbody>{rows}</tbody></table></div></section>
           {stage_chart_html}
         </div></div>"""
         if fragment_only:
@@ -56074,6 +56109,161 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           </form></section>"""
         return self.send_html(page("终止待签转学申请", body, self.user, self.csrf, "students", nas.status()))
 
+    def student_application_close(self, method, student_id, cycle_id):
+        from business_changes.authorization import current_staff
+        from business_changes.snapshots import read_scope
+        from cycle_closure import (
+            CLOSURE_LABELS, active_cycle_for_closure, available, closure_business_type,
+            confirm_transfer_letter, confirm_visa_scope, reviewed_transfer_letter,
+            staff_close_application, visa_scope_cases, visa_scope_review,
+        )
+
+        if method not in {"GET", "POST"}:
+            return self.error_page("不支持此请求方式。", HTTPStatus.METHOD_NOT_ALLOWED)
+        cycle_id = int(cycle_id)
+        student = db.one("SELECT * FROM students WHERE student_id=? AND deleted_at IS NULL", (student_id,))
+        if student is None or not can_manage_application_withdrawal(self.user, student):
+            return self.error_page("没有操作本轮申请的权限。", HTTPStatus.FORBIDDEN)
+        if not available(db):
+            return self.error_page("统一结案尚未启用。", HTTPStatus.CONFLICT)
+        href = f"/students/{student_id}/applications/{cycle_id}/close"
+        student_href = f"/students/{student_id}?application_cycle_id={cycle_id}"
+        if method == "POST":
+            try:
+                with db.transaction() as connection:
+                    actor = current_staff(connection, self.user["id"])
+                    current_student = connection.execute(
+                        "SELECT * FROM students WHERE student_id=? AND deleted_at IS NULL", (student_id,)
+                    ).fetchone()
+                    if current_student is None or not can_manage_application_withdrawal(actor, current_student):
+                        raise PermissionError("本轮操作权限已变化。")
+                    active_cycle_for_closure(connection, cycle_id, student_id)
+                    stamp = now_iso()
+                    action = form_text_value(self.form, "action")
+                    if action == "visa_scope":
+                        if not can_access_module(actor, "visa") or not can_save_visa_record(actor):
+                            raise PermissionError("没有核对本轮签证范围的权限。")
+                        cases = visa_scope_cases(connection, cycle_id, student_id)
+                        chosen = [case["id"] for case in cases
+                                  if form_text_value(self.form, f"visa_case_{case['id']}") == "1"]
+                        closed = confirm_visa_scope(connection, cycle_id, student_id, chosen, actor["id"], stamp)
+                        target = student_href if closed else href
+                        message = "本轮签证已全部确认获批，业务已结案。" if closed else "已保存本轮签证范围。"
+                    elif action == "transfer_letter":
+                        if not can_review_module_action(actor, "COE + OSHC", "confirm"):
+                            raise PermissionError("没有审核转学确认信的权限。")
+                        if form_text_value(self.form, "reviewed") != "yes":
+                            raise ValueError("请先核对教育局的正式确认信原件。")
+                        confirm_transfer_letter(
+                            connection, cycle_id, student_id, int(form_text_value(self.form, "document_id")),
+                            int(form_text_value(self.form, "former_school_id")),
+                            int(form_text_value(self.form, "destination_school_id")),
+                            form_text_value(self.form, "issued_date"), form_text_value(self.form, "effective_date"),
+                            actor["id"], stamp,
+                        )
+                        target, message = href, "已记录转学获批及生效日期。"
+                    elif action == "close":
+                        reason = form_text_value(self.form, "reason")
+                        if len(reason) > 1000:
+                            raise ValueError("结案备注最多 1000 字。")
+                        staff_close_application(
+                            connection, cycle_id, student_id, form_text_value(self.form, "result"), actor["id"], stamp,
+                            note=reason, visa_not_required=form_text_value(self.form, "visa_not_required") == "yes",
+                            local_transfer=form_text_value(self.form, "local_transfer") == "yes",
+                        )
+                        target, message = student_href, "本轮业务已结案。"
+                    else:
+                        raise ValueError("请选择有效操作。")
+            except (ValueError, PermissionError, StudentLifecycleError, CycleConflictError) as error:
+                return self.flash_redirect(href, str(error), "error")
+            return self.flash_redirect(target, message)
+        try:
+            with read_scope(db) as connection:
+                cycle = active_cycle_for_closure(connection, cycle_id, student_id)
+                business_type = closure_business_type(cycle)
+                cases = [case for case in visa_scope_cases(connection, cycle_id, student_id)
+                         if not case["archived_at"]]
+                review = visa_scope_review(connection, cycle_id)
+                transfer_letter = reviewed_transfer_letter(connection, cycle_id) if business_type == "transfer" else None
+                documents = connection.execute(
+                    """SELECT document.id,document.original_name FROM student_documents document
+                         JOIN coe_oshc record ON record.student_id=document.student_id AND record.file_path=document.file_path
+                        WHERE record.application_cycle_id=? AND document.student_id=?
+                          AND document.document_type='ConfirmationOfTransfer' AND document.is_active=1
+                          AND document.document_status='active' AND document.voided_at IS NULL""",
+                    (cycle_id, student_id),
+                ).fetchall() if business_type == "transfer" else ()
+                schools = connection.execute(
+                    """SELECT id,school_name FROM schools WHERE lower(sector_key)='public'
+                       AND coalesce(deleted_at,'')='' ORDER BY school_name"""
+                ).fetchall() if documents else ()
+        except ValueError as error:
+            return self.error_page(str(error), HTTPStatus.CONFLICT)
+        token = f'<input type="hidden" name="csrf" value="{esc(self.csrf)}">'
+        visa_fields = ""
+        if cases and can_access_module(self.user, "visa") and can_save_visa_record(self.user):
+            selected = set(review[0]) if review else set()
+            inputs = "".join(
+                f'<label><input type="checkbox" name="visa_case_{case["id"]}" value="1"'
+                f'{" checked" if case["id"] in selected else ""}> '
+                f'{esc(case.get("visa_type"))} · {esc(case.get("applicant_name") or case.get("main_applicant"))} · '
+                f'{esc(case.get("result_status") or "Pending")}</label>' for case in cases
+            )
+            visa_fields = f"""<section class="panel"><h3>本轮委托的签证</h3>
+              <form class="stack-form" method="post">{token}<input type="hidden" name="action" value="visa_scope">
+              {inputs}<p>勾选本轮实际委托办理的签证。另行委托的签证不勾选。</p>
+              <button class="secondary">保存签证范围</button></form></section>"""
+        letter_fields = ""
+        if transfer_letter:
+            letter_fields = f"""<p>转学已获批 · {esc(transfer_letter["school_name"])}
+                · 签发 {esc(transfer_letter["issued_date"])} · 生效 {esc(transfer_letter["effective_date"])}</p>"""
+        elif documents and can_review_module_action(self.user, "COE + OSHC", "confirm"):
+            document_choices = "".join(f'<option value="{row[0]}">{esc(row[1])}</option>' for row in documents)
+            originals = "".join(
+                f'<a class="secondary button-link" href="/documents/{row[0]}/preview" target="_blank" rel="noopener">{esc(row[1])}</a>'
+                for row in documents
+            )
+            school_choices = '<option value="">请选择公校</option>' + "".join(
+                f'<option value="{row[0]}">{esc(row[1])}</option>' for row in schools
+            )
+            letter_fields = f"""<section class="panel"><h3>审核正式转学确认信</h3>
+              {originals}
+              <form class="stack-form" method="post">{token}<input type="hidden" name="action" value="transfer_letter">
+              <label>确认信<select name="document_id" required>{document_choices}</select></label>
+              <label>原学校<select name="former_school_id" required>{school_choices}</select></label>
+              <label>转入学校<select name="destination_school_id" required>{school_choices}</select></label>
+              <label>签发日期<input type="date" name="issued_date" required></label>
+              <label>转学生效日期<input type="date" name="effective_date" required></label>
+              <label><input type="checkbox" name="reviewed" value="yes" required>已核对教育局正式确认信和学校归属</label>
+              <button class="secondary">确认转学获批</button></form></section>"""
+        options = ["family_abandoned", "other_failure"]
+        success = {"transfer": "transfer_completed", "progression": "progression_completed"}.get(business_type)
+        if success:
+            options.insert(0, success)
+        options = '<option value="">请选择实际结果</option>' + "".join(
+            f'<option value="{value}">{CLOSURE_LABELS[value]}</option>' for value in options
+        )
+        visa_check = '<label><input type="checkbox" name="visa_not_required" value="yes"> 本轮委托已完成且无需办理签证</label>' if success else ""
+        local_check = '<label><input type="checkbox" name="local_transfer" value="yes"> 本地生转学，已确认转入学校</label>' if business_type == "transfer" else ""
+        initial_entrance = (
+            f'<a href="/students/{student_id}/school-enrolments/current?local_admission=yes">本地生首次入学确认</a>'
+            if business_type == "initial" and cycle["education_stream"] == "school_education" else ""
+        )
+        type_label = {"initial": "首次申请", "transfer": "转学", "progression": "升学"}.get(business_type, "申请")
+        body = f"""<section class="panel"><h2>结案</h2>
+            <p>{esc(student_display_name(student))} · {esc(student_id)} · {type_label} · 第 {cycle["sequence_no"]} 轮</p>
+            {initial_entrance}</section>
+            {visa_fields}{letter_fields}<section class="panel">
+            <form class="stack-form" method="post">{token}<input type="hidden" name="action" value="close">
+              <label>结案结果<select name="result" required>{options}</select></label>
+              {visa_check}{local_check}
+              <label>结案备注<textarea name="reason" maxlength="1000"></textarea></label>
+              <p>选择其他失败时须填写原因。沿用现有签证或 OSHC 但缺少记录时，请在备注中说明。</p>
+              <div class="row-actions"><button class="primary">确认结案</button>
+              <a class="secondary button-link" href="{student_href}">取消</a></div>
+            </form></section>"""
+        return self.send_html(page("结案", body, self.user, self.csrf, "students", nas.status()))
+
     def student_application_withdraw(self, method, student_id, cycle_id):
         if method not in {"GET", "POST"}:
             return self.error_page("操作方式无效。", HTTPStatus.METHOD_NOT_ALLOWED)
@@ -56332,8 +56522,16 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             if row["student_id"] in uploaded_by_student:
                 uploaded_by_student[row["student_id"]].add(row["document_type"])
         offer_expiry = {}
-        for row in db.all("SELECT student_id,MIN(offer_expiry_date) offer_expiry_date FROM offers WHERE offer_expiry_date IS NOT NULL AND offer_expiry_date<>'' GROUP BY student_id"):
-            offer_expiry[row["student_id"]] = row["offer_expiry_date"]
+        if is_workflow_v2_active(db):
+            from dashboard_confirmed_stages import load_offer_followups
+            with read_scope(db) as connection:
+                for offer in load_offer_followups(connection):
+                    sid, expiry = offer["student_id"], offer["offer_expiry_date"]
+                    if expiry and expiry < offer_expiry.get(sid, "9999-12-31"):
+                        offer_expiry[sid] = expiry
+        else:
+            for row in db.all("SELECT student_id,MIN(offer_expiry_date) offer_expiry_date FROM offers WHERE offer_expiry_date IS NOT NULL AND offer_expiry_date<>'' GROUP BY student_id"):
+                offer_expiry[row["student_id"]] = row["offer_expiry_date"]
         visa_expiry = {}
         for row in db.all("SELECT student_id,MIN(visa_expiry_date) visa_expiry_date FROM visas WHERE visa_expiry_date IS NOT NULL AND visa_expiry_date<>'' GROUP BY student_id"):
             visa_expiry[row["student_id"]] = row["visa_expiry_date"]
@@ -56404,7 +56602,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         management_stages = (
             (("not_started", "尚未开始申请"),)
             + active_stage_definitions
-            + (("granted", "已下签"), ("refused", "已拒签"), ("closed", "申请已结案"))
+            + (("granted", "已下签"), ("refused", "已拒签"),
+               ("admission_completed", "成功结案 · 入学成功"), ("closed", "申请已结案"))
         )
         known_management_stages = {key for key, _label in management_stages}
         observed_management_stages = []
@@ -56480,7 +56679,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             )
             for row in rows_data
         ) or '<tr><td colspan="10" class="empty">没有符合条件的学生</td></tr>'
-        content_html = f"""<div class="table-wrap student-management-table-wrap student-management-table-mobile-fit"><table class="student-management-table">
+        content_html = f"""<div class="table-wrap student-management-table-wrap"><table class="student-management-table">
               <thead><tr><th class="student-management-selection"><input type="checkbox" data-student-select-all aria-label="全选当前列表学生"></th><th>学生号</th><th>学生名</th><th>申请阶段</th><th>最终确认学校</th><th>申请年级</th><th>申请入学时间</th><th>Offer开学时间</th><th>下签时间</th><th class="student-actions-heading">操作</th></tr></thead>
               <tbody>{rows_html}</tbody>
             </table></div>"""
@@ -56508,7 +56707,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             ("sort", sort if sort != "recent" else "", f"排序：{sort_options[sort]}"),
         ), selected_student_id=selected_student_id)
         body = f"""
-        <link rel="stylesheet" href="/assets/student-management-application-summary-v1.css?v=7">
+        <link rel="stylesheet" href="/assets/student-management-application-summary-v1.css?v=8">
         <div data-student-management-application-summary data-bulk-mode="false">
         <section class="panel student-workflow-list-panel student-management-mobile-safe">
           <div class="student-workbench-header">
@@ -56582,7 +56781,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           </form>
           {content_html}
         </section></div>
-        <script src="/assets/student-management-layout.js?v=1" defer></script>"""
+        <script src="/assets/student-management-layout.js?v=2" defer></script>"""
         if fragment_only:
             return body
         message, kind = self.message()
@@ -61848,8 +62047,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 withdrawal_projection.state == "active"
                 and withdrawal_projection.cycle_type in {"initial", "progression", "transfer"}
             ):
-                withdrawal_url = f"/students/{quote(str(student_id))}/applications/{withdrawal_cycle_id}/withdraw"
-                withdrawal_button = f'<a class="danger button-link" href="{esc(withdrawal_url)}">终止本轮申请</a>'
+                from cycle_closure import available as cycle_closure_available
+                closure_active = cycle_closure_available(db)
+                action = "close" if closure_active else "withdraw"
+                title = "结案" if closure_active else "终止本轮申请"
+                withdrawal_url = f"/students/{quote(str(student_id))}/applications/{withdrawal_cycle_id}/{action}"
+                withdrawal_button = f'<a class="secondary button-link" href="{esc(withdrawal_url)}">{title}</a>'
             elif withdrawal_projection.state == "closed" and withdrawal_projection.outcome == "withdrawn":
                 connection = db.connect()
                 try:
@@ -61995,9 +62198,32 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     student_id, (workflow_projection_map or {}).get(str(student_id))
                 )
         status_card_stage = student_stage_display_label(card_summary.stage_label)
+        from cycle_closure import CLOSURE_LABELS, available as cycle_closure_available
+        from dashboard_stage_presentation import stage_color
+        stage_style = ""
+        status_details = ""
+        if CLOSURE_LABELS.get(card_summary.stage_key) == card_summary.stage_label:
+            stage_style = f' style="color:{stage_color(card_summary.stage_key)}"'
+            current_status_text = card_summary.stage_label
+            if withdrawal_projection and withdrawal_projection.cycle_id and cycle_closure_available(db):
+                closure = db.one(
+                    """SELECT closure.note,closure.closed_at,closure.source,staff.display_name
+                         FROM application_cycle_closures closure
+                         JOIN application_cycles cycle ON cycle.id=closure.application_cycle_id
+                         LEFT JOIN users staff ON staff.id=closure.actor_user_id
+                        WHERE cycle.id=? AND cycle.student_id=?""",
+                    (withdrawal_projection.cycle_id, student_id),
+                )
+                if closure:
+                    name = "系统（签证结果）" if closure["source"] == "visa" else closure["display_name"]
+                    status_details = f'<p>结案时间 {esc(display_datetime(closure["closed_at"]))} · {esc(name or "未记录")}</p>'
+                    if closure["note"]:
+                        status_details += f'<p>备注 {esc(closure["note"])}</p>'
+        status_text_html = f'<strong{stage_style}>{esc(current_status_text)}</strong>' if stage_style else esc(current_status_text)
         status_card_html = f'''<div data-student-summary-fact data-student-detail-status-card>
               <span>当前状态</span>
-              <strong class="student-detail-stage">{esc(status_card_stage)}</strong>
+              <strong class="student-detail-stage"{stage_style}>{esc(status_card_stage)}</strong>
+              {status_details}
               {stage_evidence}
               <p class="student-detail-created-date">建档时间：{esc(card_summary.created_date or "未记录")}</p>
             </div>'''
@@ -62025,7 +62251,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         <section class="student-summary-card panel">
           <div class="student-summary-main">
             <a class="back-link" href="/students">← 学生列表</a>
-            <div class="student-title"><div class="avatar">{esc(student["passport_first_name"][:1])}</div><div><h2>{esc(student["passport_first_name"])} {esc(student["passport_last_name"])} {student_type_badge_html(student)} <span data-student-transfer-name>{transfer_name_badge}</span></h2><p>{esc(student_id)} · {esc(current_status_text)}</p></div></div>
+            <div class="student-title"><div class="avatar">{esc(student["passport_first_name"][:1])}</div><div><h2>{esc(student["passport_first_name"])} {esc(student["passport_last_name"])} {student_type_badge_html(student)} <span data-student-transfer-name>{transfer_name_badge}</span></h2><p>{esc(student_id)} · {status_text_html}</p></div></div>
             <div class="alerts">{alert_html}</div><div class="student-actions" id="workflow-progress">{school_plan_button}{primary_action_grid}{edit_profile_button}{withdrawal_button}{delete_student_button}{business_operations}</div>
           </div>
           <div class="student-summary-facts">
@@ -63407,6 +63633,73 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             connection, student_id, submitted_form.get("coe_application_cycle_id"),
         )
 
+    def coe_final_school_review(self, student_id):
+        if not can_review_module_action(self.user, "COE + OSHC", "confirm"):
+            return ""
+        from business_changes.snapshots import read_scope
+        from final_school_coe import current_school_coe_rows, evidence_snapshot, historical_school_coe_rows
+
+        with read_scope(db) as connection:
+            if not is_workflow_v2_active(connection):
+                return ""
+            cycle_ids = tuple(row[0] for row in connection.execute(
+                "SELECT id FROM application_cycles WHERE student_id=? AND status='active'", (student_id,)
+            ))
+            candidates = [
+                row for row in current_school_coe_rows(connection, cycle_ids)
+                if row["evidence_snapshot"] != evidence_snapshot(row)
+            ]
+            if can_workflow_module_save(self.user, "Offer"):
+                candidates.extend(historical_school_coe_rows(connection, student_id))
+        forms = []
+        for row in candidates:
+            coe_id = row["coe_id"]
+            forms.append(f"""
+                <form class="stack-form" method="post" action="/students/{student_id}/coe/{coe_id}/confirm-final-school">
+                  <input type="hidden" name="csrf" value="{esc(self.csrf)}">
+                  <input type="hidden" name="acceptance_id" value="{esc(row.get('acceptance_id', ''))}">
+                  <input type="hidden" name="offer_event_id" value="{esc(row.get('offer_event_id', ''))}">
+                  <p>{esc(row['school_name_snapshot'])} · {esc(row['coe_course'])} · {esc(row['coe_start_date'])}</p>
+                  <a href="/coe-oshc/{coe_id}/preview" target="_blank" rel="noopener">查看 CoE 原件</a>
+                  <label><input type="checkbox" name="evidence_reviewed" value="yes" required>
+                    已核对学生、申请轮次、实际入读学校及主课</label>
+                  <button class="secondary" type="submit">确认最终学校及 CoE</button>
+                </form>""")
+        if not forms:
+            return ""
+        return '<section class="panel"><h3>待确认最终学校及 CoE</h3>' + "".join(forms) + "</section>"
+
+    def student_coe_confirm_final_school(self, method, student_id, coe_id):
+        if method != "POST":
+            return self.error_page("不支持此请求方式。", HTTPStatus.METHOD_NOT_ALLOWED)
+        from business_changes.authorization import current_staff
+        from business_changes.commands import TransactionView
+        from final_school_coe import confirm_historical_school_coe, confirm_school_coe
+        from workflow_offer_events import WorkflowEventError
+
+        try:
+            if self.form.get("evidence_reviewed") != "yes":
+                raise ValueError("请先核对 CoE 原件及归属。")
+            acceptance_id = self.form.get("acceptance_id")
+            offer_event_id = self.form.get("offer_event_id")
+            if bool(acceptance_id) == bool(offer_event_id):
+                raise ValueError("请选择对应的最终学校。")
+            with db.transaction() as connection:
+                actor = current_staff(connection, self.user["id"])
+                with db.business_scope(TransactionView(connection, "bc_staff_authorization")):
+                    if not can_review_module_action(actor, "COE + OSHC", "confirm") or (
+                        offer_event_id and not can_workflow_module_save(actor, "Offer")
+                    ):
+                        raise PermissionError("没有确认最终学校及 CoE 的权限。")
+                stamp = now_iso()
+                if offer_event_id:
+                    confirm_historical_school_coe(connection, student_id, int(offer_event_id), int(coe_id), actor, stamp)
+                else:
+                    confirm_school_coe(connection, student_id, int(acceptance_id), int(coe_id), actor["id"], stamp)
+        except (TypeError, ValueError, PermissionError, WorkflowEventError) as exc:
+            return self.flash_redirect(f"/students/{student_id}?tab=coe", str(exc), "error")
+        return self.flash_redirect(f"/students/{student_id}?tab=coe", "已确认最终学校及 CoE。")
+
     def coe_enrolment_controls(self, student_id):
         if not (self._can_correct_student_tuition() and allowed(self.user,'coe.manage')):
             return ''
@@ -63594,6 +63887,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             f'<label>CoE 签发日期（可选）{crm_display_date_input("coe_issued_date")}</label>'
             if not transfer_branch_field else ""
         )
+        transfer_letters = section(
+            "Confirmation of Transfer（转学确认信）", {"ConfirmationOfTransfer"}, (),
+            "暂无正式转学确认信",
+        )
         return f"""
         <section class="panel coe-panel">
           <div class="panel-head"><div><h2>COE + OSHC</h2><a class="secondary button-link compact" href="/students/{student_id}/school-materials/corrections">误传材料及归属纠错</a><p>上传文件后进入 Review，确认文件类型后保存到对应分区。</p></div><button class="secondary" type="button" data-dialog-open="coe-dialog">手动新增</button></div>
@@ -63601,12 +63898,13 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             <input type="hidden" name="csrf" value="{esc(self.csrf)}">
             {transfer_branch_field}
             <input type="file" name="file" accept=".pdf,.docx,.txt,.jpg,.jpeg,.png" multiple required>
-            <button class="primary" type="submit">上传 COE / CAAW / OSHC / Letter of Confirmation 并进入 Review</button>
+            <button class="primary" type="submit">上传 COE / OSHC / 确认信并进入 Review</button>
           </form>
           {self.prior_material_panel(student_id, "coe")}
+          {self.coe_final_school_review(student_id)}
           {self.coe_enrolment_controls(student_id)}
           {self.student_course_tuition_panel(student_id)}
-          <div class="coe-sections">{coe_section}{caaw_section}{oshc_section}{letter_section}</div>
+          <div class="coe-sections">{coe_section}{caaw_section}{oshc_section}{letter_section}{transfer_letters}</div>
         </section>
         <dialog id="coe-dialog"><form method="post" enctype="multipart/form-data" action="/students/{student_id}/coe"><input type="hidden" name="csrf" value="{esc(self.csrf)}">{getattr(self,"business_change_record_hidden_fields",lambda *args:"")("COE + OSHC",student_id)}<div class="dialog-head"><h2>手动新增 COE / CAAW / OSHC / Letter of Confirmation</h2><button type="button" class="icon-button" data-dialog-close>×</button></div>
           <div class="dialog-grid">
@@ -73167,11 +73465,6 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     if is_coe:
                         from current_coe_evidence import preserve_course_replacements
                         preserve_course_replacements(connection, student_id, business_record_id)
-                    if is_workflow_v2_active(connection):
-                        from reviewed_upload_workflow import confirm_matching_school_coe
-                        confirm_matching_school_coe(connection,student_id,business_record_id,
-                            inferred.get('_reviewed_student_identity'),dict(self.user),lifecycle_stamp,
-                            can_select_offer=can_workflow_module_save(self.user,'Offer') and allowed(self.user,'offers.manage'))
                 if is_coe:
                     if self.form.get(f"intake_defer_{index}") == "1":
                         pending_coe_tuition[index] = "已选择稍后核对学费。"
@@ -73280,7 +73573,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 student_id=student_id, ip=self.client_address[0], device=self.headers.get("User-Agent"),
             )
             db.audit(self.user, "create", "coe_oshc", business_record_id, str(destination), new_value=json.dumps(inferred, ensure_ascii=False))
-            if kind not in {"LetterOfConfirmation", "Other", ""}:
+            if kind not in {"LetterOfConfirmation", "ConfirmationOfTransfer", "Other", ""}:
                 advance_workflow_stage_to(student_id, "COE已出")
         elif module == "Payments":
             amount = stored_form.get("amount") or None
@@ -74711,7 +75004,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return record_id, document_kind
         def audit_record(record_id, document_kind):
             db.audit(self.user, "create", "coe_oshc", record_id, path, new_value=json.dumps({"coe_issued_date": coe_issued_date}, ensure_ascii=False))
-            if document_kind not in {"LetterOfConfirmation", "Other", ""}:
+            if document_kind not in {"LetterOfConfirmation", "ConfirmationOfTransfer", "Other", ""}:
                 advance_workflow_stage_to(student_id, "COE已出")
         if getattr(self,'business_changes_enabled',lambda:False)():
             def operation(view):

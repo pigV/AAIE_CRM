@@ -79,6 +79,12 @@ def _management_stage(
     """Present one canonical lifecycle without re-deriving its business stage."""
     state = getattr(lifecycle_item, "state", None)
     lifecycle_type = getattr(lifecycle_item, "cycle_type", None)
+    from cycle_closure import CLOSURE_LABELS
+    if state == "closed" and CLOSURE_LABELS.get(lifecycle_item.stage_key) == lifecycle_item.stage_label:
+        business_type = {
+            "transfer_completed": "transfer", "progression_completed": "progression",
+        }.get(lifecycle_item.stage_key, lifecycle_type)
+        return lifecycle_item.stage_key, lifecycle_item.stage_label, lifecycle_item.stage_order, business_type
     if state in {"error", "needs_review"}:
         return (
             str(getattr(lifecycle_item, "stage_key", None) or stage.key or "workflow_error"),

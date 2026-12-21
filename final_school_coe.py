@@ -106,7 +106,7 @@ def confirm_school_coe(conn, student_id, acceptance_id, coe_id, actor_id, stamp)
         "SELECT application_cycle_id FROM cycle_final_acceptances WHERE id=? AND student_id=?",
         (acceptance_id, student_id),
     ).fetchone()
-    rows = school_coe_rows(conn, (cycle[0],)) if cycle else []
+    rows = current_school_coe_rows(conn, (cycle[0],)) if cycle else []
     row = next((item for item in rows if item["coe_id"] == coe_id and item["acceptance_id"] == acceptance_id), None)
     if row is None:
         raise ValueError("CoE 与当前申请周期和最终学校不匹配")
@@ -124,16 +124,22 @@ def confirm_school_coe(conn, student_id, acceptance_id, coe_id, actor_id, stamp)
     """, (acceptance_id, coe_id, evidence_snapshot(row), actor_id, stamp))
 
 
-def historical_school_coe_rows(conn, student_id, *, today=None):
-    """Find expired offers with signed evidence and a matching CoE uploaded in time."""
+def school_coe_review_candidates(conn, cycle_ids, *, today=None, unambiguous_only=False):
+    """Find current main-course CoEs and exact-cycle Offers for explicit staff review."""
+    if not cycle_ids:
+        return []
+    from current_coe_evidence import read_course_evidence
     from dashboard_business_time import business_date_iso
 
+    current = read_course_evidence(conn, cycle_ids=cycle_ids).current
+    if not current:
+        return []
     today = today or datetime.now(ZoneInfo("Australia/Melbourne")).date()
-    cursor = conn.execute("""
-        SELECT cycle.id AS application_cycle_id, receipt.id AS offer_event_id,
+    marks = ",".join("?" for _ in cycle_ids)
+    cursor = conn.execute(f"""
+        SELECT cycle.id AS application_cycle_id, receipt.id AS offer_event_id, school.id AS school_id,
                receipt.school_name_snapshot, school.state, school.sector_key,
-               offer.offer_date, offer.offer_expiry_date,
-               signed.id AS signed_document_id, signed.uploaded_at AS signed_uploaded_at,
+               offer.offer_date, offer.offer_expiry_date, offer.course_start_date,
                coe.id AS coe_id, coe.coe_provider, coe.school_name, coe.coe_course,
                coe.coe_start_date, coe.coe_end_date, coe.file_path,
                document.id AS document_id, document.uploaded_at AS coe_uploaded_at
@@ -144,43 +150,48 @@ def historical_school_coe_rows(conn, student_id, *, today=None):
                AND offer.application_cycle_id=cycle.id AND offer.student_id=cycle.student_id
           JOIN schools school ON school.id=receipt.school_id AND school.id=offer.school_id
           JOIN coe_oshc coe ON coe.application_cycle_id=cycle.id AND coe.student_id=cycle.student_id
-          JOIN student_documents signed ON signed.id=(
-               SELECT max(d.id) FROM student_documents d
-                WHERE d.student_id=cycle.student_id AND d.file_path=offer.signed_offer_file_path
-                  AND d.document_type='SignedOffer' AND d.is_active=1
-                  AND d.document_status='active' AND d.voided_at IS NULL
-          )
           JOIN student_documents document ON document.id=(
                SELECT max(d.id) FROM student_documents d
                 WHERE d.student_id=cycle.student_id AND d.file_path=coe.file_path
-                  AND d.document_type IN ('COE','COE_CAAW') AND d.is_active=1
-                  AND d.document_status='active' AND d.voided_at IS NULL
+                  AND upper(d.document_type) IN ('COE','COE_CAAW')
           )
-         WHERE cycle.student_id=? AND cycle.status='active' AND cycle.cycle_type='initial'
+         WHERE cycle.id IN ({marks}) AND cycle.status='active' AND cycle.cycle_type='initial'
            AND cycle.education_stream='school_education'
-           AND lower(offer.offer_status) IN ('signed','signed_received')
+           AND lower(trim(offer.offer_status)) IN ('received','sent_to_parent','signed','signed_received','accepted','expired')
            AND upper(coe.document_kind) IN ('COE','COE_CAAW')
            AND lower(coalesce((SELECT state FROM offer_received_event_state_events
                 WHERE offer_received_event_id=receipt.id ORDER BY occurred_at DESC,id DESC LIMIT 1
                 ),'active'))='active'
            AND NOT EXISTS (SELECT 1 FROM cycle_final_acceptances WHERE application_cycle_id=cycle.id)
-           AND NOT EXISTS (SELECT 1 FROM student_offer_acceptances
-                            WHERE student_id=cycle.student_id AND offer_id<>offer.id)
-    """, (student_id,))
+           AND EXISTS (
+               SELECT 1 FROM student_documents d WHERE d.student_id=cycle.student_id
+                 AND (d.file_path=offer.offer_file_path OR d.file_path=offer.signed_offer_file_path)
+                 AND d.document_type IN ('Offer','SignedOffer','OfferAcceptance')
+                 AND d.is_active=1 AND d.document_status='active' AND d.voided_at IS NULL
+           )
+    """, tuple(cycle_ids))
     keys = [column[0] for column in cursor.description]
     candidates = []
     for values in cursor:
         row = dict(zip(keys, values))
-        issued = business_date_iso(row["offer_date"])
-        expiry = business_date_iso(row["offer_expiry_date"])
-        signed = business_date_iso(row["signed_uploaded_at"])
-        coe_uploaded = business_date_iso(row["coe_uploaded_at"])
-        if (all((issued, expiry, signed, coe_uploaded))
-                and issued <= signed <= coe_uploaded <= expiry < today.isoformat()
+        course_start = business_date_iso(row["course_start_date"])
+        if (row["coe_id"] in current
+                and (not course_start or course_start == business_date_iso(row["coe_start_date"]))
                 and not eligibility_reason(row, today)):
             candidates.append(row)
+    if unambiguous_only:
+        schools_by_coe = {}
+        for row in candidates:
+            schools_by_coe.setdefault(row["coe_id"], set()).add(row["school_id"])
+        return [row for row in candidates if len(schools_by_coe[row["coe_id"]]) == 1]
     return candidates
 
+
+def historical_school_coe_rows(conn, student_id, *, today=None):
+    cycle_ids = tuple(row[0] for row in conn.execute(
+        "SELECT id FROM application_cycles WHERE student_id=? AND status='active'", (student_id,)
+    ))
+    return school_coe_review_candidates(conn, cycle_ids, today=today)
 
 def confirm_historical_school_coe(conn, student_id, offer_event_id, coe_id, actor, stamp):
     """Record staff confirmation of existing evidence within the caller's transaction."""
@@ -189,7 +200,7 @@ def confirm_historical_school_coe(conn, student_id, offer_event_id, coe_id, acto
     matches = [row for row in historical_school_coe_rows(conn, student_id)
                if row["offer_event_id"] == offer_event_id and row["coe_id"] == coe_id]
     if len(matches) != 1:
-        raise ValueError("找不到相符且在 Offer 有效期内上传的已签 Offer 和主课 CoE。")
+        raise ValueError("找不到与学校及课程相符的当前 Offer 和有效主课 CoE，请刷新后核对。")
     row = matches[0]
     acceptance = select_final_acceptance(
         conn, row["application_cycle_id"], offer_event_id, selected_at=stamp,
@@ -202,8 +213,7 @@ def confirm_historical_school_coe(conn, student_id, offer_event_id, coe_id, acto
         VALUES (?,?,'historical_final_school_coe_confirmed','coe_oshc','coe_oshc',?,?,?,'success',?)
     """, (actor["id"], actor["username"], coe_id, student_id, json.dumps({
         "application_cycle_id": row["application_cycle_id"], "acceptance_id": acceptance.id,
-        "offer_event_id": offer_event_id, "signed_document_id": row["signed_document_id"],
-        "signed_uploaded_at": row["signed_uploaded_at"], "coe_document_id": row["document_id"],
+        "offer_event_id": offer_event_id, "coe_document_id": row["document_id"],
         "coe_uploaded_at": row["coe_uploaded_at"],
     }), stamp))
     return acceptance.id

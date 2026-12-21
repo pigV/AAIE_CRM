@@ -101,6 +101,41 @@ def held_case_cycles(connection, cycle_ids):
     return held
 
 
+def load_offer_followups(connection):
+    """Read the exact Offer records eligible for an expiry or missing-date reminder."""
+    rows = _rows(connection, """
+        SELECT offer.*,student.passport_first_name,student.passport_last_name,student.consultant_id
+          FROM offers offer JOIN students student ON student.student_id=offer.student_id
+          JOIN application_cycles cycle ON cycle.id=offer.application_cycle_id
+                                       AND cycle.student_id=offer.student_id AND cycle.status='active'
+         WHERE coalesce(student.deleted_at,'')=''
+           AND lower(coalesce(offer.offer_status,'')) NOT IN (
+              'accepted','offeraccepted','signed','signed_received','rejected','declined','not_proceeding',
+              'withdrawn','cancelled','canceled','void','voided','superseded','invalid_record','expired'
+           )
+           AND coalesce(offer.accepted_date,'')='' AND coalesce(offer.signed_offer_file_path,'')=''
+           AND NOT EXISTS (
+               SELECT 1 FROM offer_received_events event
+                 JOIN cycle_final_acceptances choice ON choice.offer_received_event_id=event.id
+                   AND choice.application_cycle_id=cycle.id AND choice.acceptance_status='active'
+                WHERE event.application_cycle_id=cycle.id AND event.legacy_offer_id=offer.id
+           )
+    """, ())
+    cycle_ids = tuple(dict.fromkeys(row["application_cycle_id"] for row in rows))
+    if not cycle_ids:
+        return []
+    from final_school_coe import school_coe_review_candidates
+    matches = school_coe_review_candidates(connection, cycle_ids, unambiguous_only=True)
+    events = {row["offer_event_id"] for row in matches}
+    suppressed = set()
+    if events:
+        marks = ",".join("?" for _ in events)
+        suppressed = {row[0] for row in connection.execute(
+            f"SELECT legacy_offer_id FROM offer_received_events WHERE id IN ({marks})", tuple(events),
+        )}
+    return [row for row in rows if row["id"] not in suppressed]
+
+
 def load_confirmed_cycle_stages(connection, projection, *, additional_cycle_ids=()):
     """Select exact-cycle stages shared by the dashboard and student profile."""
     transfer_columns = {row[1] for row in connection.execute("PRAGMA table_info(transfer_cases)")}
@@ -380,6 +415,7 @@ def load_dashboard_stages(connection, cycle_ids):
     offers = {}
     for row in _rows(connection, f"""
         SELECT event.id,event.application_cycle_id,legacy.offer_expiry_date,event.school_name_snapshot,
+               lower(trim(coalesce(legacy.offer_status,higher.status,''))) IN ('accepted','offeraccepted','offer_accepted') AS document_accepted,
                event.school_id,event.public_application_group_id,event.private_application_id,
                higher.application_id AS higher_application_id,
                (lower(coalesce((SELECT change.state FROM offer_received_event_state_events change
@@ -451,6 +487,8 @@ def load_dashboard_stages(connection, cycle_ids):
     from higher_education_workflow_adapter import visa_only_cycle_ids
     visa_only_cycles = visa_only_cycle_ids(connection, cycle_ids)
     visa_retries = load_retries(connection, cycle_ids)
+    from cycle_closure import available as cycle_closure_available
+    separate_closure = cycle_closure_available(connection)
     for row in _rows(connection, f"""
         SELECT visa.*,result.effective_result,result.source_event_id FROM visa_cases visa
           JOIN application_cycles cycle ON cycle.id=visa.application_cycle_id
@@ -460,6 +498,8 @@ def load_dashboard_stages(connection, cycle_ids):
          ORDER BY coalesce(visa.actual_lodgement_date,'') DESC,visa.id DESC
     """, cycle_ids):
         status = _visa_status(row,connection)
+        if separate_closure and status in {"granted", "refused"}:
+            status = "lodged"
         if (not status and row.get('application_cycle_id') in visa_only_cycles
                 and is_student_visa_case(row) and str(row.get('status') or '').strip().lower()=='ready to lodge'):
             status='preparing'
@@ -482,6 +522,15 @@ def load_dashboard_stages(connection, cycle_ids):
     received_progression_offers = _received_progression_offer_cycles(connection,cycle_ids,today)
     contract_decisions = stage_decisions(connection, "cycle_contract_requirement_confirmed", cycle_ids)
     pathway_returns = stage_decisions(connection, "progression_school_return_confirmed", cycle_ids)
+    from final_school_coe import school_coe_review_candidates
+    review_cycles = {
+        row["application_cycle_id"] for row in school_coe_review_candidates(
+            connection, tuple(cycle_id for cycle_id, fact in facts.items()
+                              if fact.coe_exists and not fact.final_acceptance_selected
+                              and fact.cycle_type == "initial" and fact.education_stream == "school_education"),
+            unambiguous_only=True,
+        )
+    }
     stages = {}
     for cycle_id, fact in facts.items():
         choice = acceptance.get(cycle_id)
@@ -496,12 +545,15 @@ def load_dashboard_stages(connection, cycle_ids):
             (choice["active"] and (not chosen_offer or chosen_offer["invalid"]))
         ))
         current_offers = [offer for offer in cycle_offers.values() if not offer["invalid"]]
+        document_accepted = any(offer["document_accepted"] for offer in current_offers)
         expiry_dates = {
             offer["id"]: business_date_iso(offer["offer_expiry_date"]) for offer in current_offers
         }
         expired_offers = [
             offer for offer in current_offers
-            if expiry_dates[offer["id"]] and expiry_dates[offer["id"]] < today
+            if not offer["document_accepted"]
+            and (not choice or not choice["active"] or offer["id"] != choice["offer_received_event_id"])
+            and expiry_dates[offer["id"]] and expiry_dates[offer["id"]] < today
         ]
         valid_offer = any(
             not offer["offer_expiry_date"] or (expiry_dates[offer["id"]] or "") >= today
@@ -588,7 +640,13 @@ def load_dashboard_stages(connection, cycle_ids):
             expired_detail = f"{'、'.join(expired_names)} Offer 已过期".strip()
             waiting_detail = f"等待 {'、'.join(waiting_names)} 回复" if waiting_names else "等待其他学校回复"
             resolved = (resolved[0], f"{expired_detail} · {waiting_detail}")
-        if not visa_only and (responses or expired_offers) and not waiting_for_school and not valid_offer and not accepted and not (
+        if document_accepted and not accepted and not offer_hold and not visas.get(cycle_id) and not visa_only:
+            # Document acceptance does not select a final school or complete its CoE review.
+            resolved = ("09_waiting_coe", "Offer 已接受")
+        pending_coe = cycle_id in review_cycles or fact.final_school_coe_issue == "待确认最终学校及 CoE"
+        if pending_coe and not visa_only and not offer_hold and not visas.get(cycle_id):
+            resolved = ("09_waiting_coe", "待确认最终学校及 CoE")
+        elif not visa_only and (responses or expired_offers) and not waiting_for_school and not valid_offer and not (accepted or document_accepted) and not (
             offer_hold or visas.get(cycle_id) in {"lodged", "granted", "refused", "withdrawn"}
         ):
             if responses and responses <= {"rejected", "withdrawn", "closed", "not_proceeding"}:

@@ -85,6 +85,8 @@ def _load_student_visa_facts(conn, ids, state):
     cursor = conn.execute(
         f"SELECT * FROM visa_cases WHERE application_cycle_id IN ({marks}) ORDER BY id DESC", ids
     )
+    from cycle_closure import available as cycle_closure_available
+    separate_closure = cycle_closure_available(conn)
     keys = tuple(column[0] for column in cursor.description)
     selected = {}
     for row in cursor:
@@ -122,8 +124,8 @@ def _load_student_visa_facts(conn, ids, state):
         rank = (date if lodged else "", case_id)
         if cycle_id not in selected or rank > selected[cycle_id]:
             selected[cycle_id] = rank
-            state[cycle_id]["visa_submitted"] = lodged
-            state[cycle_id]["visa_decision"] = decision
+            state[cycle_id]["visa_submitted"] = lodged or bool(separate_closure and decision)
+            state[cycle_id]["visa_decision"] = None if separate_closure else decision
 
 
 def load_workflow_facts(
@@ -501,7 +503,7 @@ def _load_workflow_facts(conn: sqlite3.Connection, ids: tuple[int, ...]) -> dict
     if conn.execute(
         "SELECT 1 FROM sqlite_master WHERE name='final_school_coe_confirmations' AND type='table'"
     ).fetchone():
-        from final_school_coe import current_school_coe_rows
+        from final_school_coe import current_school_coe_rows, evidence_snapshot
 
         school_cycles = tuple(
             int(row[0]) for row in conn.execute(
@@ -519,8 +521,11 @@ def _load_workflow_facts(conn: sqlite3.Connection, ids: tuple[int, ...]) -> dict
                 )
         for record in current_school_coe_rows(conn, school_cycles):
             values = state[record["application_cycle_id"]]
-            values["final_school_coe_confirmed"] = True
-            values["final_school_coe_issue"] = None
+            if record["evidence_snapshot"] == evidence_snapshot(record):
+                values["final_school_coe_confirmed"] = True
+                values["final_school_coe_issue"] = None
+            elif not values["final_school_coe_confirmed"]:
+                values["final_school_coe_issue"] = "待确认最终学校及 CoE"
 
     _load_higher_education_facts(conn, ids, state)
     _load_student_visa_facts(conn, ids, state)

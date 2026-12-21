@@ -458,6 +458,7 @@ def confirm_letter(conn, case_id, extraction_id, *, values, actor_user_id, occur
                     current_result = record_manual_result(
                         conn, case_id, label, actor_user_id=actor_user_id,
                         occurred_at=occurred_at, reason="工作人员确认有效拒签信",
+                        reconcile_cycle=False,
                     )
             elif proposed.get('document_kind') == kind and proposed.get('decision_type') == kind:
                 from visa_result_status import record_auto_result
@@ -547,6 +548,9 @@ def confirm_letter(conn, case_id, extraction_id, *, values, actor_user_id, occur
                     record_manual_result(conn,case_id,'Granted',actor_user_id=actor_user_id,
                         occurred_at=occurred_at,reason='工作人员核对并确认官方下签信及日期')
         _audit(conn, case_id, document['id'], 'letter_confirmed', json.loads(extraction['proposed_json']), effective, actor_user_id, occurred_at)
+        if project_decision:
+            from cycle_closure import reconcile_visa_cycle
+            reconcile_visa_cycle(conn, _case(conn, case_id).get("application_cycle_id"), actor_user_id, occurred_at)
     return result
 
 

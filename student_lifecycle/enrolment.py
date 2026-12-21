@@ -556,6 +556,14 @@ def get_student_enrolment_context(
     }
 
 
+def _close_local_admission(connection, cycle_id, reason, stamp, actor_id):
+    from cycle_closure import available, record_closure
+    if available(connection):
+        record_closure(connection, cycle_id, "admission_completed", "local_admission", actor_id, stamp, note=reason)
+    else:
+        close_cycle(connection, cycle_id, "completed", stamp, actor_id)
+
+
 class SchoolEnrolmentService:
     def __init__(self, database_path: str | Path, *, clock: Callable[[], str] = _now):
         self.database_path = Path(database_path).resolve()
@@ -648,7 +656,7 @@ class SchoolEnrolmentService:
                             occurred_at=occurred_at,
                             new_value={"local_admission": True, "application_outcome": "completed"},
                         )
-                        close_cycle(connection, cycle_id, "completed", occurred_at, actor_user_id)
+                        _close_local_admission(connection, cycle_id, clean_reason, occurred_at, actor_user_id)
                         connection.commit()
                         return EnrolmentResult(enrolment_id, student_id, "current", "active")
                     if len(relationships) != 1 or (
@@ -710,7 +718,7 @@ class SchoolEnrolmentService:
                     new_value={"role": role, "start_date": start_date,
                                "local_admission": True, "application_outcome": "completed"},
                 )
-                close_cycle(connection, cycle_id, "completed", occurred_at, actor_user_id)
+                _close_local_admission(connection, cycle_id, clean_reason, occurred_at, actor_user_id)
                 connection.commit()
                 return EnrolmentResult(enrolment_id, student_id, role, "active")
         except sqlite3.IntegrityError as error:
