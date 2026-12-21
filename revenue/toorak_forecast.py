@@ -26,6 +26,7 @@ class ToorakForecast:
         self.simulation = simulation
 
     def preview(self, case_uid, component_uid, confirm_other=False):
+        from revenue.school_commission_ownership import school_commission_claim_block
         case = self.repository.require_by_uid("revenue_commercial_cases", case_uid)
         component = self.repository.require_by_uid("revenue_enrolment_components", component_uid)
         cycle = self.facts.cycle(case["application_cycle_id"])
@@ -36,8 +37,7 @@ class ToorakForecast:
         ).fetchone() or cycle.student_id != case["student_id"]:
             raise ValueError("学生业务档案已失效。")
         if (component["commercial_case_id"] != case["id"] or component["component_kind"] != "school"
-                or component["status"] != "active" or not component["final_acceptance_id"]
-                or cycle.cycle_type == "transfer"):
+                or component["status"] != "active" or not component["final_acceptance_id"]):
             raise ValueError("请选择本档案的有效新生学校入学项目。")
         acceptance = self.facts.final_acceptance(component["final_acceptance_id"])
         if (acceptance.application_cycle_id != cycle.id or acceptance.student_id != cycle.student_id
@@ -47,6 +47,9 @@ class ToorakForecast:
         if (offer.application_cycle_id != cycle.id or offer.student_id != cycle.student_id
                 or (offer.school_id is not None and offer.school_id != acceptance.school_id)):
             raise ValueError("录取来源与学生入学确认不一致。")
+        block = school_commission_claim_block(self.connection, cycle.id, cycle.student_id)
+        if block:
+            raise ValueError(block)
         contracts = SchoolCommissionContracts(self.service,self.actor,"Admin",formal=self.formal,
                                               school_id=self.school_id,entity_id=self.entity_id,simulation=self.simulation)
         if self.formal and self.school_id is not None and self.entity_id is not None:

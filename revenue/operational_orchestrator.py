@@ -15,6 +15,7 @@ from revenue.client_payments import ClientPaymentService
 from revenue.operational_facts import RevenueOperationalFacts
 from revenue.repository import RevenueRepository, new_uid
 from revenue.services import RevenueService
+from revenue.school_commission_ownership import REVIEW_MESSAGE, REVIEW_REQUIRED, school_commission_round
 
 from revenue.visa_fee_policy import (
     SignedVisaPackageRequired, fully_executed_contracts, resolve_visa_fee, visa_fee_facts, visa_fee_description,
@@ -422,6 +423,10 @@ class RevenueOperationalOrchestrator:
 
     def final_acceptance_selected(self, acceptance_id: int):
         self._require_admin()
+        with self.repository.fee_write_transaction():
+            return self._final_acceptance_selected(acceptance_id)
+
+    def _final_acceptance_selected(self, acceptance_id: int):
         fact = self.facts.final_acceptance(acceptance_id)
         if fact.acceptance_status != "active":
             raise ValueError("final acceptance is not active")
@@ -441,6 +446,15 @@ class RevenueOperationalOrchestrator:
                 self.actor_user_id, f"revenue-component:acceptance:{fact.id}",
                 final_acceptance_id=fact.id,
             )
+        prior = self._existing_school_projection(component)
+        if prior:
+            return {**event, "component": component, **prior}
+
+        transfer = self._school_projection_is_transfer(fact.application_cycle_id, fact.student_id, component)
+        if transfer is None:
+            return {**event, "component": component, "commission_status": "NEEDS_ATTENTION",
+                    "reason": REVIEW_REQUIRED}
+
         from revenue.student_intake_tuition import link_offer_tuition
 
         link_offer_tuition(self.connection, fact.id, self.actor_user_id)
@@ -465,23 +479,7 @@ class RevenueOperationalOrchestrator:
                 "commission_status": "NEEDS_ATTENTION",
                 "reason": "missing_commission_rule",
             }
-        prior = self.connection.execute(
-            "SELECT * FROM revenue_commission_lines WHERE enrolment_component_id=?",
-            (component["id"],),
-        ).fetchone()
-        cycle = self.facts.cycle(fact.application_cycle_id)
-        if prior:
-            line = {
-                **dict(prior),
-                "instalments": [dict(row) for row in self.connection.execute(
-                    """SELECT * FROM revenue_commission_instalments
-                        WHERE commission_line_id=? ORDER BY instalment_no""",
-                    (prior["id"],),
-                ).fetchall()],
-            }
-            if cycle.cycle_type == "transfer":
-                line["reason_code"] = "onshore_transfer"
-        elif cycle.cycle_type == "transfer":
+        if transfer:
             line = self.service.calculate_zero_commission(
                 case["uid"], component["uid"], entity["uid"], rule["uid"],
                 "onshore_transfer", self.actor_user_id, "Admin",
@@ -508,7 +506,7 @@ class RevenueOperationalOrchestrator:
                 self.actor_user_id, "Admin",
                 f"revenue-commission:acceptance:{fact.id}",
             )
-        if cycle.cycle_type == "transfer":
+        if transfer:
             return {
                 **event, "component": component,
                 "commission_status": "PROJECTED_ZERO", "reason": "onshore_transfer",
@@ -519,6 +517,38 @@ class RevenueOperationalOrchestrator:
             "commission_status": "PROJECTED", "reason": None,
             "commission_line": line,
         }
+
+    def _school_projection_is_transfer(self, cycle_id, student_id, component):
+        kind = school_commission_round(self.connection, cycle_id, student_id)
+        if kind is None:
+            self.open_exception(REVIEW_REQUIRED, "enrolment_component", component["uid"], REVIEW_MESSAGE)
+            return None
+        return kind == "transfer"
+
+    def _existing_school_projection(self, component):
+        prior = self.connection.execute(
+            """SELECT l.*, EXISTS(
+                 SELECT 1 FROM revenue_audit_events a
+                  WHERE a.aggregate_uid=l.uid AND a.action='zero_commission_calculated'
+               ) AS zero_marker
+               FROM revenue_commission_lines l WHERE l.enrolment_component_id=?
+               ORDER BY l.id LIMIT 1""",
+            (component["id"],),
+        ).fetchone()
+        if not prior:
+            return None
+        line = dict(prior)
+        projected_zero = bool(line.pop("zero_marker"))
+        line["instalments"] = [
+            dict(row) for row in self.connection.execute(
+                """SELECT * FROM revenue_commission_instalments
+                    WHERE commission_line_id=? ORDER BY instalment_no""", (line["id"],)
+            )
+        ]
+        if projected_zero:
+            line["reason_code"] = "onshore_transfer"
+            return {"commission_status": "PROJECTED_ZERO", "reason": "onshore_transfer", "commission_line": line}
+        return {"commission_status": "PROJECTED", "reason": None, "commission_line": line}
 
     def coe_changed(self, coe_id: int):
         self._require_admin()
@@ -643,6 +673,10 @@ class RevenueOperationalOrchestrator:
         self, component_uid: str, school_id: int, authoritative_key: str,
     ):
         self._require_admin()
+        with self.repository.fee_write_transaction():
+            return self._project_school_component(component_uid, school_id, authoritative_key)
+
+    def _project_school_component(self, component_uid, school_id, authoritative_key):
         component = self.repository.require_by_uid(
             "revenue_enrolment_components", component_uid
         )
@@ -650,9 +684,21 @@ class RevenueOperationalOrchestrator:
             "SELECT * FROM revenue_commercial_cases WHERE id=?",
             (component["commercial_case_id"],),
         ).fetchone()
+        prior = self._existing_school_projection(component)
+        if prior:
+            return prior
+        transfer = self._school_projection_is_transfer(case["application_cycle_id"], case["student_id"], component)
+        if transfer is None:
+            return {"commission_status": "NEEDS_ATTENTION", "reason": REVIEW_REQUIRED}
         entity, rule = self._school_entity_and_rule(school_id)
         if not entity or not rule:
             return {"commission_status": "NEEDS_ATTENTION", "reason": "missing_commission_rule"}
+        if transfer:
+            line = self.service.calculate_zero_commission(
+                case["uid"], component_uid, entity["uid"], rule["uid"], "onshore_transfer",
+                self.actor_user_id, "Admin", f"revenue-zero-component-commission:{authoritative_key}",
+            )
+            return {"commission_status": "PROJECTED_ZERO", "reason": "onshore_transfer", "commission_line": line}
         tuition = self.connection.execute(
             """SELECT 1 FROM revenue_tuition_facts
                 WHERE enrolment_component_id=? AND status='active' LIMIT 1""",
@@ -660,18 +706,10 @@ class RevenueOperationalOrchestrator:
         ).fetchone()
         if not tuition:
             return {"commission_status": "NEEDS_ATTENTION", "reason": "missing_structured_tuition"}
-        prior = self.connection.execute(
-            "SELECT * FROM revenue_commission_lines WHERE enrolment_component_id=?",
-            (component["id"],),
-        ).fetchone()
-        if prior:
-            line = dict(prior)
-        else:
-            line = self.service.calculate_commission(
-                case["uid"], component_uid, entity["uid"], rule["uid"],
-                self.actor_user_id, "Admin",
-                f"revenue-component-commission:{authoritative_key}",
-            )
+        line = self.service.calculate_commission(
+            case["uid"], component_uid, entity["uid"], rule["uid"],
+            self.actor_user_id, "Admin", f"revenue-component-commission:{authoritative_key}",
+        )
         return {"commission_status": "PROJECTED", "commission_line": line}
 
     def project_higher_education_commission(

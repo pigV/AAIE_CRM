@@ -123,6 +123,10 @@ def confirm_school_coe(conn, student_id, acceptance_id, coe_id, actor_id, stamp)
         WHERE evidence_snapshot<>excluded.evidence_snapshot
     """, (acceptance_id, coe_id, evidence_snapshot(row), actor_id, stamp))
 
+    from revenue.operational_integration import process_revenue_final_acceptance
+
+    process_revenue_final_acceptance(conn, acceptance_id, actor_id, stamp)
+
 
 def school_coe_review_candidates(conn, cycle_ids, *, today=None, unambiguous_only=False):
     """Find current main-course CoEs and exact-cycle Offers for explicit staff review."""

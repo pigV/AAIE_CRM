@@ -547,17 +547,17 @@ class InstitutionCommissionDraft:
                 if state in getattr(self.pilot, "education_authorities", ()) and sector != "private":
                     reason = ("请补齐学校公私立分类。" if not sector
                               else "该公校的佣金由所在州／领地教育局结算。")
-                    return [{**row, "assignment_reason": reason} for row in rows]
-            return rows
+                    rows = [{**row, "assignment_reason": reason} for row in rows]
+            return self._school_commission_candidates(rows)
         if kind == "authority":
             assignment = school_commission_assignment(self.db)
             school_ids = [school for school, (sector, state) in assignment.items()
                           if state == target_id and sector != "private"]
-            return [
+            return self._school_commission_candidates([
                 {**row, "assignment_reason": "请补齐学校公私立分类。"}
                 if not assignment[row["school_id"]][0] else row
                 for row in model.school_claim_components(None, authority_school_ids=school_ids, historical=historical)
-            ]
+            ])
         rows = self.db.execute(
             """SELECT a.id AS application_id,a.course_name,a.course_type,a.submission_channel,
                       x.student_id,c.id AS case_id,c.uid AS case_uid,
@@ -576,6 +576,15 @@ class InstitutionCommissionDraft:
             (target_id,),
         )
         return [{**dict(row), "student_name": model._student_display_name(row["student_id"])} for row in rows]
+
+    def _school_commission_candidates(self, rows):
+        from revenue.school_commission_ownership import school_commission_claim_block
+
+        for row in rows:
+            reason = school_commission_claim_block(self.db, row["application_cycle_id"], row["student_id"])
+            if reason:
+                row["assignment_reason"] = reason
+        return rows
 
     def _drafts_for_target(self, *, all_targets=False):
         rows = self.db.execute(

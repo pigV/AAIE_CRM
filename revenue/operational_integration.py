@@ -71,9 +71,19 @@ def process_revenue_offer_received(
 
 
 def process_revenue_final_acceptance(
-    connection, acceptance_id: int, actor_user_id: int, occurred_at: str
+    connection, acceptance_id: int, actor_user_id: int, occurred_at: str,
+    *, require_existing_case: bool = False,
 ):
     if not _active_after_cutover(connection, occurred_at):
+        return None
+    if require_existing_case and not connection.execute(
+        """SELECT 1 FROM cycle_final_acceptances AS acceptance
+             JOIN revenue_commercial_cases AS commercial
+               ON commercial.application_cycle_id=acceptance.application_cycle_id
+              AND commercial.student_id=acceptance.student_id
+            WHERE acceptance.id=?""", (acceptance_id,),
+    ).fetchone():
+        # The Transfer source workflow owns creation of its Revenue case.
         return None
     return RevenueOperationalOrchestrator(
         connection, actor_user_id, _actor_role(connection, actor_user_id),

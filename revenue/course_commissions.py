@@ -13,12 +13,13 @@ def language_components(workflow):
     if not available(workflow.db) or workflow.target[0] not in {'school','authority'}:
         return []
     from revenue.read_models import RevenueReadModels
+    from revenue.school_commission_ownership import school_commission_claim_block
     model=RevenueReadModels(workflow.db)
     authority='authority_state' in {r[1] for r in workflow.db.execute('PRAGMA table_info(revenue_school_courses)')}
     label="COALESCE(s.school_name,sc.authority_state||' 教育局（公立语言）')" if authority else 's.school_name'
     state='sc.authority_state' if authority else 'NULL'
     rows=workflow.db.execute(f'''SELECT sc.id AS course_id,sc.uid AS course_uid,sc.school_id,{label} AS school_name,{state} AS authority_state,
-        sc.course_name AS course,c.student_id,c.id AS case_id,c.uid AS case_uid,
+        sc.course_name AS course,c.student_id,c.application_cycle_id,c.id AS case_id,c.uid AS case_uid,
         ec.id AS component_id,ec.uid AS component_uid,'language' AS course_kind
         FROM revenue_school_courses sc JOIN revenue_commercial_cases c ON c.id=sc.commercial_case_id
         JOIN revenue_enrolment_components ec ON ec.id=sc.enrolment_component_id AND ec.commercial_case_id=c.id
@@ -39,6 +40,9 @@ def language_components(workflow):
             continue
         if not sector:
             data['assignment_reason']='请补齐语言学校公私立分类。'
+        block=school_commission_claim_block(workflow.db,row['application_cycle_id'],row['student_id'])
+        if block:
+            data['assignment_reason']=block
         data['student_name']=model._student_display_name(row['student_id'])
         result.append(data)
     return result

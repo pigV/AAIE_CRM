@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 
 from revenue.ai import ContractSuggestion, ManualContractSuggestionProvider
@@ -13,6 +14,13 @@ class RevenueOperationalCommissionProjectionTests(RevenueDatabaseFixture, unitte
     def setUp(self):
         super().setUp()
         with self.connect() as connection:
+            connection.executescript("""
+                ALTER TABLE application_cycles ADD COLUMN sequence_no INTEGER DEFAULT 1;
+                ALTER TABLE application_cycles ADD COLUMN parent_form_token TEXT;
+                ALTER TABLE students ADD COLUMN source_token TEXT DEFAULT 'manual';
+                ALTER TABLE students ADD COLUMN form_data_json TEXT DEFAULT '{"manual_application_intent":"initial"}';
+                CREATE TABLE parent_form_tokens(token TEXT, student_id TEXT, intake_type TEXT);
+            """)
             for table, definitions in (
                 ("offer_received_events", ("student_id TEXT", "source_kind TEXT", "school_id INTEGER", "school_name_snapshot TEXT", "received_at TEXT")),
                 ("cycle_final_acceptances", ("student_id TEXT", "school_id INTEGER", "school_name_snapshot TEXT", "acceptance_status TEXT", "updated_at TEXT")),
@@ -75,6 +83,70 @@ class RevenueOperationalCommissionProjectionTests(RevenueDatabaseFixture, unitte
             self.assertEqual("PROJECTED_ZERO", result["commission_status"])
             self.assertEqual("onshore_transfer", result["reason"])
             self.assertEqual(0, result["commission_line"]["gross_cents"])
+
+    def test_legacy_first_round_transfer_uses_existing_zero_projection_idempotently(self):
+        with self.connect() as connection:
+            self._seed_authorities(connection)
+            self._setup_school_rule(connection)
+            connection.execute('UPDATE students SET form_data_json=?', (json.dumps({"manual_application_intent": "transfer"}),))
+            service = RevenueOperationalOrchestrator(connection, 1, "Admin")
+
+            first = service.final_acceptance_selected(201)
+            second = service.final_acceptance_selected(201)
+            alternate = service.project_component_commission(first["component"]["uid"], 10, "test-replay")
+
+            self.assertEqual(first, second)
+            self.assertEqual(first["commission_line"], alternate["commission_line"])
+            self.assertEqual("PROJECTED_ZERO", first["commission_status"])
+            self.assertEqual(0, first["commission_line"]["gross_cents"])
+            self.assertEqual("initial", connection.execute("SELECT cycle_type FROM application_cycles").fetchone()[0])
+            self.assertEqual(1, connection.execute("SELECT count(*) FROM revenue_commission_lines").fetchone()[0])
+
+    def test_unproven_and_conflicting_rounds_hold_both_projection_paths(self):
+        for scenario in ("later", "conflict", "wrong_owner", "missing"):
+            with self.subTest(scenario=scenario), self.connect() as connection:
+                connection.execute("SAVEPOINT case_fixture")
+                self._seed_authorities(connection)
+                self._setup_school_rule(connection)
+                connection.execute('UPDATE students SET form_data_json=?', (json.dumps({"manual_application_intent": "transfer"}),))
+                if scenario == "later":
+                    connection.execute("UPDATE application_cycles SET sequence_no=2")
+                elif scenario in ("conflict", "wrong_owner"):
+                    connection.execute("UPDATE application_cycles SET parent_form_token='example'")
+                    connection.execute("INSERT INTO parent_form_tokens VALUES('example',?,'ordinary_new_application')",
+                                       ("S-REVENUE" if scenario == "conflict" else "OTHER",))
+                else:
+                    connection.execute("UPDATE students SET form_data_json='{}'")
+                service = RevenueOperationalOrchestrator(connection, 1, "Admin")
+                result = service.final_acceptance_selected(201)
+                self.assertEqual("school_commission_round_review_required", result["reason"])
+                component = result["component"]
+                service.tuition_confirmed(component["uid"], "2027", "tuition", 1_000_000, "official", "offer:200")
+                alternate = service.project_component_commission(component["uid"], 10, scenario)
+                self.assertEqual(result["reason"], alternate["reason"])
+                self.assertEqual(0, connection.execute("SELECT count(*) FROM revenue_commission_lines").fetchone()[0])
+                self.assertEqual([("school_commission_round_review_required", "open")],
+                    [tuple(row) for row in connection.execute("SELECT exception_code,status FROM revenue_exceptions")])
+                connection.execute("ROLLBACK TO case_fixture")
+                connection.execute("RELEASE case_fixture")
+
+    def test_existing_nonzero_commission_is_not_relabeled_or_recalculated(self):
+        with self.connect() as connection:
+            self._seed_authorities(connection)
+            self._setup_school_rule(connection)
+            service = RevenueOperationalOrchestrator(connection, 1, "Admin")
+            component = service.final_acceptance_selected(201)["component"]
+            service.tuition_confirmed(component["uid"], "2027", "tuition", 1_000_000, "official", "offer:200")
+            original = service.final_acceptance_selected(201)
+            line = original["commission_line"]
+            self.assertEqual(110_000, line["gross_cents"])
+
+            connection.execute('UPDATE students SET form_data_json=?', (json.dumps({"manual_application_intent": "transfer"}),))
+            replay = service.final_acceptance_selected(201)
+
+            self.assertEqual("PROJECTED", replay["commission_status"])
+            self.assertEqual(line, replay["commission_line"])
+            self.assertEqual(1, connection.execute("SELECT count(*) FROM revenue_commission_lines").fetchone()[0])
 
     def test_coe_links_context_but_never_confirms_commencement(self):
         with self.connect() as connection:

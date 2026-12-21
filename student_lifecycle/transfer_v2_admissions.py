@@ -585,6 +585,12 @@ class TransferV2AdmissionsService:
                 (int(branch_id), int(acceptance.id)),
             )
             self._sync_legacy_offer_status(connection,offer_event_id,"accepted")
+
+            from revenue.operational_integration import process_revenue_final_acceptance
+
+            process_revenue_final_acceptance(
+                connection, acceptance.id, actor_user_id, timestamp, require_existing_case=True,
+            )
             self._append_branch_state_if_forward(
                 connection,
                 cycle_id=cycle_id,
@@ -715,6 +721,11 @@ class TransferV2AdmissionsService:
             connection.execute(
                 "UPDATE cycle_final_acceptances SET transfer_branch_id=? WHERE id=?",
                 (int(new_branch_id), int(changed.id)),
+            )
+            from revenue.operational_integration import process_revenue_final_acceptance
+
+            process_revenue_final_acceptance(
+                connection, changed.id, actor_user_id, timestamp, require_existing_case=True,
             )
             if new_cycle:
                 self._sync_legacy_offer_status(

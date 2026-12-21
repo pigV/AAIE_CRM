@@ -178,6 +178,7 @@ EXCEPTION_CODE_LABELS = {
     "missing_commission_rule": "缺少佣金规则",
     "missing_tuition": "缺少结构化学费",
     "missing_structured_tuition": "缺少结构化学费",
+    "school_commission_round_review_required": "学校佣金申请轮次待人工确认",
     "payment_method_ambiguity": "支付方式待确认",
 }
 
@@ -2353,7 +2354,7 @@ class RevenueReadModels:
             ))"""
         rows = self.connection.execute(
             f"""SELECT ec.id AS component_id, ec.uid AS component_uid, c.id AS case_id,
-                       c.uid AS case_uid, c.student_id{school_fields}
+                       c.uid AS case_uid, c.student_id, c.application_cycle_id{school_fields}
                  FROM revenue_enrolment_components ec
                  JOIN revenue_commercial_cases c ON c.id=ec.commercial_case_id
                  JOIN cycle_final_acceptances a ON a.id=ec.final_acceptance_id
