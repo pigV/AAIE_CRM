@@ -19,15 +19,19 @@ def create_applicant(conn, *, name, email, actor_id, stamp):
     with transaction(conn):
         return conn.execute('INSERT INTO visa_applicants(name,email,created_by,created_at) VALUES(?,?,?,?)',(name,str(email or '').strip(),actor_id,stamp)).lastrowid
 
-def create_case(conn, *, applicant_id, subclass, actor_id, stamp):
+def create_case(conn, *, applicant_id, subclass, actor_id, stamp, application_type=None):
     subclass = str(subclass)
     if subclass not in {'500','590','485','600'}:
         raise ValueError('Select Visa subclass 500, 590, 600 or 485.')
+    if application_type not in (None, 'New Application', 'Renewal Application'):
+        raise ValueError('Select a supported Visa application type.')
     applicant=conn.execute('SELECT * FROM visa_applicants WHERE id=?',(applicant_id,)).fetchone()
     if not applicant: raise ValueError('Visa Applicant does not exist.')
     with transaction(conn):
         case_id = conn.execute('''INSERT INTO visa_cases(applicant_id,student_id,visa_case_name,visa_type,visa_subclass,case_type,applicant_name,main_applicant,case_owner,created_at,updated_at)
             VALUES(?,NULL,?,?,?,?,?,?,?,?,?)''',(applicant_id,f"{applicant['name']} — Visa {subclass}",subclass,subclass,{'590':'Guardian Visa', '600':'Visitor Visa'}.get(subclass, 'Student Visa'),applicant['name'],applicant['name'],str(actor_id),stamp,stamp)).lastrowid
+        if application_type is not None:
+            conn.execute('UPDATE visa_cases SET application_type=? WHERE id=?',(application_type,case_id))
         from revenue.independent_visa_fees import ensure_fee
         ensure_fee(conn, case_id, actor_id, stamp)
         return case_id

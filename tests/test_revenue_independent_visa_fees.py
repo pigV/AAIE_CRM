@@ -43,8 +43,10 @@ class IndependentVisaFeesTests(RevenueDatabaseFixture, unittest.TestCase):
             ALTER TABLE visa_cases ADD COLUMN application_type TEXT;
             ALTER TABLE visa_cases ADD COLUMN status TEXT DEFAULT 'Draft';
             CREATE TABLE revenue_fee_item_visa_links(fee_item_id INTEGER,visa_case_id INTEGER);
+            CREATE TABLE visa_case_related_cases(visa_case_id INTEGER,related_visa_case_id INTEGER);
         """)
         self.db.executescript((MIGRATIONS / '20261215_072_independent_visa_fees.sql').read_text())
+        self.db.executescript((MIGRATIONS / '20261221_075_independent_visa_historical_collections.sql').read_text())
         FeeRuleAuthorityService(self.repo).initialize_2026(
             actor_user_id=1, actor_role='Admin', idempotency_key='initialize-visa-rule-test',
         )
@@ -55,9 +57,10 @@ class IndependentVisaFeesTests(RevenueDatabaseFixture, unittest.TestCase):
             status='active',cutover_at=excluded.cutover_at""", (self.stamp,))
         self.db.commit()
 
-    def case(self, subclass):
+    def case(self, subclass, application_type=None):
         applicant = create_applicant(self.db, name='Fixture Visa Applicant', email='', actor_id=1, stamp=self.stamp)
-        return create_case(self.db, applicant_id=applicant, subclass=subclass, actor_id=1, stamp=self.stamp)
+        return create_case(self.db, applicant_id=applicant, subclass=subclass, actor_id=1, stamp=self.stamp,
+                           application_type=application_type)
 
     def test_existing_granted_and_renewal_backfill_new_cases_and_unknown_pricing(self):
         granted, renewal, unknown, archived = (self.case(kind) for kind in ('590','500','485','590'))
@@ -137,3 +140,56 @@ class IndependentVisaFeesTests(RevenueDatabaseFixture, unittest.TestCase):
             self.assertTrue(model.visibility.is_student_visible(sid))
             self.assertEqual(state == 'restored', bool(page['rows']))
             self.assertEqual(state == 'restored', page['student_detail']['state']=='found')
+
+    def test_historical_transfer_preserves_original_amount_and_settles_related_fees_once(self):
+        from revenue.approved_independent_visa_history import correct_fee, record_historical_transfer
+        from revenue.independent_visa_views import render
+
+        self.activate()
+        student = self.case('500', 'Renewal Application')
+        guardian = self.case('590', 'Renewal Application')
+        for case_id in (student, guardian):
+            correct_fee(self.repo, actor=1, case_id=case_id, expected_cents=90000, new_cents=70000,
+                        reason='Approved renewal discount', idempotency_key=f'correct-{case_id}')
+        proof = RevenueService(self.repo).register_document(
+            'client_payment_evidence', 'proof.jpg', 'a'*64, 'image/jpeg', 100, 'upload', 1, 'historical-proof',
+        )
+        transfer = dict(actor=1, primary_case_id=student, allocations={student: 70000, guardian: 70000},
+                        total_cents=430000, received_date='2024-08-21', reference='osko-fixture',
+                        document_uid=proof['uid'], idempotency_key='historical-transfer')
+        with self.assertRaisesRegex(ValueError, '关联'):
+            record_historical_transfer(self.repo, **transfer)
+        self.assertEqual(0, self.db.execute('SELECT COUNT(*) FROM revenue_payments').fetchone()[0])
+        self.db.execute('INSERT INTO visa_case_related_cases VALUES(?,?)', (guardian, student))
+        self.db.commit()
+        result = record_historical_transfer(self.repo, **transfer)
+        self.assertEqual(result, record_historical_transfer(self.repo, **transfer))
+        self.assertEqual((430000, 140000, 290000), tuple(result[key] for key in
+                         ('total_cents', 'allocated_cents', 'unallocated_cents')))
+        with self.assertRaisesRegex(ValueError, '已登记'):
+            record_historical_transfer(self.repo, **dict(transfer, idempotency_key='other-transfer'))
+        self.assertEqual(1, self.db.execute('SELECT COUNT(*) FROM revenue_payments').fetchone()[0])
+        self.assertEqual([90000, 90000], [row[0] for row in self.db.execute(
+            'SELECT net_cents FROM revenue_independent_visa_fees ORDER BY id')])
+        rows = fee_rows(self.db)
+        for row in rows:
+            self.assertEqual((70000, 70000, 0), tuple(row[key] for key in
+                             ('net_cents', 'received_cents', 'outstanding_base_cents')))
+            self.assertEqual(70000, row['payments'][0]['amount_cents'])
+            self.assertEqual(430000, row['payments'][0]['original_transfer_cents'])
+            self.assertEqual(proof['uid'], row['payments'][0]['document_uid'])
+        self.assertEqual({'500 学生签证续签服务费','590 陪读签证续签服务费'}, {row['label'] for row in rows})
+        html = render(rows, [], 'csrf', 'token', can_record=True)
+        self.assertEqual(2, html.count('已收齐'))
+        self.assertEqual(2, html.count('整笔未分配 AUD $2,900.00'))
+        self.assertEqual(2, html.count('原始转账 AUD $4,300.00'))
+        self.assertNotIn('添加收款记录', html)
+        with self.assertRaisesRegex(ValueError, '不能超过'):
+            IndependentVisaPayments(self.repo).record_client_payment(
+                fee_item_uid=rows[0]['uid'], payment_method_code='au_personal_account', actual_currency_code='AUD',
+                actual_amount_cents=1, allocated_base_cents=1, received_date='2026-12-15', external_reference=None,
+                evidence_document_uid=proof['uid'], actor_user_id=1, actor_role='Admin', actor_has_revenue_access=False,
+                idempotency_key='over-collected')
+        with self.assertRaisesRegex(ValueError, '已收金额'):
+            correct_fee(self.repo, actor=1, case_id=student, expected_cents=70000, new_cents=69999,
+                        reason='Invalid adjustment below amount received', idempotency_key='invalid-reduction')

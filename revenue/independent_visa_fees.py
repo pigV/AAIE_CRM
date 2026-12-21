@@ -117,13 +117,12 @@ def fee_rows(connection, *, ids=None):
         return []
     scope = ' AND v.id IN (' + ','.join('?' for _ in ids) + ')' if ids else ''
     rows = connection.execute("""SELECT v.id AS case_id,v.updated_at,v.visa_subclass,v.visa_type,v.status,v.archived_at,
-        a.name,f.uid,f.net_cents,
+        a.name,f.uid,b.net_cents,
         json_extract(f.rule_json,'$.milestone_code') AS milestone_code,
-        COALESCE((SELECT SUM(l.allocated_base_cents) FROM revenue_independent_visa_allocations l
-                  JOIN revenue_payments p ON p.id=l.payment_id AND p.status='confirmed'
-                  WHERE l.fee_id=f.id),0) AS received_cents
+        COALESCE(b.received_cents,0) AS received_cents
         FROM visa_cases v JOIN visa_applicants a ON a.id=v.applicant_id
         LEFT JOIN revenue_independent_visa_fees f ON f.visa_case_id=v.id AND f.applicant_id=a.id
+        LEFT JOIN revenue_independent_visa_fee_balances b ON b.fee_id=f.id
         WHERE v.student_id IS NULL AND v.application_cycle_id IS NULL AND (v.archived_at IS NULL OR f.id IS NOT NULL)
         """ + scope + " ORDER BY v.id DESC", ids or ()).fetchall()
     result = []
@@ -145,6 +144,16 @@ def fee_rows(connection, *, ids=None):
             JOIN revenue_payments p ON p.id=l.payment_id AND p.status='confirmed'
             LEFT JOIN revenue_documents d ON d.id=p.evidence_document_id
             WHERE f.uid=? ORDER BY p.received_date DESC,p.id DESC""", (row['uid'],))]
+        row['payments'].extend(dict(payment) for payment in connection.execute("""
+            SELECT p.received_date,h.allocated_base_cents AS amount_cents,p.currency_code,
+                   d.uid AS document_uid,p.amount_cents AS original_transfer_cents,
+                   p.amount_cents-p.allocated_cents AS unallocated_transfer_cents
+            FROM revenue_independent_visa_historical_allocations h
+            JOIN revenue_independent_visa_fees f ON f.id=h.fee_id
+            JOIN revenue_payments p ON p.id=h.payment_id AND p.status='confirmed'
+            JOIN revenue_documents d ON d.id=p.evidence_document_id
+            WHERE f.uid=? ORDER BY p.received_date DESC,p.id DESC""", (row['uid'],)))
+        row['payments'].sort(key=lambda payment: payment['received_date'], reverse=True)
         result.append(row)
     return result
 
@@ -172,16 +181,15 @@ class IndependentVisaPayments(ClientPaymentService):
                        external_reference=external_reference, evidence_document_uid=evidence_document_uid)
 
         def operation():
-            fee = self.connection.execute("""SELECT f.* FROM revenue_independent_visa_fees f
+            fee = self.connection.execute("""SELECT f.*,b.net_cents AS effective_net_cents,b.received_cents
+                FROM revenue_independent_visa_fees f
+                JOIN revenue_independent_visa_fee_balances b ON b.fee_id=f.id
                 JOIN visa_cases v ON v.id=f.visa_case_id AND v.applicant_id=f.applicant_id
                 WHERE f.uid=? AND v.student_id IS NULL AND v.application_cycle_id IS NULL
                   AND v.archived_at IS NULL AND v.visa_subclass=f.subclass""", (fee_item_uid,)).fetchone()
             if not fee:
                 raise ValueError('独立签证收费归属已变更，请重新核对案件')
-            received = self.connection.execute("""SELECT COALESCE(SUM(l.allocated_base_cents),0)
-                FROM revenue_independent_visa_allocations l JOIN revenue_payments p ON p.id=l.payment_id
-                WHERE l.fee_id=? AND p.status='confirmed'""", (fee['id'],)).fetchone()[0]
-            if received + base > fee['net_cents']:
+            if fee['received_cents'] + base > fee['effective_net_cents']:
                 raise ValueError('本次收款分配金额不能超过当前未收金额')
             method = self._payment_method(method_code, received_date)
             gst = apply_basis_points(base, method['gst_rate_basis_points'])

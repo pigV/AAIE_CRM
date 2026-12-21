@@ -361,8 +361,9 @@ class ClientPaymentService:
         actor_user_id: int,
         debit_account: str,
         credit_account: str,
+        occurred_at: str | None = None,
     ) -> None:
-        now = self.repository.now()
+        now = occurred_at or self.repository.now()
         for account, debit, credit in (
             (debit_account, amount_cents, 0),
             (credit_account, 0, amount_cents),

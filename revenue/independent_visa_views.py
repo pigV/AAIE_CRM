@@ -27,7 +27,12 @@ def render(rows, methods, csrf, token, *, can_record):
             amount = _currency_money(payment['currency_code'], payment['amount_cents'])
             proof = (f' <a href="/revenue/documents/{escape(payment["document_uid"], quote=True)}/view">查看付款凭证</a>'
                      if payment['document_uid'] else '')
-            history.append(f'<li>{escape(payment["received_date"])} · {escape(amount)}{proof}</li>')
+            original = payment.get('original_transfer_cents')
+            detail = ''
+            if original:
+                unallocated = _aud_money(payment['unallocated_transfer_cents'])
+                detail = f' · 历史收款分配，原始转账 {_aud_money(original)}，整笔未分配 {unallocated} · 澳币对私'
+            history.append(f'<li>{escape(payment["received_date"])} · {escape(amount)}{detail}{proof}</li>')
         payments = f'<ul>{"".join(history)}</ul>' if history else ''
         cards.append(f'''<article id="visa-fee-{case_id}" class="revenue-panel revenue-billing-card">
             <h2>{escape(row['name'])} · {escape(row['label'])}</h2>

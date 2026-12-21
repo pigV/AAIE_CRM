@@ -1,0 +1,113 @@
+"""Administrator-approved corrections and historical AUD transfers for independent Visa cases."""
+from datetime import date
+
+from revenue.approved_visa_fees import _require_admin
+from revenue.client_payments import ClientPaymentService
+from revenue.repository import new_uid
+
+
+def _fee(connection, case_id):
+    return connection.execute('''SELECT f.id,f.uid,b.net_cents,b.received_cents
+        FROM revenue_independent_visa_fees f
+        JOIN revenue_independent_visa_fee_balances b ON b.fee_id=f.id
+        JOIN visa_cases v ON v.id=f.visa_case_id AND v.applicant_id=f.applicant_id AND v.visa_subclass=f.subclass
+        WHERE v.id=? AND v.student_id IS NULL AND v.application_cycle_id IS NULL AND v.archived_at IS NULL''',
+        (case_id,)).fetchone()
+
+
+def correct_fee(repo, *, actor, case_id, expected_cents, new_cents, reason, idempotency_key):
+    reason = str(reason or '').strip()
+    if not reason or type(new_cents) is not int or type(expected_cents) is not int or not 0 < new_cents <= 10**12:
+        raise ValueError('请提供收费更正金额和依据')
+    c = repo.connection
+    payload = dict(case_id=case_id, expected_cents=expected_cents, new_cents=new_cents, reason=reason)
+
+    def operation():
+        fee = _fee(c, case_id)
+        if not fee or fee['net_cents'] != expected_cents or new_cents == expected_cents or new_cents < fee['received_cents']:
+            raise ValueError('收费金额、归属或已收金额已变化，请重新核对')
+        c.execute('''INSERT INTO revenue_independent_visa_fee_corrections
+            (fee_id,previous_net_cents,net_cents,reason,created_by,created_at) VALUES(?,?,?,?,?,?)''',
+            (fee['id'], expected_cents, new_cents, reason, actor, repo.now()))
+        return dict(payload, uid=fee['uid'])
+
+    with repo.fee_write_transaction():
+        _require_admin(repo, actor)
+        return repo.command(idempotency_key=idempotency_key, command_type='independent_visa_fee_corrected',
+                            aggregate_type='independent_visa_fee', payload=payload, actor_user_id=actor,
+                            operation=operation)
+
+
+def record_historical_transfer(repo, *, actor, primary_case_id, allocations, total_cents, received_date,
+                               reference, document_uid, idempotency_key):
+    """Record the bank transfer once and distribute explicitly approved amounts across related cases."""
+    reference = str(reference or '').strip()
+    if (type(total_cents) is not int or not 0 < total_cents <= 10**12 or not reference
+            or len(reference) > 120 or not allocations or primary_case_id not in allocations
+            or any(type(case_id) is not int or type(cents) is not int or cents <= 0
+                   for case_id, cents in allocations.items())):
+        raise ValueError('请提供已核实的到账金额、原始流水和案件分配')
+    allocated_cents = sum(allocations.values())
+    if allocated_cents > total_cents:
+        raise ValueError('分配总额不能超过实际到账')
+    try:
+        paid_on = date.fromisoformat(received_date)
+        if paid_on.isoformat() != received_date or paid_on > date.fromisoformat(repo.now()[:10]):
+            raise ValueError
+    except (TypeError, ValueError) as error:
+        raise ValueError('历史收款日期无效') from error
+    c = repo.connection
+    items = [[case_id, amount] for case_id, amount in sorted(allocations.items())]
+    payload = dict(primary_case_id=primary_case_id, allocations=items, total_cents=total_cents,
+                   received_date=received_date, reference=reference, document_uid=document_uid)
+
+    def operation():
+        method = c.execute('''SELECT m.id, MIN(r.effective_from) AS first_effective_date
+            FROM revenue_payment_methods m JOIN revenue_payment_method_rule_versions r ON r.payment_method_id=m.id
+            WHERE m.method_code='au_personal_account' AND m.status='active'
+            GROUP BY m.id''').fetchone()
+        if not method or received_date >= method['first_effective_date']:
+            raise ValueError('此入口仅用于财务规则生效前的澳币对私收款')
+        proof = repo.require_by_uid('revenue_documents', document_uid)
+        if (proof['document_kind'] != 'client_payment_evidence' or proof['size_bytes'] <= 0
+                or proof['mime_type'] not in ('application/pdf', 'image/png', 'image/jpeg')):
+            raise ValueError('请选择有效的原始转账凭证')
+        if c.execute('''SELECT 1 FROM revenue_payments p LEFT JOIN revenue_documents d ON d.id=p.evidence_document_id
+            WHERE p.payment_direction='received' AND p.counterparty_kind='client'
+              AND (trim(p.external_reference)=? COLLATE NOCASE OR d.sha256=?)''', (reference, proof['sha256'])).fetchone():
+            raise ValueError('此转账流水或凭证已登记，请先核对')
+
+        fees = []
+        for case_id, cents in items:
+            fee = _fee(c, case_id)
+            if not fee or cents > fee['net_cents'] - fee['received_cents']:
+                raise ValueError('案件收费归属有误或分配超过未收金额')
+            if case_id != primary_case_id and not c.execute('''SELECT 1 FROM visa_case_related_cases
+                WHERE (visa_case_id=? AND related_visa_case_id=?) OR (visa_case_id=? AND related_visa_case_id=?)''',
+                (primary_case_id, case_id, case_id, primary_case_id)).fetchone():
+                raise ValueError('历史收款只能分配至已确认关联的签证案件')
+            fees.append((fee['id'], cents))
+
+        uid, now = new_uid('historical-visa-payment'), repo.now()
+        payment_id = c.execute('''INSERT INTO revenue_payments
+            (uid,payment_direction,counterparty_kind,payment_method_id,external_reference,received_date,
+             amount_cents,allocated_cents,currency_code,status,evidence_document_id,confirmed_by,confirmed_at)
+            VALUES(?,'received','client',?,?,?,?,?,'AUD','confirmed',?,?,?)''',
+            (uid, method['id'], reference, received_date, total_cents, allocated_cents, proof['id'], actor, now)).lastrowid
+        c.executemany('''INSERT INTO revenue_independent_visa_historical_allocations
+            (payment_id,fee_id,allocated_base_cents,created_by,created_at) VALUES(?,?,?,?,?)''',
+            [(payment_id, fee_id, cents, actor, now) for fee_id, cents in fees])
+        ledger = ClientPaymentService(repo)
+        ledger._append_ledger_pair(source_uid=uid, source_kind='historical_visa_payment', amount_cents=total_cents,
+            currency_code='AUD', commercial_case_id=None, actor_user_id=actor,
+            debit_account='Bank', credit_account='HistoricalClientFunds', occurred_at=received_date)
+        ledger._append_ledger_pair(source_uid=uid, source_kind='historical_visa_fee_settlement', amount_cents=allocated_cents,
+            currency_code='AUD', commercial_case_id=None, actor_user_id=actor,
+            debit_account='HistoricalClientFunds', credit_account='ClientFeeReceivable')
+        return dict(payload, uid=uid, allocated_cents=allocated_cents,
+                    unallocated_cents=total_cents-allocated_cents)
+
+    with repo.fee_write_transaction():
+        _require_admin(repo, actor)
+        return repo.command(idempotency_key=idempotency_key, command_type='independent_visa_historical_transfer_recorded',
+                            aggregate_type='payment', payload=payload, actor_user_id=actor, operation=operation)
