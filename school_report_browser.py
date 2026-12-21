@@ -8,15 +8,29 @@ from contextlib import contextmanager
 from pathlib import Path
 
 NODE = Path('/Users/faqiang/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node')
+NODE_MODULES = NODE.parent.parent / 'node_modules'
 BROWSER_APP = Path('/Applications/Google Chrome for Testing.app')
 BROWSER = BROWSER_APP / 'Contents/MacOS/Google Chrome for Testing'
 
 
-def sandbox_rules(runtime_tmp):
+def sandbox_rules(runtime_tmp, *, pdfunite=None):
     q = lambda path: json.dumps(str(path))
     socket_prefix = q(str(Path(runtime_tmp).resolve()) + '/')
+    # Pinned Python no longer grants reads to the shared dependency directory.
+    # Give the report tools their own narrow read permissions.
+    executables = {NODE, NODE.resolve()}
+    package_dirs = {NODE_MODULES / package for package in ('playwright', 'playwright-core')}
+    if pdfunite is not None:
+        pdfunite = Path(pdfunite)
+        executables.update((pdfunite, pdfunite.resolve()))
+        package_dirs.add(pdfunite.resolve().parent.parent / 'lib')
+    parents = {parent for path in executables | package_dirs for parent in path.parents}
+    literal_executables = ' '.join(f'(literal {q(path)})' for path in sorted(executables))
     return [
-        f'(allow process-exec (literal {q(NODE)}) (literal {q(NODE.resolve())}) (subpath {q(BROWSER_APP)}))',
+        f'(allow process-exec {literal_executables} (subpath {q(BROWSER_APP)}))',
+        f'(allow file-read* {literal_executables})',
+        *[f'(allow file-read* (subpath {q(path)}))' for path in sorted(package_dirs)],
+        *[f'(allow file-read-metadata (literal {q(path)}))' for path in sorted(parents)],
         '(allow signal (target children))',
         f'(allow network-bind network-inbound (local unix-socket (path-prefix {socket_prefix})))',
         f'(allow network-outbound (remote unix-socket (path-prefix {socket_prefix})))',

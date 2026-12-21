@@ -531,6 +531,8 @@ def sandbox_profile(config, *, allow_school_radius=False):
     pdf = tuple(dict.fromkeys(pdf_paths))
     keychain = invoice_mail_keychain() if invoice_root or contract_root else None
     roots = (config.source_root, config.root, python_read_root(config), *adapter.read_roots, *pdf)
+    # Staging can attach fixtures from its local school library without NAS access.
+    brochure_merger = SCHOOL_REPORT_PDFUNITE if config.mode == "staging" or adapter.school_library_read_roots else None
     return "\n".join([
         "(version 1)", "(allow default)", "(deny file-write*)",
         f'(allow file-write* (subpath {q(config.root)}) (literal "/dev/null"))',
@@ -561,8 +563,7 @@ def sandbox_profile(config, *, allow_school_radius=False):
         "(allow process-fork)", "(deny signal)", "(deny process-exec)",
         f"(allow process-exec (literal {q(python_for(config))}) (literal {q(Path(python_for(config)).resolve())}))",
         f'(allow process-exec (literal {q(config.root / "tools/document-vision-ocr")}))',
-        *school_report_browser_sandbox_rules(config.root / "tmp"),
-        *([f"(allow process-exec (literal {q(SCHOOL_REPORT_PDFUNITE)}))"] if adapter.school_library_read_roots else []),
+        *school_report_browser_sandbox_rules(config.root / "tmp", pdfunite=brochure_merger),
         *(['(allow process-exec (literal "/usr/bin/security"))'] if keychain else []),
         *(['(allow process-exec (literal "/sbin/mount"))'] if config.mode == "production" else []),
     ]) + "\n"
