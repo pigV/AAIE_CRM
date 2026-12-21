@@ -99,8 +99,23 @@ def startup_cleanup_budget():
         _STARTUP_BUDGET.reset(token)
 
 
+def python_for(config):
+    # The old command is retained for the identity check of a pre-cutover PID.
+    return str(getattr(config, "python_executable", None) or PYTHON)
+
+
+def python_read_root(config):
+    pinned = getattr(config, "python_executable", None)
+    return pinned.parent.parent if pinned else Path(PYTHON).parents[2]
+
+
+def require_start_python(config):
+    if config.mode == "production" or getattr(config, "python_executable", None):
+        config.require_pinned_python()
+
+
 def startup_worker_command(config, phase):
-    command = [PYTHON, "-B", str(config.source_root/"tools/runtime_startup_worker.py"),
+    command = [python_for(config), "-B", str(config.source_root/"tools/runtime_startup_worker.py"),
                "--config",str(config.path),"--phase",phase,"--config-sha256",config.config_sha256]
     if config.mode == "production":
         command.append("--allow-production-control")
@@ -174,16 +189,16 @@ def require_gate(config):
 
 def process_command(config, role):
     if role=="invoice-mail":
-        return [PYTHON,"-B",str(config.source_root/"tools/runtime_invoice_mail_worker.py"),
+        return [python_for(config),"-B",str(config.source_root/"tools/runtime_invoice_mail_worker.py"),
                 "--config",str(config.path)]
     if role in ("extraction", "agent-reach"):
         from tools.runtime_auxiliary_control import process_command as auxiliary_command
         return auxiliary_command(config, role)
     if role == "map":
-        return [PYTHON, "-B", str(config.source_root / "school_map_tiles.py"),
+        return [python_for(config), "-B", str(config.source_root / "school_map_tiles.py"),
                 "--root", str(config.root / "map_tile_service"),
                 "--port", str(config.map_port), "--runtime-config", str(config.path)]
-    return [PYTHON, "-B", str(config.source_root / "tools/runtime_server.py"),
+    return [python_for(config), "-B", str(config.source_root / "tools/runtime_server.py"),
             "--config", str(config.path), "--service", role]
 
 
@@ -275,6 +290,7 @@ def prepare_managed_map(adapter):
 def start_managed_map(adapter):
     config = adapter.runtime_configuration
     config.check_current()
+    require_start_python(config)
     prepare_managed_map(adapter)
     state = state_path(config, "map")
     if state.exists():
@@ -406,7 +422,7 @@ def invoice_mail_keychain():
 def invoice_mail_profile(config, mail, *, probe=False):
     keychain=invoice_mail_keychain()
     invoice_root=invoice_pdf_environment(config).get("AAIE_INVOICE_PDF_ROOT")
-    paths = [config.source_root,config.root,Path(PYTHON).parents[2],mail.pdf_root]
+    paths = [config.source_root,config.root,python_read_root(config),mail.pdf_root]
     if invoice_root:
         paths.append(Path(invoice_root))
     quote = lambda path: json.dumps(str(path))
@@ -428,11 +444,12 @@ def invoice_mail_profile(config, mail, *, probe=False):
         "(deny network-outbound network-inbound network-bind)",
         '(allow network-outbound (remote tcp "*:465"))',
         "(deny process-exec)",
-        f'(allow process-exec (literal {quote(PYTHON)}) (literal {quote(Path(PYTHON).resolve())}) (literal "/usr/bin/security"))',
+        f'(allow process-exec (literal {quote(python_for(config))}) (literal {quote(Path(python_for(config)).resolve())}) (literal "/usr/bin/security"))',
     ])+"\n"
 
 
 def run_invoice_mail(config, *, probe=False):
+    require_start_python(config)
     mail = load_mail_config(config)
     if mail is None or (not probe and not mail.enabled):
         return {"ready":False,"invoice_mail":"configuration_missing_invalid_or_disabled"}
@@ -513,10 +530,12 @@ def sandbox_profile(config, *, allow_school_radius=False):
     pdf_paths.extend(Path(path) for path in (invoice_root, contract_root) if path)
     pdf = tuple(dict.fromkeys(pdf_paths))
     keychain = invoice_mail_keychain() if invoice_root or contract_root else None
-    roots = (config.source_root, config.root, Path(PYTHON).parents[2], *adapter.read_roots, *pdf)
+    roots = (config.source_root, config.root, python_read_root(config), *adapter.read_roots, *pdf)
     return "\n".join([
         "(version 1)", "(allow default)", "(deny file-write*)",
         f'(allow file-write* (subpath {q(config.root)}) (literal "/dev/null"))',
+        *([f'(deny file-write* (subpath {q(python_read_root(config))}))']
+          if getattr(config, "python_executable", None) else []),
         '(deny file-read* (subpath "/Users") (subpath "/Volumes"))',
         *[f"(allow file-read* (subpath {q(p)}))" for p in roots],
         *[f"(allow file-write* (subpath {q(p)}))" for p in (*adapter.nas_write_roots,*pdf)],
@@ -540,7 +559,7 @@ def sandbox_profile(config, *, allow_school_radius=False):
         *[f'(allow network-outbound (remote ip "localhost:{p}"))' for p in config.ports],
         *runtime_wechat_network_rules(config, allow_school_radius=allow_school_radius),
         "(allow process-fork)", "(deny signal)", "(deny process-exec)",
-        f"(allow process-exec (literal {q(PYTHON)}) (literal {q(Path(PYTHON).resolve())}))",
+        f"(allow process-exec (literal {q(python_for(config))}) (literal {q(Path(python_for(config)).resolve())}))",
         f'(allow process-exec (literal {q(config.root / "tools/document-vision-ocr")}))',
         *school_report_browser_sandbox_rules(config.root / "tmp"),
         *([f"(allow process-exec (literal {q(SCHOOL_REPORT_PDFUNITE)}))"] if adapter.school_library_read_roots else []),
@@ -646,6 +665,7 @@ def stop_one(config, role, *, process_group=False):
 
 
 def start(config, *, timeout=TOTAL_STARTUP_TIMEOUT):
+    require_start_python(config)
     budget = StartupBudget(timeout)
     token = _STARTUP_BUDGET.set(budget)
     started_processes = []
@@ -776,6 +796,7 @@ def main(argv=None):
     try:
         config = RuntimeConfiguration.load(args.config, source_root=ROOT)
         if args.action == "preflight":
+            require_start_python(config)
             result = preflight(config, check_ports=True)
             result.update(source_identity(config))
             result["scope"] = "Admin/Parent/map path readiness; not production release approval"

@@ -397,7 +397,7 @@ def prepare_release(
             home=home,
             production_root=production_root,
             expected_heads=requested_policy,
-            service_python=service_python,
+            service_python=None if production_root == nas.PRODUCTION_ROOT else service_python,
         )
         mutable.append(
             {

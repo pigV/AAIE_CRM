@@ -7,14 +7,17 @@ import argparse
 import os
 import plistlib
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 from typing import Mapping
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 
 LABEL = "com.aaie.crm.nas-recovery"
-PRODUCTION_ROOT = Path("/Volumes/Zhang/AAIE CodeX/CRM")
+PRODUCTION_ROOT = Path("/Volumes/Data/AAIE_CRM/main")
 SERVICE_PYTHON = Path(
     "/Users/faqiang/.cache/codex-runtimes/"
     "codex-primary-runtime/dependencies/python/bin/python3"
@@ -95,7 +98,8 @@ def render_artifacts(
     production_root: Path = PRODUCTION_ROOT,
     expected_head: str | None = None,
     expected_heads: tuple[str, ...] | list[str] | None = None,
-    service_python: Path = SERVICE_PYTHON,
+    service_python: Path | None = None,
+    runtime_config: Path | None = None,
 ) -> dict[Path, tuple[bytes, int]]:
     source_root = Path(source_root).resolve()
     home = Path(home).resolve()
@@ -106,11 +110,30 @@ def render_artifacts(
         expected_head=expected_head,
         expected_heads=expected_heads,
     )
+    if production_root == PRODUCTION_ROOT and runtime_config is None:
+        runtime_config = production_root.parent / "runtime/production/config/runtime.json"
+    recovery_args = "--allow-service-restart"
+    if runtime_config is not None:
+        # The approved checkout and its configuration jointly select the executable.
+        # Never install a managed monitor pointing back into an IDE runtime cache.
+        from runtime_configuration import RuntimeConfiguration
+
+        runtime = RuntimeConfiguration.load(runtime_config, source_root=production_root)
+        if runtime.mode != "production":
+            raise ValueError("managed NAS recovery requires production runtime")
+        pinned = runtime.require_pinned_python()
+        if service_python is not None and Path(service_python) != pinned:
+            raise ValueError("NAS recovery Python differs from the pinned runtime")
+        service_python = pinned
+        recovery_args = "--runtime-config " + shlex.quote(str(runtime.path))
+    elif service_python is None:
+        service_python = SERVICE_PYTHON
     config = source_root / "config/production-launchd"
     replacements = {
         "__PRODUCTION_ROOT__": str(production_root),
         "__EXPECTED_HEADS__": "\n".join(f'  "{head}"' for head in allowed_heads),
         "__SERVICE_PYTHON__": str(Path(service_python)),
+        "__RECOVERY_ARGUMENTS__": recovery_args,
         "__SUPPORT_DIR__": str(support_dir(home)),
         "__STATE_DIR__": str(state_dir(home)),
         "__LOG_DIR__": str(logs_dir(home)),

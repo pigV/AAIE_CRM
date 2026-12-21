@@ -74,6 +74,31 @@ class RuntimeConfigurationTests(unittest.TestCase):
                 with self.assertRaises(self.Error): self.load()
                 self.value=original
 
+    def test_pinned_python_is_local_executable_and_has_no_alias(self):
+        relative = "tools/python/cpython-3.12-build/bin/python3.12"
+        python = self.root / relative
+        python.parent.mkdir(parents=True)
+        self.value["python_executable"] = relative
+        self.write()
+        config = self.load()
+        with self.assertRaisesRegex(self.Error, "pinned_python_unavailable"):
+            config.require_pinned_python()
+        python.write_text("#!/bin/sh\n")
+        python.chmod(0o700)
+        self.assertEqual(config.require_pinned_python(), python)
+        python.rename(python.with_name("other"))
+        python.symlink_to("other")
+        with self.assertRaisesRegex(self.Error, "symlink_path_rejected"):
+            self.load()
+
+    def test_pinned_python_rejects_external_and_traversal_paths(self):
+        for path in ("/usr/bin/python3", "tools/python/../bin/python3", "tools/python/local/bin/tool", None):
+            with self.subTest(path=path):
+                self.value["python_executable"] = path
+                self.write()
+                with self.assertRaisesRegex(self.Error, "invalid_pinned_python_path"):
+                    self.load()
+
     def test_unknown_configuration_keys_are_rejected(self):
         self.value["ignore_isolation"] = True; self.write()
         with self.assertRaises(self.Error): self.load()
@@ -96,6 +121,10 @@ class RuntimeConfigurationTests(unittest.TestCase):
         c=self.load()
         self.assertEqual(c.mode,"production")
         self.assertEqual(c.root,prod)
+        from tools import runtime_control
+        self.assertEqual(runtime_control.process_command(c, "admin")[0], runtime_control.PYTHON)
+        with self.assertRaisesRegex(self.Error, "pinned_python_not_configured"):
+            runtime_control.start(c)
 
     def test_invalid_secret_is_not_exposed_by_preflight(self):
         (self.root/"config/field_encryption.key").write_text("DO_NOT_ECHO_SECRET")

@@ -26,6 +26,12 @@ def root(c):
 
 def sandbox_profile(c):
     q = lambda path: json.dumps(str(path))
+    config = getattr(c, 'runtime_configuration', None)
+    if config is not None:
+        from tools.runtime_control import python_for, python_read_root
+        python, python_root = python_for(config), python_read_root(config)
+    else:
+        python, python_root = PYTHON, Path(PYTHON).parents[2]
     # File access excludes user files and all CRM databases, including Staging.
     # Egress is TLS + system DNS; application code fixes the sole HTTP destination
     # to tile.openstreetmap.org and refuses proxies, redirects and arbitrary URLs.
@@ -33,7 +39,7 @@ def sandbox_profile(c):
         '(version 1)', '(allow default)',
         '(deny file-write*)', f'(allow file-write* (subpath {q(root(c))}) (literal "/dev/null"))',
         '(deny file-read* (subpath "/Users") (subpath "/Volumes"))',
-        f'(allow file-read* (subpath {q(Path(PYTHON).parents[2])}) (literal {q(SCRIPT)}) (subpath {q(root(c))}))',
+        f'(allow file-read* (subpath {q(python_root)}) (literal {q(SCRIPT)}) (subpath {q(root(c))}))',
         *[f'(allow file-read-metadata (literal {q(parent)}))' for parent in SCRIPT.parents],
         *([f'(allow file-read* (literal {q(SOURCE)}) (literal {q(SOURCE / "runtime_configuration.py")}) (literal {q(c.runtime_configuration.path)}))',
            f'(allow file-read-metadata (subpath {q(c.root)}))',
@@ -43,7 +49,7 @@ def sandbox_profile(c):
         f'(allow network-bind network-inbound (local ip "localhost:{port(c)}"))',
         '(allow network-outbound (remote ip "*:443") (remote unix-socket))',
         '(deny process-fork)', '(deny process-exec)', '(deny signal)',
-        f'(allow process-exec (literal {q(PYTHON)}) (literal {q(Path(PYTHON).resolve())}))',
+        f'(allow process-exec (literal {q(python)}) (literal {q(Path(python).resolve())}))',
     ])+'\n'
 
 

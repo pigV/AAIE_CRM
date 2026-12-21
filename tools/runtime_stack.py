@@ -23,6 +23,7 @@ def status(config):
 
 
 def start(config):
+    crm.require_start_python(config)
     require_gate(config)
     prior=status(config)
     if prior['ready']:return prior
@@ -66,6 +67,7 @@ def main():
     config=RuntimeConfiguration.load(args.config,source_root=ROOT)
     if args.action=='status':result=status(config)
     elif args.action=='preflight':
+        crm.require_start_python(config)
         require_gate(config)
         result=crm.preflight(config,check_ports=False)
         auxiliary.dependencies(config)
@@ -74,7 +76,9 @@ def main():
     else:
         crm.require_control_authority(config,args.allow_production_control)
         with crm.lifecycle_lock(config):
-            if args.action=='restart':stop(config)
+            if args.action=='restart':
+                crm.require_start_python(config)
+                stop(config)
             result=stop(config) if args.action=='stop' else start(config)
     print(json.dumps(result,ensure_ascii=False,indent=2))
     return 0 if result.get('ready',True) else 1

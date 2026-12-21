@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -53,6 +54,7 @@ class RuntimeConfiguration:
     extraction_port: int
     namespace: str
     config_sha256: str
+    python_executable: Path | None = None
 
     @property
     def db(self):
@@ -86,7 +88,7 @@ class RuntimeConfiguration:
             raise RuntimeConfigurationError("runtime_config_unreadable") from exc
         keys = {"version", "mode", "root", "database", "admin_port", "parent_port",
                 "extraction_port", "namespace"}
-        if not isinstance(value, dict) or set(value) != keys or type(value["version"]) is not int or value["version"] != 1:
+        if not isinstance(value, dict) or set(value) - {"python_executable"} != keys or type(value["version"]) is not int or value["version"] != 1:
             raise RuntimeConfigurationError("invalid_runtime_config_schema")
         if not isinstance(value["mode"], str) or value["mode"] not in {"production", "staging"}:
             raise RuntimeConfigurationError("invalid_runtime_mode")
@@ -123,12 +125,28 @@ class RuntimeConfiguration:
             raise RuntimeConfigurationError("production_ports_forbidden")
         if value["mode"] == "production" and ports != [8780, 8781, 8792, 8793, 8790]:
             raise RuntimeConfigurationError("production_ports_mismatch")
+        python = None
+        if "python_executable" in value:
+            relative = value["python_executable"]
+            if not isinstance(relative, str) or not re.fullmatch(
+                r"tools/python/[a-zA-Z0-9][a-zA-Z0-9_.-]*/bin/python3(?:\.[0-9]+)?", relative
+            ):
+                raise RuntimeConfigurationError("invalid_pinned_python_path")
+            python = canonical(root / relative)
         result = cls(config_path, source, root, value["mode"], name, *ports[:3],
-                     value["namespace"], hashlib.sha256(payload).hexdigest())
+                     value["namespace"], hashlib.sha256(payload).hexdigest(), python)
         for p in (result.db, result.key, Path(str(result.db) + "-wal"),
                   Path(str(result.db) + "-shm"), Path(str(result.db) + "-journal")):
             canonical(p)
         return result
+
+    def require_pinned_python(self):
+        python = self.python_executable
+        if python is None:
+            raise RuntimeConfigurationError("pinned_python_not_configured")
+        if not canonical(python).is_file() or not os.access(python, os.X_OK):
+            raise RuntimeConfigurationError("pinned_python_unavailable")
+        return python
 
     def check_current(self):
         current = type(self).load(self.path, source_root=self.source_root)

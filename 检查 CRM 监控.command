@@ -1,4 +1,4 @@
 #!/bin/zsh
 set -eu
 cd "${0:A:h}"
-"/Users/faqiang/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" -B tools/runtime_stack.py status
+/bin/zsh tools/crm_runtime_python.zsh -B tools/runtime_stack.py status

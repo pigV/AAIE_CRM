@@ -81,7 +81,7 @@ def port(config, role):
 def process_command(config, role):
     port(config, role)
     deps = dependencies(config)
-    return [control.PYTHON, "-B", str(config.source_root / "tools/runtime_auxiliary_server.py"),
+    return [control.python_for(config), "-B", str(config.source_root / "tools/runtime_auxiliary_server.py"),
             "--config", str(config.path), "--service", role,
             "--dependencies-sha256", deps["sha256"]]
 
@@ -109,7 +109,7 @@ def environment(config, role, deps):
 
 def sandbox_profile(config, role, deps):
     q = lambda p: json.dumps(str(p))
-    roots = [config.source_root, config.root, Path(control.PYTHON).parents[2],
+    roots = [config.source_root, config.root, control.python_read_root(config),
              deps["extraction_packages"] if role == "extraction" else deps["agent_packages"]]
     files = [deps["ffmpeg"]] if role == "extraction" else []
     # Paddle's macOS CPU-feature probe uses this fixed shell pipeline.
@@ -121,6 +121,8 @@ def sandbox_profile(config, role, deps):
     return "\n".join([
         "(version 1)", "(allow default)", "(deny file-write*)",
         f'(allow file-write* (subpath {q(config.root)}) (literal "/dev/null"))',
+        *([f'(deny file-write* (subpath {q(control.python_read_root(config))}))']
+          if getattr(config, "python_executable", None) else []),
         '(deny file-read* (subpath "/Users") (subpath "/Volumes"))',
         *[f"(allow file-read* (subpath {q(p)}))" for p in roots],
         *[f"(allow file-read* (literal {q(p)}))" for p in files],
@@ -131,7 +133,7 @@ def sandbox_profile(config, role, deps):
         "(deny signal)", "(deny process-exec)",
         "(allow signal (target same-sandbox))",
         *[f"(allow process-exec (literal {q(p)}))"
-          for p in [Path(control.PYTHON), Path(control.PYTHON).resolve(), *files, *probes]],
+          for p in [Path(control.python_for(config)), Path(control.python_for(config)).resolve(), *files, *probes]],
     ]) + "\n"
 
 
@@ -187,6 +189,7 @@ def status(config):
 
 
 def start(config):
+    control.require_start_python(config)
     deps = dependencies(config)
     roles = managed_roles(config)
     if deps["agent_management"] == "external":

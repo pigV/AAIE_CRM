@@ -4,6 +4,7 @@ unsetopt BG_NICE
 
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
+export LC_ALL=C
 
 readonly APP_DIR="__PRODUCTION_ROOT__"
 readonly -a EXPECTED_HEADS=(
@@ -54,5 +55,5 @@ export PYTHONDONTWRITEBYTECODE=1
 
 log_line "exec_approved head=$observed_head"
 exec "$SERVICE_PYTHON" "$APP_DIR/nas_recovery_supervisor.py" \
-  --allow-service-restart \
+  __RECOVERY_ARGUMENTS__ \
   --state-dir "$STATE_DIR"

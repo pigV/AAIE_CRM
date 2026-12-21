@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed NAS reconciliation for the independent Production services.
+"""Observe managed NAS access and classify legacy LaunchAgent recovery.
 
 The module is safe to exercise in an isolated harness.  Its live adapter can
 restart one existing Admin/Parent LaunchAgent, but deliberately has no SMB
@@ -10,6 +10,8 @@ SMB reconnect authority require separate installation approval.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import fcntl
 import json
 import os
@@ -45,6 +47,8 @@ class ServiceHealth:
     error_code: str
     root: str
     detail: str = ""
+    pid: int | None = None
+    executable_status: str = ""
 
     @classmethod
     def from_payload(cls, service: str, payload: dict) -> "ServiceHealth":
@@ -67,6 +71,7 @@ class ServiceHealth:
             error_code=str(nas.get("error_code") or ""),
             root=str(nas.get("root") or ""),
             detail=str(nas.get("message") or ""),
+            pid=payload["pid"] if type(payload.get("pid")) is int and payload["pid"] > 1 else None,
         )
 
     @classmethod
@@ -90,6 +95,8 @@ class ServiceHealth:
             "writable": self.writable,
             "error_code": self.error_code,
             "root": self.root,
+            "pid": self.pid,
+            "executable_status": self.executable_status,
         }
 
 
@@ -118,6 +125,7 @@ class Observation:
     mount: MountState
     admin: ServiceHealth
     parent: ServiceHealth
+    observe_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -201,6 +209,12 @@ def classify(observation: Observation) -> Decision:
             "shell_and_service_mount_observations_disagree",
         )
 
+    if any(service.error_code in PROCESS_LOCAL_ERRORS
+           and service.executable_status in {"unlinked", "moved"}
+           for service in (admin, parent)):
+        return Decision("runtime_executable_unavailable", "human_attention",
+                        "managed_python_executable_missing_or_moved")
+
     if not mount.root_readable:
         return Decision(
             "permission_or_shared_session_failure",
@@ -218,7 +232,7 @@ def classify(observation: Observation) -> Decision:
     ):
         return Decision(
             "admin_process_stale",
-            "restart_admin",
+            "human_attention" if observation.observe_only else "restart_admin",
             f"admin_{admin.error_code}_while_parent_and_shell_ready",
         )
 
@@ -229,7 +243,7 @@ def classify(observation: Observation) -> Decision:
     ):
         return Decision(
             "parent_process_stale",
-            "restart_parent",
+            "human_attention" if observation.observe_only else "restart_parent",
             f"parent_{parent.error_code}_while_admin_and_shell_ready",
         )
 
@@ -564,8 +578,9 @@ class Supervisor:
 class LiveSystem:
     """Read-only probes plus a narrowly gated single-service restart adapter."""
 
-    def __init__(self, *, allow_service_restart: bool = False):
+    def __init__(self, *, allow_service_restart: bool = False, runtime_config=None):
         self.allow_service_restart = allow_service_restart
+        self.runtime_config = runtime_config
 
     @staticmethod
     def _health(service: str) -> ServiceHealth:
@@ -625,11 +640,41 @@ class LiveSystem:
             ),
         )
 
+    def _managed_executable(self, service: ServiceHealth) -> ServiceHealth:
+        config = self.runtime_config
+        if config is None or service.pid is None:
+            return service
+        from tools import runtime_control
+
+        try:
+            path = runtime_control.state_path(config, service.service)
+            record = json.loads(path.read_text())
+            if not isinstance(record, dict) or record.get("pid") != service.pid:
+                return replace(service, executable_status="unverified")
+            if not runtime_control.verify_process(config, service.service, record):
+                return replace(service, executable_status="unverified")
+        except (OSError, ValueError, RuntimeError):
+            return replace(service, executable_status="unverified")
+
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        proc_pidpath = libproc.proc_pidpath
+        proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+        proc_pidpath.restype = ctypes.c_int
+        buffer = ctypes.create_string_buffer(4096)
+        ctypes.set_errno(0)
+        if proc_pidpath(service.pid, buffer, len(buffer)) <= 0:
+            status = "unlinked" if ctypes.get_errno() == errno.ENOENT else "unverified"
+        else:
+            expected = Path(runtime_control.python_for(config)).resolve()
+            status = "expected" if Path(os.fsdecode(buffer.value)) == expected else "moved"
+        return replace(service, executable_status=status)
+
     def observe(self) -> Observation:
         return Observation(
             mount=self._mount_state(),
-            admin=self._health("admin"),
-            parent=self._health("parent"),
+            admin=self._managed_executable(self._health("admin")),
+            parent=self._managed_executable(self._health("parent")),
+            observe_only=self.runtime_config is not None,
         )
 
     @staticmethod
@@ -681,12 +726,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Allow only the classified Admin or Parent launchd job to restart.",
     )
+    parser.add_argument("--runtime-config", type=Path)
     parser.add_argument(
         "--state-dir",
         type=Path,
         default=Path(__file__).resolve().parent / "logs/nas-recovery",
     )
     args = parser.parse_args(argv)
+    config = None
+    if args.runtime_config:
+        from runtime_configuration import RuntimeConfiguration
+
+        if args.allow_service_restart:
+            parser.error("Managed runtime recovery is diagnostic and cannot restart legacy LaunchAgents")
+        config = RuntimeConfiguration.load(args.runtime_config, source_root=Path(__file__).resolve().parent)
+        if config.mode != "production":
+            parser.error("Managed NAS monitoring requires a production runtime configuration")
     args.state_dir.mkdir(parents=True, exist_ok=True)
     lock_path = args.state_dir / "supervisor.lock"
     with lock_path.open("a", encoding="utf-8") as lock_handle:
@@ -696,7 +751,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"status": "blocked", "failure_reason": "already_running"}))
             return 2
         supervisor = Supervisor(
-            system=LiveSystem(allow_service_restart=args.allow_service_restart),
+            system=LiveSystem(allow_service_restart=args.allow_service_restart, runtime_config=config),
             state_store=JsonStateStore(args.state_dir / "state.json"),
             logger=JsonEventLogger(args.state_dir / "events.jsonl"),
         )

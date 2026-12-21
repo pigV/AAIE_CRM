@@ -1,6 +1,7 @@
 import json
 import subprocess
 import tempfile
+from dataclasses import replace
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -102,6 +103,20 @@ class RecoveryClassificationTests(unittest.TestCase):
 
         self.assertEqual(decision.state, "healthy")
         self.assertEqual(decision.action, "none")
+
+    def test_unlinked_managed_python_is_distinct_from_a_mount_failure(self):
+        admin = replace(service_health("admin", ready=False, error_code="read_denied"),
+                        pid=7240, executable_status="unlinked")
+        parent = service_health("parent", ready=False, error_code="read_denied")
+        decision = classify(observation(admin=admin, parent=parent))
+        self.assertEqual(decision.state, "runtime_executable_unavailable")
+        self.assertEqual(decision.action, "human_attention")
+
+    def test_managed_monitor_does_not_call_legacy_restart_for_one_role(self):
+        admin = service_health("admin", ready=False, error_code="read_denied")
+        decision = classify(replace(observation(admin=admin), observe_only=True))
+        self.assertEqual(decision.state, "admin_process_stale")
+        self.assertEqual(decision.action, "human_attention")
 
     def test_admin_process_stale_restarts_admin_only(self):
         decision = classify(

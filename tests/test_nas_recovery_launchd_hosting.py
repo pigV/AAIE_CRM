@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import plistlib
 import subprocess
@@ -68,6 +69,30 @@ class NasRecoveryLaunchdHostingTests(unittest.TestCase):
             expected_head=self.head,
             service_python=self.fake_python,
         )
+
+    def test_managed_launcher_uses_pinned_python_and_diagnostic_mode(self):
+        root = self.production.parent / "runtime/production"
+        relative = "tools/python/cpython-3.12-build/bin/python3.12"
+        python = root / relative
+        python.parent.mkdir(parents=True)
+        python.write_bytes(self.fake_python.read_bytes())
+        python.chmod(0o700)
+        config = root / "config/runtime.json"
+        config.parent.mkdir()
+        config.write_text(json.dumps(dict(version=1, mode="production", root=str(root),
+            database="staging.db", admin_port=8780, parent_port=8781, extraction_port=8792,
+            namespace="aaie_production_", python_executable=relative)))
+        artifacts = self.control.render_artifacts(source_root=ROOT, home=self.home,
+            production_root=self.production, expected_head=self.head, runtime_config=config)
+        launcher = artifacts[self.control.launcher_path(self.home)][0].decode()
+        self.assertIn(str(python), launcher)
+        self.assertIn("--runtime-config", launcher)
+        self.assertIn(str(config), launcher)
+        self.assertNotIn("--allow-service-restart", launcher)
+        with self.assertRaisesRegex(ValueError, "differs from the pinned runtime"):
+            self.control.render_artifacts(source_root=ROOT, home=self.home,
+                production_root=self.production, expected_head=self.head, runtime_config=config,
+                service_python=self.fake_python)
 
     def test_rendered_launchagent_runs_one_periodic_job_with_exact_paths(self):
         artifacts = self.artifacts()
