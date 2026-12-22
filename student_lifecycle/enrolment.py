@@ -583,6 +583,7 @@ class SchoolEnrolmentService:
         course_name_snapshot: str | None = None,
         year_level_snapshot: str | None = None,
         expected_cycle_id: int | None = None,
+        closure_note: str | None = None,
     ) -> EnrolmentResult:
         """Record explicit local admission and finish its Initial Cycle atomically.
 
@@ -594,6 +595,7 @@ class SchoolEnrolmentService:
             raise SchoolEnrolmentValidationError("school confirmation required")
         school_name = _required(school_name_snapshot, "school_name_snapshot")
         clean_reason = _required(reason, "reason")
+        note = clean_reason if closure_note is None else closure_note
         try:
             effective = date.fromisoformat(start_date)
             if effective.isoformat() != start_date:
@@ -667,7 +669,7 @@ class SchoolEnrolmentService:
                             occurred_at=occurred_at,
                             new_value={"local_admission": True, "application_outcome": "completed"},
                         )
-                        _close_local_admission(connection, cycle_id, clean_reason, occurred_at, actor_user_id)
+                        _close_local_admission(connection, cycle_id, note, occurred_at, actor_user_id)
                         connection.commit()
                         return EnrolmentResult(enrolment_id, student_id, "current", "active")
                     if len(relationships) != 1 or (
@@ -729,7 +731,7 @@ class SchoolEnrolmentService:
                     new_value={"role": role, "start_date": start_date,
                                "local_admission": True, "application_outcome": "completed"},
                 )
-                _close_local_admission(connection, cycle_id, clean_reason, occurred_at, actor_user_id)
+                _close_local_admission(connection, cycle_id, note, occurred_at, actor_user_id)
                 connection.commit()
                 return EnrolmentResult(enrolment_id, student_id, role, "active")
         except sqlite3.IntegrityError as error:

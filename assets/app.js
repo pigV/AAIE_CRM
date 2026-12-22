@@ -380,7 +380,7 @@
       localFields.hidden = !isLocalAdmission;
       localFields.disabled = !isLocalAdmission;
     }
-    form.elements.reason.required = isLocalAdmission || result.value === "other_failure";
+    form.elements.reason.required = result.value === "other_failure";
   });
   const closureToOpen = document.querySelector("dialog[data-open-closure-on-load]");
   if (closureToOpen) closureToOpen.showModal();

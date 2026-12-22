@@ -115,7 +115,7 @@ class LocalStudentAdmissionRouteTests(unittest.TestCase):
         cls.app = app
         from database import Database
         from staging_environment import ACTIVE
-        cls.folder = tempfile.TemporaryDirectory(dir=app.APP_DIR)
+        cls.folder = tempfile.TemporaryDirectory(dir=ACTIVE.root / "tmp" if ACTIVE else app.APP_DIR)
         cls.addClassCleanup(cls.folder.cleanup)
         path = Path(cls.folder.name) / 'routes.db'
         if ACTIVE is not None:
@@ -203,16 +203,22 @@ class LocalStudentAdmissionRouteTests(unittest.TestCase):
         self.assertIn('MacGregor State School', html)
         self.assertIn('"id": 1081', html)
 
-    def test_overview_places_unified_closure_before_management(self):
+    def test_overview_places_unified_closure_below_school_management(self):
         from types import SimpleNamespace
         html = self.app.student_detail_business_operations_html(
             SimpleNamespace(student_id='20260112', current_school=None), (), can_edit_profile=True,
-            closure_button='<button data-dialog-open="application-closure-dialog">结案</button>',
+            closure_button='<button data-dialog-open="application-closure-dialog">入学/结案</button>',
         )
         self.assertNotIn('>确认当前学校<', html)
         self.assertNotIn('确认入学（本地生）', html)
         self.assertIn('管理入读学校', html)
-        self.assertLess(html.index('>结案<'), html.index('管理入读学校'))
+        self.assertLess(html.index('管理入读学校'), html.index('>入学/结案<'))
+        self.assertIn('class="student-enrolment-actions"', html)
+
+    def test_closure_uses_student_access_and_leaves_material_routes_unchanged(self):
+        handler = self.handler()
+        self.assertEqual("students", handler.route_module_key("/students/20260112/applications/1/close"))
+        self.assertEqual("applications", handler.route_module_key("/students/20260112/applications/1/withdraw"))
 
     def test_management_page_explains_future_and_started_dates_and_initial_promotion(self):
         from student_lifecycle.workbench import EnrolmentWorkbenchContext, render_enrolment_workbench

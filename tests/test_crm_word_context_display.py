@@ -1,6 +1,5 @@
 import ast
 from pathlib import Path
-from types import SimpleNamespace
 from urllib.parse import quote
 from html import escape
 import unittest
@@ -8,17 +7,14 @@ import unittest
 ROOT=Path(__file__).resolve().parents[1]
 
 class StudentBusinessControlsTests(unittest.TestCase):
- def test_university_hides_local_admission_but_keeps_enrolment_management(self):
+ def test_enrolment_management_survives_a_missing_lifecycle_projection(self):
   tree=ast.parse((ROOT/'app.py').read_text())
   fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='student_detail_business_operations_html')
   ns={'quote':quote,'esc':escape}
   exec(compile(ast.fix_missing_locations(ast.Module(body=[fn],type_ignores=[])),'business-controls','exec'),ns)
-  view=SimpleNamespace(student_id='S1',current_school=None,current=SimpleNamespace(lifecycle_type='initial'))
-  html=ns[fn.name](view,[],can_edit_profile=True,higher_education=True)
-  self.assertNotIn('local_admission=yes',html)
+  html=ns[fn.name](None,[],can_edit_profile=True,student_id='S1',closure_button='<button>入学/结案</button>')
   self.assertIn('/students/S1/school-enrolments',html)
-  school=ns[fn.name](view,[],can_edit_profile=True)
-  self.assertIn('local_admission=yes',school)
+  self.assertLess(html.index('管理入读学校'),html.index('入学/结案'))
 
 class StudentTypeLabelsTests(unittest.TestCase):
  def test_type_is_a_label_and_does_not_change_the_legal_name(self):

@@ -10845,17 +10845,20 @@ def _lifecycle_module_disposition_form(module, management):
 
 
 def student_detail_business_operations_html(
-    lifecycle_view, module_statuses, *, management=None, can_edit_profile=False, closure_button="",
+    lifecycle_view, module_statuses, *, management=None, can_edit_profile=False,
+    student_id=None, closure_button="",
 ):
     """Retain original operations without emitting Lifecycle summary panels."""
-    if lifecycle_view is None:
+    if student_id is None and lifecycle_view is None:
         return closure_button
-    operations = [closure_button]
-    student_id = quote(str(lifecycle_view.student_id))
+    student_id = quote(str(student_id if student_id is not None else lifecycle_view.student_id))
+    school_actions = closure_button
     if can_edit_profile:
-        operations.append(
+        school_actions = (
             f'<a class="secondary button-link" href="/students/{student_id}/school-enrolments">管理入读学校</a>'
+            + closure_button
         )
+    operations = [f'<div class="student-enrolment-actions">{school_actions}</div>'] if school_actions else []
     for module in module_statuses or ():
         control = _lifecycle_module_disposition_form(module, management)
         if control:
@@ -28481,6 +28484,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return "reports"
         if path.startswith("/file-manager") or path.startswith("/files"):
             return "file_manager"
+        if re.fullmatch(r"/students/\d+/applications/\d+/close", path):
+            return "students"
         if re.match(r"^/students/\d+/applications", path) or "/upload-review/Applications" in path:
             return "applications"
         if "/offer" in path or path.startswith("/offers/"):
@@ -56130,7 +56135,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     school_id, school_name = self._student_enrolment_school()
                     SchoolEnrolmentService(db.path).confirm_local_admission(
                         student_id=str(student_id), school_id=school_id, school_name_snapshot=school_name,
-                        expected_cycle_id=cycle_id, actor_user_id=int(self.user["id"]), reason=reason,
+                        expected_cycle_id=cycle_id, actor_user_id=int(self.user["id"]),
+                        reason=reason or "已核实为本地生且学校已确认入学", closure_note=reason,
                         start_date=form_text_value(self.form, "start_date"),
                         school_confirmed=form_text_value(self.form, "school_confirmed") == "yes",
                         course_name_snapshot=form_text_value(self.form, "course_name_snapshot") or None,
@@ -56184,21 +56190,54 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return self.flash_redirect(target, message)
         return self.redirect(dialog_href)
 
-    def student_application_closure_dialog(self, student, cycle_id, *, final_school=""):
+    def student_application_closure_dialog(
+        self, student, cycle_id, *, final_school="", other_cycles=(),
+        unavailable_reason="", local_admission_href="",
+    ):
         from business_changes.snapshots import read_scope
         from cycle_closure import (
-            CLOSURE_LABELS, active_cycle_for_closure, closure_business_type,
+            active_cycle_business_rows, active_cycle_for_closure, closure_business_type,
             reviewed_transfer_letter, visa_scope_cases, visa_scope_review,
         )
 
         from prior_materials import engagement
 
         student_id = str(student["student_id"])
-        href = f"/students/{quote(student_id)}/applications/{int(cycle_id)}/close"
+        student_href = f"/students/{quote(student_id)}"
+        type_labels = {"initial": "首次申请", "transfer": "转学", "progression": "升学"}
         opened = (getattr(self, "query", {}).get("show_closure") or [""])[0] == "1"
         open_attribute = ' data-open-closure-on-load' if opened else ""
-        head = ('<div class="dialog-head"><h2 id="application-closure-title">结案</h2>'
+        head = (f'<dialog id="application-closure-dialog" class="application-closure-dialog"'
+                f' aria-labelledby="application-closure-title"{open_attribute}>'
+                '<div class="dialog-head"><h2 id="application-closure-title">入学/结案</h2>'
                 '<button type="button" class="icon-button" aria-label="关闭" data-dialog-close>×</button></div>')
+        identity = f'{esc(student_display_name(student))} · {esc(student_id)}'
+        if cycle_id is None:
+            links = []
+            if other_cycles:
+                with read_scope(db) as connection:
+                    candidates = active_cycle_business_rows(connection, other_cycles)
+                for candidate_id in other_cycles:
+                    candidate = candidates.get(candidate_id)
+                    if not candidate or candidate["student_id"] != student_id:
+                        continue
+                    try:
+                        label = type_labels.get(closure_business_type(candidate), "申请")
+                    except ValueError:
+                        label = "申请类型待核实"
+                    stream = "高等教育" if candidate["education_stream"] == "higher_education" else "中小学"
+                    link = f'{student_href}?application_cycle_id={candidate["id"]}&show_closure=1'
+                    links.append(
+                        f'<a class="secondary button-link" href="{esc(link)}">'
+                        f'第 {candidate["sequence_no"]} 轮 · {stream} · {label}</a>'
+                    )
+            if local_admission_href:
+                links.append(f'<a class="secondary button-link" href="{esc(local_admission_href)}">确认入学（本地生）</a>')
+            return (
+                f'{head}<p>{identity}</p><p role="status">{esc(unavailable_reason)}</p>'
+                f'<div class="row-actions">{"".join(links)}</div></dialog>'
+            )
+        href = f"{student_href}/applications/{int(cycle_id)}/close"
         try:
             with read_scope(db) as connection:
                 cycle = active_cycle_for_closure(connection, cycle_id, student_id)
@@ -56228,8 +56267,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                        AND coalesce(deleted_at,'')='' ORDER BY school_name"""
                 ).fetchall() if documents else ()
         except ValueError as error:
-            return (f'<dialog id="application-closure-dialog" aria-labelledby="application-closure-title"'
-                    f'{open_attribute}>{head}<p role="alert">{esc(str(error))}</p></dialog>')
+            return f'{head}<p>{identity}</p><p role="alert">{esc(str(error))}</p></dialog>'
         token = f'<input type="hidden" name="csrf" value="{esc(self.csrf)}">'
         visa_fields = ""
         if cases and can_access_module(self.user, "visa") and can_save_visa_record(self.user):
@@ -56267,20 +56305,27 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               <label>转学生效日期<input type="date" name="effective_date" required></label>
               <label><input type="checkbox" name="reviewed" value="yes" required>已核对教育局正式确认信和学校归属</label>
               <button class="secondary">确认转学获批</button></form></section>"""
-        options = ["family_abandoned", "other_failure"]
-        success = {"transfer": "transfer_completed", "progression": "progression_completed"}.get(business_type)
-        if success:
-            options.insert(0, success)
+        success = {"transfer": ("transfer_completed", "转学成功"),
+                   "progression": ("progression_completed", "升学成功")}.get(business_type)
         local_admission = (
             business_type == "initial" and cycle["education_stream"] == "school_education"
             and self._student_enrolment_write_allowed(student_id)
         )
         if local_admission:
-            options.insert(0, "admission_completed")
-        options = '<option value="">请选择实际结果</option>' + "".join(
-            f'<option value="{value}">{CLOSURE_LABELS[value]}</option>' for value in options
+            success = ("admission_completed", "入学成功（本地生）")
+        success_options = (
+            f'<optgroup label="成功结案"><option value="{success[0]}">{success[1]}</option></optgroup>'
+            if success else ""
         )
-        visa_check = '<label><input type="checkbox" name="visa_not_required" value="yes"> 本轮委托已完成且无需办理签证</label>' if success else ""
+        options = (
+            '<option value="">请选择实际结果</option>' + success_options
+            + '<optgroup label="失败结案"><option value="family_abandoned">家长放弃</option>'
+            '<option value="other_failure">其他（需填写具体原因）</option></optgroup>'
+        )
+        visa_check = (
+            '<label><input type="checkbox" name="visa_not_required" value="yes"> 本轮委托已完成且无需办理签证</label>'
+            if business_type in {"transfer", "progression"} else ""
+        )
         local_check = '<label><input type="checkbox" name="local_transfer" value="yes"> 本地生转学，已确认转入学校</label>' if business_type == "transfer" else ""
         admission_fields = ""
         if local_admission:
@@ -56297,7 +56342,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               <label>开始日期<input type="date" name="start_date" required></label>
               <label><input type="checkbox" name="school_confirmed" value="yes" required> 已核实为本地生且学校已确认入学</label>
             </fieldset>"""
-        type_label = {"initial": "首次申请", "transfer": "转学", "progression": "升学"}.get(business_type, "申请")
+        type_label = type_labels.get(business_type, "申请")
         is_first_engagement = cycle["sequence_no"] == 1 or (
             first_engagement is not None and first_engagement.current_cycle_id == cycle_id
         )
@@ -56310,10 +56355,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             message, kind = self.message()
             if message:
                 status_html = f'<p role="status" class="notice {esc(kind)}">{esc(message)}</p>'
-        body = f"""<dialog id="application-closure-dialog" class="application-closure-dialog"
-            aria-labelledby="application-closure-title"{open_attribute}>{head}
+        body = f"""{head}
             <dl class="application-closure-summary">
-              <div><dt>学生</dt><dd>{esc(student_display_name(student))} · {esc(student_id)}</dd></div>
+              <div><dt>学生</dt><dd>{identity}</dd></div>
               <div><dt>客户类型</dt><dd>{customer_type}</dd></div>
               <div><dt>当前申请类型</dt><dd>{type_label}</dd></div>
               <div><dt>申请轮次</dt><dd>第 {cycle["sequence_no"]} 轮</dd></div>
@@ -62110,77 +62154,62 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         current_status_text = student_stage_display_label(card_summary.stage_label)
         withdrawal_button = ""
         closure_cycle_id = None
+        other_closure_cycles = ()
+        closure_unavailable_reason = "当前账号没有结案权限。请联系负责顾问、经理或管理员。"
         withdrawal_projection = (workflow_projection_map or {}).get(str(student_id))
         if (withdrawal_projection and withdrawal_projection.stage_key == "07_school_response"
                 and withdrawal_projection.diagnostic):
             current_status_text = withdrawal_projection.diagnostic
         can_manage_withdrawal = can_manage_application_withdrawal(self.user, student)
-        if (
-            can_manage_withdrawal and requested_cycle is None
-            and withdrawal_projection is not None
-            and withdrawal_projection.state == "contract_pending"
-            and withdrawal_projection.cycle_id is None
-        ):
-            # A pending transfer contract can mask an existing application on the overview.
-            eligible_cycles = db.all(
-                """SELECT id FROM application_cycles WHERE student_id=? AND status='active'
-                   AND cycle_type IN ('initial','progression','transfer') ORDER BY id LIMIT 2""",
-                (student_id,),
-            )
-            if len(eligible_cycles) == 1:
-                connection = db.connect()
-                try:
-                    withdrawal_projection = load_student_workflow_projection_map(
-                        connection, (str(student_id),), cycle_id=eligible_cycles[0]["id"]
-                    ).get(str(student_id))
-                finally:
-                    db._release_connection(connection)
+        from cycle_closure import CLOSURE_LABELS, available as cycle_closure_available
+        if can_manage_withdrawal:
+            if cycle_closure_available(db):
+                eligible_cycles = tuple(row["id"] for row in db.all(
+                    """SELECT id FROM application_cycles WHERE student_id=? AND status='active'
+                       AND cycle_type IN ('initial','progression','transfer') ORDER BY sequence_no,id""",
+                    (student_id,),
+                ))
+                if requested_cycle in eligible_cycles:
+                    closure_cycle_id = requested_cycle
+                elif requested_cycle is None and len(eligible_cycles) == 1:
+                    closure_cycle_id = eligible_cycles[0]
+                else:
+                    other_closure_cycles = eligible_cycles
+                    if requested_cycle is not None:
+                        closure_unavailable_reason = "当前查看的申请轮次不可结案。"
+                        if eligible_cycles:
+                            closure_unavailable_reason += "请选择需要结案的进行中申请轮次。"
+                    elif eligible_cycles:
+                        closure_unavailable_reason = "有多个进行中的申请。请先选择需要结案的轮次。"
+                    else:
+                        closure_unavailable_reason = "这个学生当前没有可结案的申请轮次。"
+            else:
+                closure_unavailable_reason = "统一结案尚未启用。"
+                if (
+                    withdrawal_projection is not None and withdrawal_projection.state == "active"
+                    and withdrawal_projection.cycle_type in {"initial", "progression", "transfer"}
+                    and withdrawal_projection.cycle_id is not None
+                ):
+                    withdrawal_url = f"/students/{quote(str(student_id))}/applications/{withdrawal_projection.cycle_id}/withdraw"
+                    withdrawal_button = f'<a class="secondary button-link" href="{esc(withdrawal_url)}">终止本轮申请</a>'
         if (
             can_manage_withdrawal and withdrawal_projection is not None
             and withdrawal_projection.cycle_id is not None
+            and withdrawal_projection.state == "closed" and withdrawal_projection.outcome == "withdrawn"
         ):
             withdrawal_cycle_id = withdrawal_projection.cycle_id
-            if (
-                withdrawal_projection.state == "active"
-                and withdrawal_projection.cycle_type in {"initial", "progression", "transfer"}
-            ):
-                from cycle_closure import available as cycle_closure_available
-                closure_active = cycle_closure_available(db)
-                if closure_active:
-                    closure_cycle_id = withdrawal_cycle_id
-                else:
-                    withdrawal_url = f"/students/{quote(str(student_id))}/applications/{withdrawal_cycle_id}/withdraw"
-                    withdrawal_button = f'<a class="secondary button-link" href="{esc(withdrawal_url)}">终止本轮申请</a>'
-            elif withdrawal_projection.state == "closed" and withdrawal_projection.outcome == "withdrawn":
-                connection = db.connect()
-                try:
-                    can_reapply = can_start_reapplication(connection, str(student_id), withdrawal_cycle_id)
-                finally:
-                    db._release_connection(connection)
-                if can_reapply:
-                    current_status_text = "申请已终止"
-                    withdrawal_button = f"""<form method="post" action="/students/{esc(student_id)}/parent-link">
-                      <input type="hidden" name="csrf" value="{esc(self.csrf)}">
-                      <input type="hidden" name="intake_type" value="ordinary_new_application">
-                      <button class="secondary" type="submit">重新生成家长表单</button>
-                    </form>"""
-        if closure_cycle_id is None and can_manage_withdrawal:
-            from cycle_closure import available as cycle_closure_available
-            if cycle_closure_available(db):
-                # A round can be active before the first document/confirmed
-                # workflow stage. It still needs the same manual closure entry.
-                if requested_cycle is not None:
-                    available_cycles = db.all(
-                        "SELECT id FROM application_cycles WHERE student_id=? AND id=? AND status='active'",
-                        (student_id, requested_cycle),
-                    )
-                else:
-                    available_cycles = db.all(
-                        "SELECT id FROM application_cycles WHERE student_id=? AND status='active' ORDER BY id LIMIT 2",
-                        (student_id,),
-                    )
-                if len(available_cycles) == 1:
-                    closure_cycle_id = available_cycles[0]["id"]
+            connection = db.connect()
+            try:
+                can_reapply = can_start_reapplication(connection, str(student_id), withdrawal_cycle_id)
+            finally:
+                db._release_connection(connection)
+            if can_reapply:
+                current_status_text = "申请已终止"
+                withdrawal_button = f"""<form method="post" action="/students/{esc(student_id)}/parent-link">
+                  <input type="hidden" name="csrf" value="{esc(self.csrf)}">
+                  <input type="hidden" name="intake_type" value="ordinary_new_application">
+                  <button class="secondary" type="submit">重新生成家长表单</button>
+                </form>"""
         if (not withdrawal_button and closure_cycle_id is None and requested_cycle is None and can_manage_withdrawal
                 and can_manage_transfer_contract(self.user) and withdrawal_projection is not None
                 and withdrawal_projection.state == "contract_pending"):
@@ -62313,7 +62342,6 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     student_id, (workflow_projection_map or {}).get(str(student_id))
                 )
         status_card_stage = student_stage_display_label(card_summary.stage_label)
-        from cycle_closure import CLOSURE_LABELS, available as cycle_closure_available
         from dashboard_stage_presentation import stage_color
         stage_style = ""
         status_details = ""
@@ -62349,21 +62377,30 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               <span>留言和提醒</span>{followup_summary_html}{quick_add_html}{followup_tab_link_html}
             </div>'''
         preview_dialog = preview_dialog_html()
-        closure_button = ""
-        closure_dialog = ""
-        if closure_cycle_id is not None:
-            closure_button = (
-                '<button type="button" class="secondary button-link" '
-                'data-dialog-open="application-closure-dialog">结案</button>'
-            )
-            schools = card_summary.schools
-            final_school = schools.final_school_name if schools.application_cycle_id == closure_cycle_id else ""
-            closure_dialog = self.student_application_closure_dialog(student, closure_cycle_id, final_school=final_school)
+        closure_button = (
+            '<button type="button" class="secondary button-link" '
+            'aria-haspopup="dialog" aria-controls="application-closure-dialog" '
+            'data-dialog-open="application-closure-dialog">入学/结案</button>'
+        )
+        schools = card_summary.schools
+        final_school = schools.final_school_name if schools.application_cycle_id == closure_cycle_id else ""
+        local_admission_href = ""
+        if (
+            closure_cycle_id is None and not other_closure_cycles and requested_cycle is None and not visa_only
+            and not higher_education_experience["higher_education_active"]
+            and self._student_enrolment_write_allowed(student_id) and lifecycle_view is not None
+            and (lifecycle_view.current_school is None or getattr(lifecycle_view.current, "lifecycle_type", None) == "initial")
+        ):
+            local_admission_href = f"/students/{quote(str(student_id))}/school-enrolments/current?local_admission=yes"
+        closure_dialog = self.student_application_closure_dialog(
+            student, closure_cycle_id, final_school=final_school, other_cycles=other_closure_cycles,
+            unavailable_reason=closure_unavailable_reason, local_admission_href=local_admission_href,
+        )
         business_operations = closure_button if visa_only else student_detail_business_operations_html(
             lifecycle_view, workflow_module_statuses_override,
             management=workflow_module_management,
             can_edit_profile=can_edit_student_profile(self.user),
-            closure_button=closure_button,
+            student_id=student_id, closure_button=closure_button,
         )
         file_storage_status_text = {
             "pending": "待同步",
@@ -62405,7 +62442,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return summary_html
         body = f"""
         <link rel="stylesheet" href="/assets/student-followup-notes-v1.css?v=1">
-        <link rel="stylesheet" href="/assets/student-detail-summary-cards-v1.css?v=2">
+        <link rel="stylesheet" href="/assets/student-detail-summary-cards-v1.css?v=3">
         <link rel="stylesheet" href="/assets/student-lifecycle-phase6.css?v=3">
         <script defer src="/assets/student-lifecycle-phase6.js?v=3"></script>
         {summary_html}
