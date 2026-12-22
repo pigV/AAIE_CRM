@@ -43,9 +43,20 @@ class Word25UploadStatusTests(unittest.TestCase):
         for table,rows in before.items():self.assertEqual(rows,tuple(tuple(r) for r in self.db.all('SELECT * FROM '+table+' ORDER BY rowid')),table)
         return token
 
-    def test_matching_reviewed_coe_advances_without_inventing_payment(self):
+    def confirm_uploaded_coe(self):
+        from final_school_coe import historical_school_coe_rows
+
+        self.f.assert_coe_stage('09_waiting_coe', '待确认最终学校及 CoE')
+        self.assertEqual(0, self.db.one('SELECT count(*) FROM final_school_coe_confirmations')[0])
+        with self.db.read_snapshot() as conn:
+            row, = historical_school_coe_rows(conn, self.sid)
+        self.h.form = {'offer_event_id': str(row['offer_event_id']), 'evidence_reviewed': 'yes'}
+        self.assertEqual('success', self.h.student_coe_confirm_final_school('POST', self.sid, row['coe_id'])[2])
+
+    def test_explicitly_confirmed_coe_advances_without_inventing_payment(self):
         self.coe_chain()
-        self.assertEqual('10_visa_submission',self.f.stage())
+        self.confirm_uploaded_coe()
+        self.f.assert_coe_stage('10_visa_submission', 'CoE 已确认 · 等待递交 Visa')
         self.assertEqual(1,self.db.one('SELECT count(*) FROM final_school_coe_confirmations')[0])
         self.assertIsNone(self.db.one('SELECT payment_completed_at FROM cycle_final_acceptances')[0])
 
@@ -63,12 +74,81 @@ class Word25UploadStatusTests(unittest.TestCase):
 
     def test_offer_acceptance_document_and_matching_coe_complete_the_same_chain(self):
         self.coe_chain(signed_kind='OfferAcceptance')
-        self.assertEqual('10_visa_submission',self.f.stage())
+        self.confirm_uploaded_coe()
+        self.f.assert_coe_stage('10_visa_submission', 'CoE 已确认 · 等待递交 Visa')
         self.assertEqual(1,self.db.one('SELECT count(*) FROM final_school_coe_confirmations')[0])
 
     def test_two_signed_offers_require_explicit_final_selection(self):
         self.coe_chain(before_coe=lambda:self.f.review('Offer','SignedOffer',{'school_name':'Synthetic Word25 School'}))
         self.assertEqual(0,self.db.one('SELECT count(*) FROM cycle_final_acceptances')[0])
+
+    def test_expired_offer_stays_in_followups_until_its_cycle_closes(self):
+        from application_cycle import close_cycle
+        from dashboard_confirmed_stages import load_offer_followups
+
+        self.f.review('Offer', 'Offer', {'school_name': 'Synthetic University'})
+        offer_id = self.db.one('SELECT id FROM offers WHERE student_id=?', (self.sid,))[0]
+        self.db.execute(
+            "UPDATE offers SET offer_status='expired',offer_expiry_date='2000-01-01' WHERE id=?", (offer_id,),
+        )
+        with self.db.read_snapshot() as conn:
+            self.assertEqual([offer_id], [row['id'] for row in load_offer_followups(conn)])
+        with self.db.transaction() as conn:
+            close_cycle(conn, self.cycle, 'withdrawn', self.f.stamp, self.f.actor['id'])
+        with self.db.read_snapshot() as conn:
+            self.assertEqual([], load_offer_followups(conn))
+
+    def test_same_school_offer_receipts_show_one_deterministic_coe_confirmation(self):
+        from dashboard_confirmed_stages import load_offer_followups
+        from final_school_coe import historical_school_coe_rows
+
+        def extra_receipts():
+            for course_start in ('2027-01-27', '2028-01-27'):
+                self.f.review('Offer', 'Offer', {'school_name': 'Synthetic Word25 School'},
+                              extra={'extract_course_start_date_0': course_start})
+
+        self.coe_chain(before_coe=extra_receipts, can_select=False)
+        offer_events = self.db.all('SELECT id,legacy_offer_id FROM offer_received_events ORDER BY id')
+        self.assertEqual(3, len(offer_events))
+        self.db.execute("UPDATE offers SET offer_expiry_date='2000-01-01' WHERE student_id=?", (self.sid,))
+        with self.db.read_snapshot() as conn:
+            rows = historical_school_coe_rows(conn, self.sid)
+            self.assertEqual(1, len(rows))
+            self.assertEqual(tuple(event['legacy_offer_id'] for event in offer_events[:2]), rows[0]['legacy_offer_ids'])
+            self.assertEqual(offer_events[0]['id'], rows[0]['offer_event_id'])
+            self.assertEqual([offer_events[-1]['legacy_offer_id']], [row['id'] for row in load_offer_followups(conn)])
+        self.f.assert_coe_stage('09_waiting_coe', '待确认最终学校及 CoE')
+        review_html = self.h.coe_final_school_review(self.sid)
+        self.assertEqual(1, review_html.count('>确认最终学校及 CoE</button>'))
+        self.h.form = {'offer_event_id': str(rows[0]['offer_event_id']), 'evidence_reviewed': 'yes'}
+        self.assertEqual('success', self.h.student_coe_confirm_final_school('POST', self.sid, rows[0]['coe_id'])[2])
+        self.assertEqual(1, self.db.one('SELECT count(*) FROM final_school_coe_confirmations')[0])
+        self.f.assert_coe_stage('10_visa_submission', 'CoE 已确认 · 等待递交 Visa')
+        with self.db.read_snapshot() as conn:
+            self.assertEqual([offer_events[-1]['legacy_offer_id']], [row['id'] for row in load_offer_followups(conn)])
+
+    def test_other_school_and_explicitly_different_offer_course_are_not_merged(self):
+        from final_school_coe import historical_school_coe_rows, school_coe_review_candidates
+
+        def extra_offers():
+            city = self.db.one("SELECT id FROM school_cities WHERE city_name='Word25 City'")[0]
+            self.db.execute("""INSERT INTO schools(school_name,city_id,sector_key,school_type,state,created_at,updated_at)
+                VALUES('Synthetic Second School',?,'public','Secondary','VIC',?,?)""",
+                (city, self.f.stamp, self.f.stamp))
+            self.f.review('Offer', 'Offer', {'school_name': 'Synthetic Second School'})
+            self.f.review('Offer', 'Offer', {'school_name': 'Synthetic Word25 School'})
+            self.db.execute("UPDATE offers SET course_start_date='2028-01-01' WHERE id=(SELECT max(id) FROM offers)")
+
+        self.coe_chain(before_coe=extra_offers, can_select=False)
+        with self.db.read_snapshot() as conn:
+            rows = historical_school_coe_rows(conn, self.sid)
+            self.assertEqual(2, len(rows))
+            self.assertEqual(2, len({row['school_id'] for row in rows}))
+            self.assertTrue(all(len(row['legacy_offer_ids']) == 1 for row in rows))
+            self.assertFalse(school_coe_review_candidates(conn, (self.cycle,), unambiguous_only=True))
+        self.f.assert_coe_stage('08_offer_acceptance', '已有 CoE，待核对学校及课程')
+        self.db.execute("UPDATE student_documents SET is_active=0 WHERE student_id=? AND document_type='COE'", (self.sid,))
+        self.f.assert_coe_stage('08_offer_acceptance', '等待家长接受 Offer')
 
     def test_expired_offer_or_inactive_signed_attachment_never_auto_selects(self):
         self.coe_chain(before_coe=lambda:self.db.execute("UPDATE offers SET offer_expiry_date='2000-01-01' WHERE student_id=?",(self.sid,)))

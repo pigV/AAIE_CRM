@@ -187,6 +187,36 @@ class StudentLifecyclePhase6UIContracts(unittest.TestCase):
         self.assertIn("目标", render_record_context(contexts[100]))
         self.assertEqual("历史记录 · 办理状态待确认", render_record_context(contexts[101]))
 
+    def test_progression_component_resolves_distinct_coe_and_oshc_records(self):
+        from student_lifecycle.presentation import load_record_contexts
+
+        self.connection.execute("ALTER TABLE progression_pathway_components ADD COLUMN oshc_record_id INTEGER")
+        self.connection.execute("UPDATE progression_pathway_components SET oshc_record_id=201")
+        contexts = load_record_contexts(self.connection, "S1", "coe", (200, 201))
+        self.assertEqual((2, 2), tuple(contexts[record].cycle_id for record in (200, 201)))
+        self.assertEqual("Future University · Bachelor of Science", contexts[201].target_context)
+
+        self.connection.execute("UPDATE coe_oshc SET application_cycle_id=1 WHERE id=201")
+        context = load_record_contexts(self.connection, "S1", "coe", (201,))[201]
+        self.assertEqual((1, "HISTORICAL"), (context.cycle_id, context.record_context))
+
+    def test_visa_case_cycle_wins_over_reused_file_and_conflicts_stay_unassigned(self):
+        from student_lifecycle.presentation import load_record_contexts
+
+        self.connection.executescript("""
+            CREATE TABLE visas(id INTEGER PRIMARY KEY, student_id TEXT, file_path TEXT);
+            CREATE TABLE visa_cases(id INTEGER PRIMARY KEY, student_id TEXT, legacy_visa_id INTEGER, application_cycle_id INTEGER);
+            CREATE TABLE visa_case_documents(id INTEGER PRIMARY KEY, visa_case_id INTEGER, file_path TEXT);
+            INSERT INTO visas VALUES(10,'S1','legacy.pdf'),(11,'S1','reused.pdf'),(12,'S1','current.pdf');
+            INSERT INTO visa_cases VALUES(1,'S1',10,1),(2,'S1',NULL,2),(3,'S2',NULL,2);
+            INSERT INTO visa_case_documents VALUES(1,2,'legacy.pdf'),(2,1,'reused.pdf'),(3,2,'reused.pdf'),
+                 (4,2,'current.pdf'),(5,3,'reused.pdf');
+        """)
+        contexts = load_record_contexts(self.connection, "S1", "visa", (10, 11, 12))
+        self.assertEqual((1, "HISTORICAL"), (contexts[10].cycle_id, contexts[10].record_context))
+        self.assertEqual((None, "LEGACY_UNCONFIRMED"), (contexts[11].cycle_id, contexts[11].record_context))
+        self.assertEqual((2, "CURRENT"), (contexts[12].cycle_id, contexts[12].record_context))
+
     def test_record_context_fails_closed_for_cross_student_cycle_or_case(self):
         from student_lifecycle.presentation import load_record_contexts
 
@@ -288,7 +318,7 @@ class StudentLifecyclePhase6UIContracts(unittest.TestCase):
         summary = SimpleNamespace(
             lifecycle_type="transfer", student_name="Amy", stage_key="07_waiting_school",
             stage_label="等待学校回复", final_school_name=None, applying_year_level=None,
-            created_at=None, offer_course_start_date=None, visa_grant_date=None,
+            planned_intake_display=None, offer_course_start_date=None, visa_grant_date=None,
         )
         with mock.patch("app.student_management_actions_html", return_value=""):
             html = app.student_management_application_row_html(
@@ -304,7 +334,7 @@ class StudentLifecyclePhase6UIContracts(unittest.TestCase):
         summary = SimpleNamespace(
             lifecycle_type=None, student_name="Amy", stage_key="no_active_lifecycle",
             stage_label="No Active Lifecycle", final_school_name=None,
-            applying_year_level=None, created_at=None,
+            applying_year_level=None, planned_intake_display=None,
             offer_course_start_date=None, visa_grant_date=None,
         )
         with mock.patch("app.student_management_actions_html", return_value=""):

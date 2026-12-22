@@ -1,7 +1,9 @@
 """Real list reads must follow current facts while retaining filter semantics."""
 import unittest
+from html import unescape
 from html.parser import HTMLParser
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from tests import test_business_change_school_chain as fixture
 from business_changes.contracts import Subject
 from business_changes.versions import version_of
@@ -65,3 +67,22 @@ class StudentListSnapshotTests(unittest.TestCase):
         self.assertIn(f'selected_student_id={student_id}', html)
         self.assertIn(f'name="selected_student_id" value="{student_id}"', html)
         self.assertIn('data-business-sync-key="student-workbench-advanced">', html)
+
+    def test_snapshot_refresh_retains_intake_filter_and_excludes_other_intents(self):
+        self.db.execute(
+            """UPDATE students SET source_token='manual',
+               form_data_json=json_set(form_data_json,'$.manual_application_intent','transfer')
+               WHERE student_id=?""",
+            (self.f.sid,),
+        )
+        status, original = self.read(intake_intent="progression")
+        self.assertEqual(200, status)
+        original_html = original["data"]["fragments"]["student-list"]
+        raw_endpoint = original_html.split('data-business-sync-endpoint="', 1)[1].split('"', 1)[0]
+        self.h.query = parse_qs(urlsplit(unescape(raw_endpoint)).query)
+        self.assertEqual(["progression"], self.h.query["intake_intent"])
+        status, refreshed = self.h.business_change_snapshot("GET")
+        self.assertEqual(200, status)
+        refreshed_html = refreshed["data"]["fragments"]["student-list"]
+        self.assertNotIn(f'href="/students/{self.f.sid}"', refreshed_html)
+        self.assertIn('value="progression" selected', refreshed_html)

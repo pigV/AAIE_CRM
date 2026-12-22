@@ -81,6 +81,7 @@
 .visa-result-workspace .visa-result-item { display:grid; grid-template-columns:auto minmax(0,1fr); gap:6px 16px; padding:10px 14px; }
 .visa-result-item-head { grid-column:1/-1; }
 .visa-result-item-actions,.visa-result-item-details { margin:0; }
+.visa-result-item-actions:has(> .visa-result-upload[open]) { grid-column:1/-1; min-width:0; }
 .visa-result-item-details[open] { grid-column:1/-1; }
 @media(min-width:1101px) {
  .visa-result-workspace .visa-result-columns { grid-template-columns:minmax(0,1fr) minmax(330px,390px); gap:16px; }

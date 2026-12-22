@@ -440,6 +440,7 @@ body:has([data-student-management-application-summary]) {
     grid-template-columns: minmax(92px, 0.38fr) minmax(0, 1fr);
     gap: 10px;
     height: auto !important;
+    max-height: none;
     padding: 7px 0;
     border: 0;
   }

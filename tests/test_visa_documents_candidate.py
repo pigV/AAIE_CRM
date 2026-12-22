@@ -2,10 +2,16 @@
 import importlib
 import importlib.util
 import json
+from pathlib import Path
 import sqlite3
 import unittest
 
 STAMP = '2026-09-07T12:00:00+10:00'
+VISA_WORKSPACE_STAMP = '2026-12-21T12:00:00+11:00'
+VISA_WORKSPACE_GRANT = (
+    'Visa grant notification\nDate of grant: 15 December 2026\n'
+    'Length of stay: Until 15 March 2029\nSYNTHETIC LOCAL CRM FIXTURE FOR TESTING ONLY'
+)
 
 SCHEMA = '''
 CREATE TABLE users(id INTEGER PRIMARY KEY);
@@ -210,6 +216,98 @@ class VisaDocumentsCandidateTests(unittest.TestCase):
     def student_cycle(self):
         self.conn.execute("UPDATE visa_cases SET student_id='S1',application_cycle_id=1 WHERE id=1")
         self.conn.execute("INSERT INTO application_cycles(id,cycle_uid,student_id,cycle_type,sequence_no,status,opened_at,created_at,updated_at) VALUES(1,'C1','S1','initial',1,'active',?,?,?)",(STAMP,STAMP,STAMP))
+
+    def prepared_workspace_grant(self, *, student_document_id=None):
+        from business_changes.schema import install
+        from visa_document_lifecycle import KIND_CATEGORY
+
+        migration_root = Path(__file__).resolve().parents[1] / 'migrations'
+        for name in ('20260909_037_visa_document_metadata.sql', '20261221_074_application_cycle_closure.sql'):
+            self.conn.executescript((migration_root / name).read_text())
+        self.student_cycle()
+        self.conn.execute('ALTER TABLE visa_cases ADD COLUMN visa_type TEXT')
+        self.conn.execute("UPDATE visa_cases SET visa_type='Student (subclass 500)' WHERE id=1")
+        self.actor['occurred_at'] = VISA_WORKSPACE_STAMP
+        install(self.conn)
+        self.conn.execute('CREATE TABLE system_settings(key TEXT PRIMARY KEY,value TEXT)')
+        self.conn.execute("INSERT INTO system_settings VALUES('business_change_sync_v1','enabled')")
+        path = '/synthetic/prepared/synthetic-visa-grant.txt'
+        if student_document_id is not None:
+            self.conn.execute("INSERT INTO student_documents VALUES(?,'S1',?,'synthetic-visa-grant.txt',1,'VisaOther',?,1,'active')",
+                              (student_document_id, path, VISA_WORKSPACE_STAMP))
+        kind = self.service.propose_letter(VISA_WORKSPACE_GRANT)['document_kind']
+        document = self.service.register_document(
+            self.conn, 1, file_path=path, original_name='synthetic-visa-grant.txt', version=1,
+            sha256='a' * 64, category=KIND_CATEGORY[kind], category_confirmed=False,
+            student_document_id=student_document_id, **self.actor,
+        )
+        return self.service.save_extraction(self.conn, 1, document['id'], text=VISA_WORKSPACE_GRANT, **self.actor)
+
+    def assert_workspace_decision_pending(self):
+        from visa_document_lifecycle import case_projection
+
+        self.assertEqual('Pending', case_projection(self.conn, 1)['result_status'])
+        self.assertEqual(('active', None), tuple(self.conn.execute(
+            'SELECT status,outcome FROM application_cycles WHERE id=1',
+        ).fetchone()))
+        for table in ('visa_case_confirmed_decisions', 'visa_decision_events', 'application_cycle_closures'):
+            self.assertEqual(0, self.conn.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0])
+
+    def test_prepared_workspace_grant_closes_only_after_explicit_staff_confirmation(self):
+        from visa_document_lifecycle import active_documents, case_projection
+
+        extraction = self.prepared_workspace_grant()
+        document_id = extraction['document_id']
+        values = json.loads(extraction['proposed_json'])
+        self.assertEqual('grant_letter', active_documents(self.conn, 1)[0]['category'])
+        self.assertIsNone(active_documents(self.conn, 1)[0]['authority_category'])
+        self.assert_workspace_decision_pending()
+        self.service.confirm_letter(self.conn, 1, extraction['id'], values=values, **self.actor)
+        self.assert_workspace_decision_pending()
+        result = self.service.confirm_letter(
+            self.conn, 1, extraction['id'], values=values, confirm_case_document_category=True, **self.actor,
+        )
+        self.assertEqual(document_id, active_documents(self.conn, 1)[0]['id'])
+        self.assertEqual('grant_letter', active_documents(self.conn, 1)[0]['authority_category'])
+        self.assertEqual('Granted', case_projection(self.conn, 1)['result_status'])
+        self.assertEqual((1, 'grant', '2026-12-15'), tuple(self.conn.execute(
+            'SELECT application_cycle_id,decision_type,decision_date FROM visa_decision_events WHERE id=?',
+            (result['canonical_event_id'],),
+        ).fetchone()))
+        self.assertEqual(('closed', 'granted', 'visa_granted'), tuple(self.conn.execute('''
+            SELECT cycle.status,cycle.outcome,closure.result FROM application_cycles cycle
+            JOIN application_cycle_closures closure ON closure.application_cycle_id=cycle.id WHERE cycle.id=1
+        ''').fetchone()))
+
+    def test_workspace_confirmation_preserves_conflicting_manual_category(self):
+        from visa_document_lifecycle import active_documents
+        from visa_document_metadata import edit_document_metadata
+
+        extraction = self.prepared_workspace_grant()
+        edit_document_metadata(self.conn, 1, extraction['document_id'], category='other', **self.actor)
+        with self.assertRaisesRegex(ValueError, '文件分类'):
+            self.service.confirm_letter(
+                self.conn, 1, extraction['id'], values=json.loads(extraction['proposed_json']),
+                confirm_case_document_category=True, **self.actor,
+            )
+        self.assert_workspace_decision_pending()
+        self.assertEqual('other', active_documents(self.conn, 1)[0]['authority_category'])
+        self.assertEqual(0, self.conn.execute('SELECT COUNT(*) FROM visa_letter_reviews').fetchone()[0])
+
+    def test_workspace_confirmation_cannot_promote_linked_student_file_without_result_authority(self):
+        from visa_document_lifecycle import active_documents
+
+        extraction = self.prepared_workspace_grant(student_document_id=5)
+        with self.assertRaisesRegex(ValueError, '文件分类'):
+            self.service.confirm_letter(
+                self.conn, 1, extraction['id'], values=json.loads(extraction['proposed_json']),
+                confirm_case_document_category=True, **self.actor,
+            )
+        self.assert_workspace_decision_pending()
+        document, = active_documents(self.conn, 1)
+        self.assertEqual(5, document['student_document_id'])
+        self.assertIsNone(document['authority_category'])
+        self.assertEqual(0, self.conn.execute('SELECT COUNT(*) FROM visa_letter_reviews').fetchone()[0])
 
     def test_student_confirm_uses_canonical_exact_cycle_business_date(self):
         self.student_cycle()

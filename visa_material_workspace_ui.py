@@ -2,6 +2,7 @@
 from collections import OrderedDict
 from html import escape
 from urllib.parse import quote, urlencode
+from ui import material_upload_row
 from visa_document_processing_ui import document_return_context
 
 
@@ -105,6 +106,7 @@ def render_material_workspace(handler, student_id, case, rows, *, panel_id, titl
                     preview = (f'<a class="secondary button-link compact" data-material-resume '
                                f'href="/visa-management/cases/{case_id}/documents/{int(first["id"])}/file?download=1">下载文件</a>')
             if student_id:
+                file_input = f'<input type="file" name="files" aria-label="选择{escape(name)}文件" accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.heic" multiple required>'
                 upload = f'''<details class="visa-material-upload" data-material-upload-details>
                   <summary>上传到此项</summary>
                   <form method="post" enctype="multipart/form-data" action="{base}/material-items/{item_id}/files" data-material-upload>
@@ -112,8 +114,7 @@ def render_material_workspace(handler, student_id, case, rows, *, panel_id, titl
                     <input type="hidden" name="visa_tab" value="material_checklist">
                     <input type="hidden" name="return_anchor" value="{escape(row_id)}">
                     <input type="hidden" name="material_filter" value="{escape(active_filter)}">
-                    <label>选择{name and escape(name)}文件<input type="file" name="files" accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.heic" multiple required></label>
-                    <button class="primary" type="submit">确认上传</button>
+                    {material_upload_row(file_input, '确认上传')}
                   </form>
                 </details>'''
             else:

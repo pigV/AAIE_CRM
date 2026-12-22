@@ -373,7 +373,8 @@ def retire_letter_extraction(conn, case_id, extraction_id, *, reason, occurred_a
 
 
 @synchronized_visa_write
-def confirm_letter(conn, case_id, extraction_id, *, values, actor_user_id, occurred_at):
+def confirm_letter(conn, case_id, extraction_id, *, values, actor_user_id, occurred_at,
+                   confirm_case_document_category=False):
     """Append a staff review, then decide through canonical authority atomically.
 
     A student-linked case requires its explicit cycle. A standalone applicant case
@@ -439,6 +440,28 @@ def confirm_letter(conn, case_id, extraction_id, *, values, actor_user_id, occur
         canonical_id = None
         from visa_document_lifecycle import active_documents
         expected_category = {"grant": "grant_letter", "refusal": "refusal_letter"}.get(kind)
+        proposed = json.loads(extraction['proposed_json'])
+        if expected_category and confirm_case_document_category:
+            current_document = next(
+                (row for row in active_documents(conn, case_id) if row["id"] == document["id"]), None,
+            )
+            if not current_document:
+                raise ValueError("官方结果文件已失效，请从本案的有效文件中重新核对。")
+            if current_document["authority_category"] != expected_category:
+                # The workspace review explicitly confirms both the exact
+                # directly uploaded letter and its deterministically detected
+                # result type. Do not reclassify a linked, manually classified
+                # or conflicting document through this action.
+                if (document.get("student_document_id") or current_document["manual_category"]
+                        or current_document["category"] != expected_category
+                        or extraction["extraction_method"] != "deterministic_letter_text_v1"
+                        or proposed.get("document_kind") != kind or proposed.get("decision_type") != kind):
+                    raise ValueError("文件分类与官方结果不一致，请先核对该文件的分类及归属。")
+                from visa_document_metadata import edit_document_metadata
+                edit_document_metadata(
+                    conn, case_id, document["id"], category=expected_category,
+                    actor_user_id=actor_user_id, occurred_at=occurred_at,
+                )
         project_decision = bool(expected_category) and any(
             row["id"] == document["id"] and row["authority_category"] == expected_category
             for row in active_documents(conn, case_id)
@@ -447,7 +470,6 @@ def confirm_letter(conn, case_id, extraction_id, *, values, actor_user_id, occur
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='visa_result_status_current'"
         ).fetchone():
             label = 'Granted' if kind == 'grant' else 'Refused'
-            proposed = json.loads(extraction['proposed_json'])
             if kind == "refusal" and project_decision:
                 from visa_result_status import record_manual_result, result_summary
 

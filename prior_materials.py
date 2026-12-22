@@ -11,6 +11,7 @@ from uuid import uuid4
 from business_changes.snapshots import read_scope
 from nas import NasSafetyError, ensure_within
 from security import now_iso
+from ui import material_upload_row
 
 # The original link is authoritative for parent submissions, including corrections.
 INTENT_SQL = """CASE WHEN s.source_token='manual' THEN
@@ -41,6 +42,25 @@ FIELDS = {
             'receipt_date':'收据日期','receipt_amount':'收据金额'},
     'visa': {'visa_type':'签证类别','visa_grant_date':'签发日期','visa_expiry_date':'到期日期'},
 }
+COE_ARCHIVE_FIELD_TYPES = {
+    'school_name': {'COE', 'COE_CAAW', 'CAAW'},
+    'coe_course': {'COE'},
+    'coe_provider': set(),
+    'coe_number': set(),
+    'coe_issued_date': set(),
+    'oshc_policy_issue_date': set(),
+}
+
+
+def coe_archive_field_types(api, field):
+    return COE_ARCHIVE_FIELD_TYPES.get(field, api.EXTRACTION_FIELD_DOCUMENT_TYPES.get(field, set()))
+
+
+def visible_fields(api, module, kind):
+    if module != 'coe':
+        return FIELDS[module]
+    return {field: label for field, label in FIELDS[module].items()
+            if kind in coe_archive_field_types(api, field)}
 
 
 @dataclass(frozen=True)
@@ -232,7 +252,14 @@ def handle(api, handler, method, sid, module, action, record_id=None):
                             raise ValueError('请选择文件类型')
                     elif kind != row['kind']:
                         raise ValueError('文件类别不匹配')
-                    data = {k:str(handler.form.get(k,'')).strip()[:500] for k in FIELDS[module]}
+                    data = dict(json.loads(row['extracted_json'])['values'])
+                    for field, label in visible_fields(api, module, kind).items():
+                        if field not in handler.form:
+                            continue
+                        if field.endswith('_date'):
+                            data[field] = api.crm_normalized_date_form_value(handler.form, field, label)
+                        else:
+                            data[field] = str(handler.form[field]).strip()[:500]
                     result = conn.execute("""UPDATE prior_materials SET kind=?,reviewed_json=?,
                         reviewed_by=?,reviewed_at=? WHERE id=? AND student_id=? AND first_cycle_id=?
                         AND module=? AND reviewed_at IS NULL AND voided_at IS NULL""",
@@ -284,9 +311,10 @@ def panel(api, handler, sid, module, history=False):
     parts = [f'<section class="panel" id="prior-{module}"><h3>{title}</h3>',
              f'<p>首次委托 · {"转学" if owner.intent=="transfer" else "升学"} · 仅归档委托前已有的文件，不计入本次申请进度。</p>']
     if not history and can('upload'):
-        parts.append(f"""<form class="upload-box" method="post" enctype="multipart/form-data"
-            action="{base}/upload">{csrf}<input type="file" name="file" multiple required
-            accept=".pdf,.docx,.txt,.jpg,.jpeg,.png"><button class="primary">上传原有材料并核对</button></form>""")
+        file_input = ('<input type="file" name="file" multiple required '
+                      'accept=".pdf,.docx,.txt,.jpg,.jpeg,.png" aria-label="选择原有材料">')
+        parts.append(f'<form class="material-upload-form" method="post" enctype="multipart/form-data" '
+                     f'action="{base}/upload">{csrf}{material_upload_row(file_input, "上传并核对")}</form>')
     stamp = api.content_created_datetime_display
     first_pending = True
     group = None
@@ -300,7 +328,8 @@ def panel(api, handler, sid, module, history=False):
         if label != group:
             parts.append(f'<h4>{escape(label)}</h4>')
             group = label
-        values = json.loads(row['reviewed_json']) if done else json.loads(row['extracted_json'])['values']
+        extraction = json.loads(row['extracted_json'])
+        values = json.loads(row['reviewed_json']) if done else extraction['values']
         parts.append(f"""<article {anchor} class="panel prior-file"><div class="prior-file-head"><div><strong>{escape(row['original_name'])}</strong>
             <small>#{rid} · {escape(row['uploader'] or str(row['uploaded_by']))} · {stamp(row['uploaded_at'])}</small>
             </div><div class="prior-actions">""")
@@ -320,28 +349,36 @@ def panel(api, handler, sid, module, history=False):
             if module == 'coe':
                 options = ''.join(f'<option {"selected" if k == row["kind"] else ""}>{escape(k)}</option>'
                                   for k in api.module_document_types('COE + OSHC'))
-                parts.append(f'<label>文件类型<select name="kind">{options}</select></label>')
-            source = json.loads(row['extracted_json']).get('source')
+                parts.append(f'<label>文件类型<select name="kind" data-prior-review-kind>{options}</select></label>')
+            source = extraction.get('source')
             if source:
                 parts.append(f'<small>{escape(source)}</small>')
-            extra = []
-            for k, text in FIELDS[module].items():
-                field = f'<label>{text}<input name="{k}" maxlength="500" value="{escape(values.get(k,""))}"></label>'
-                allowed = api.EXTRACTION_FIELD_DOCUMENT_TYPES.get(k)
-                if module == 'coe' and k in ('school_name','coe_number'):
-                    allowed = {'COE','COE_CAAW','CAAW'}
-                if allowed and row['kind'] not in allowed and not values.get(k):
-                    extra.append(field)
+            for field, text in FIELDS[module].items():
+                wrapper = ''
+                disabled = False
+                if module == 'coe':
+                    allowed = coe_archive_field_types(api, field)
+                    if not allowed:
+                        continue
+                    disabled = row['kind'] not in allowed
+                    kinds = ' '.join(sorted(allowed))
+                    hidden = ' hidden' if disabled else ''
+                    wrapper = f'<div data-prior-review-for="{kinds}"{hidden}>'
+                value = values.get(field, '')
+                if field.endswith('_date'):
+                    control = api.crm_display_date_input(field, value)
                 else:
-                    parts.append(field)
-            if extra:
-                parts.append('<details class="full"><summary>其他类型字段</summary><div class="dialog-grid">'+''.join(extra)+'</div></details>')
+                    control = f'<input name="{field}" maxlength="500" value="{escape(value)}">'
+                if disabled:
+                    control = control.replace('<input', '<input disabled', 1)
+                parts.append(f'{wrapper}<label>{text}{control}</label>' + ('</div>' if wrapper else ''))
             parts.append('</div><button class="primary">确认原件信息</button></form></details>')
         else:
             if done and not void:
                 parts.append('<details class="prior-reviewed"><summary>查看已核对信息</summary>')
             parts.append('<p>'+('待核对 · ' if not done and not void else '')+' · '.join(
-                f'{text} {escape(values[k])}' for k,text in FIELDS[module].items() if values.get(k))+'</p>')
+                f'{text} {escape(api.display_date_value(values[field]) if field.endswith("_date") else values[field])}'
+                for field, text in visible_fields(api, module, row['kind']).items() if values.get(field))+'</p>')
             if done and not void:
                 parts.append('</details>')
         if not void and not history and can('void'):

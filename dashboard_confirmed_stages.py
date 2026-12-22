@@ -37,6 +37,9 @@ DISTRIBUTION_HIDDEN_STAGES = frozenset({"visa_result_needs_review"})
 SCHOOL_APPLICATION_CLOSED = "school_application_closed"
 VISA_GRANTED = "visa_granted"
 OFFER_EXPIRED = "offer_expired"
+PENDING_COE_CONFIRMATION = "待确认最终学校及 CoE"
+COE_UPLOAD_NEEDS_REVIEW = "已有 CoE，待核对学校及课程"
+COE_CONFIRMED = "CoE 已确认"
 WAITING_SCHOOL_RESPONSE = {"submitted", "interview", "test", "waiting_list", "additional_documents"}
 PROFILE_ONLY_STAGES = {SCHOOL_APPLICATION_CLOSED, OFFER_EXPIRED, VISA_GRANTED}
 
@@ -67,6 +70,18 @@ STAGE_DETAILS = {
     for index, (key, label, destination) in enumerate(STAGES, 1)
 }
 STAGE_DETAILS["visa_result_needs_review"] = (len(STAGES) + 1, "签证材料需核实", "visa")
+
+
+def confirmed_stage_label(key, detail):
+    label = STAGE_DETAILS[key][1]
+    parts = detail.split(" · ")
+    if key == "09_waiting_coe" and PENDING_COE_CONFIRMATION in parts:
+        return PENDING_COE_CONFIRMATION
+    if COE_UPLOAD_NEEDS_REVIEW in parts:
+        return COE_UPLOAD_NEEDS_REVIEW
+    if key == "10_visa_submission" and COE_CONFIRMED in parts:
+        return f"{COE_CONFIRMED} · {label}"
+    return label
 
 
 def held_case_cycles(connection, cycle_ids):
@@ -103,7 +118,7 @@ def held_case_cycles(connection, cycle_ids):
 
 def load_offer_followups(connection):
     """Read the exact Offer records eligible for an expiry or missing-date reminder."""
-    rows = _rows(connection, """
+    rows = tuple(_rows(connection, """
         SELECT offer.*,student.passport_first_name,student.passport_last_name,student.consultant_id
           FROM offers offer JOIN students student ON student.student_id=offer.student_id
           JOIN application_cycles cycle ON cycle.id=offer.application_cycle_id
@@ -111,7 +126,7 @@ def load_offer_followups(connection):
          WHERE coalesce(student.deleted_at,'')=''
            AND lower(coalesce(offer.offer_status,'')) NOT IN (
               'accepted','offeraccepted','signed','signed_received','rejected','declined','not_proceeding',
-              'withdrawn','cancelled','canceled','void','voided','superseded','invalid_record','expired'
+              'withdrawn','cancelled','canceled','void','voided','superseded','invalid_record'
            )
            AND coalesce(offer.accepted_date,'')='' AND coalesce(offer.signed_offer_file_path,'')=''
            AND NOT EXISTS (
@@ -120,19 +135,13 @@ def load_offer_followups(connection):
                    AND choice.application_cycle_id=cycle.id AND choice.acceptance_status='active'
                 WHERE event.application_cycle_id=cycle.id AND event.legacy_offer_id=offer.id
            )
-    """, ())
+    """, ()))
     cycle_ids = tuple(dict.fromkeys(row["application_cycle_id"] for row in rows))
     if not cycle_ids:
         return []
     from final_school_coe import school_coe_review_candidates
-    matches = school_coe_review_candidates(connection, cycle_ids, unambiguous_only=True)
-    events = {row["offer_event_id"] for row in matches}
-    suppressed = set()
-    if events:
-        marks = ",".join("?" for _ in events)
-        suppressed = {row[0] for row in connection.execute(
-            f"SELECT legacy_offer_id FROM offer_received_events WHERE id IN ({marks})", tuple(events),
-        )}
+    matches = school_coe_review_candidates(connection, cycle_ids, unambiguous_only=True, include_confirmed=True)
+    suppressed = {offer_id for row in matches for offer_id in row["legacy_offer_ids"]}
     return [row for row in rows if row["id"] not in suppressed]
 
 
@@ -400,7 +409,7 @@ def load_dashboard_stages(connection, cycle_ids):
             cycle_ids,
         ))
 
-    invalid = "('void','voided','cancelled','canceled','rejected','declined','withdrawn','superseded','expired','invalid_record')"
+    invalid = "('void','voided','cancelled','canceled','rejected','declined','withdrawn','superseded','invalid_record')"
     progression_targets = {}
     for cycle_id, status in connection.execute(f"""
         SELECT cycle.id, target.application_status FROM application_cycles cycle
@@ -416,13 +425,15 @@ def load_dashboard_stages(connection, cycle_ids):
     for row in _rows(connection, f"""
         SELECT event.id,event.application_cycle_id,legacy.offer_expiry_date,event.school_name_snapshot,
                lower(trim(coalesce(legacy.offer_status,higher.status,''))) IN ('accepted','offeraccepted','offer_accepted') AS document_accepted,
+               lower(trim(coalesce(legacy.offer_status,'')))='expired' AS legacy_expired,
                event.school_id,event.public_application_group_id,event.private_application_id,
                higher.application_id AS higher_application_id,
                (lower(coalesce((SELECT change.state FROM offer_received_event_state_events change
                       WHERE change.offer_received_event_id=event.id
                       ORDER BY change.occurred_at DESC,change.id DESC LIMIT 1),'active')) IN {invalid}
                  OR lower(trim(coalesce(legacy.offer_status,''))) IN {invalid}
-                 OR lower(trim(coalesce(higher.status,''))) IN {invalid}) AS invalid
+                 OR lower(trim(coalesce(higher.status,''))) IN {invalid}
+                 OR lower(trim(coalesce(higher.status,'')))='expired') AS invalid
           FROM offer_received_events event
           LEFT JOIN offers legacy ON legacy.id=event.legacy_offer_id
           LEFT JOIN higher_education_offers higher ON higher.id=event.higher_education_offer_id
@@ -522,15 +533,21 @@ def load_dashboard_stages(connection, cycle_ids):
     received_progression_offers = _received_progression_offer_cycles(connection,cycle_ids,today)
     contract_decisions = stage_decisions(connection, "cycle_contract_requirement_confirmed", cycle_ids)
     pathway_returns = stage_decisions(connection, "progression_school_return_confirmed", cycle_ids)
-    from final_school_coe import school_coe_review_candidates
+    from final_school_coe import current_school_coe_upload_cycles, school_coe_review_candidates
+    coe_upload_cycles = tuple(cycle_id for cycle_id, fact in facts.items()
+                              if fact.coe_exists and not fact.final_school_coe_confirmed
+                              and fact.cycle_type == "initial" and fact.education_stream == "school_education")
     review_cycles = {
         row["application_cycle_id"] for row in school_coe_review_candidates(
-            connection, tuple(cycle_id for cycle_id, fact in facts.items()
-                              if fact.coe_exists and not fact.final_acceptance_selected
-                              and fact.cycle_type == "initial" and fact.education_stream == "school_education"),
+            connection, tuple(cycle_id for cycle_id in coe_upload_cycles if not facts[cycle_id].final_acceptance_selected),
             unambiguous_only=True,
         )
     }
+    unresolved_uploads = current_school_coe_upload_cycles(
+        connection, tuple(cycle_id for cycle_id in coe_upload_cycles
+                          if cycle_id not in review_cycles and facts[cycle_id].final_school_coe_issue != PENDING_COE_CONFIRMATION),
+        today=today,
+    )
     stages = {}
     for cycle_id, fact in facts.items():
         choice = acceptance.get(cycle_id)
@@ -553,10 +570,11 @@ def load_dashboard_stages(connection, cycle_ids):
             offer for offer in current_offers
             if not offer["document_accepted"]
             and (not choice or not choice["active"] or offer["id"] != choice["offer_received_event_id"])
-            and expiry_dates[offer["id"]] and expiry_dates[offer["id"]] < today
+            and (offer["legacy_expired"] or (expiry_dates[offer["id"]] and expiry_dates[offer["id"]] < today))
         ]
         valid_offer = any(
-            not offer["offer_expiry_date"] or (expiry_dates[offer["id"]] or "") >= today
+            not offer["legacy_expired"]
+            and (not offer["offer_expiry_date"] or (expiry_dates[offer["id"]] or "") >= today)
             for offer in current_offers
         ) or cycle_id in received_progression_offers or cycle_id in legacy_he_offers
         accepted = bool(choice and choice["active"]) or cycle_id in legacy_accepted_coe
@@ -569,7 +587,8 @@ def load_dashboard_stages(connection, cycle_ids):
             offer_hold = offer_hold or any(
                 part["offer_status"] != "accepted" or
                 not cycle_offers.get(part["canonical_offer_event_id"]) or
-                cycle_offers[part["canonical_offer_event_id"]]["invalid"]
+                cycle_offers[part["canonical_offer_event_id"]]["invalid"] or
+                cycle_offers[part["canonical_offer_event_id"]]["legacy_expired"]
                 for part in pathway
             )
             confirmed_coe = accepted and all(
@@ -643,9 +662,11 @@ def load_dashboard_stages(connection, cycle_ids):
         if document_accepted and not accepted and not offer_hold and not visas.get(cycle_id) and not visa_only:
             # Document acceptance does not select a final school or complete its CoE review.
             resolved = ("09_waiting_coe", "Offer 已接受")
-        pending_coe = cycle_id in review_cycles or fact.final_school_coe_issue == "待确认最终学校及 CoE"
+        pending_coe = not confirmed_coe and (
+            cycle_id in review_cycles or fact.final_school_coe_issue == PENDING_COE_CONFIRMATION
+        )
         if pending_coe and not visa_only and not offer_hold and not visas.get(cycle_id):
-            resolved = ("09_waiting_coe", "待确认最终学校及 CoE")
+            resolved = ("09_waiting_coe", PENDING_COE_CONFIRMATION)
         elif not visa_only and (responses or expired_offers) and not waiting_for_school and not valid_offer and not (accepted or document_accepted) and not (
             offer_hold or visas.get(cycle_id) in {"lodged", "granted", "refused", "withdrawn"}
         ):
@@ -656,6 +677,14 @@ def load_dashboard_stages(connection, cycle_ids):
                 resolved = (OFFER_EXPIRED, "Offer 已过期，待跟进")
             else:
                 resolved = None
+        if confirmed_coe and not visa_only and resolved and resolved[0] == "10_visa_submission":
+            resolved = (resolved[0], COE_CONFIRMED)
+        if (cycle_id in unresolved_uploads and resolved and not visa_only and not offer_hold
+                and not visas.get(cycle_id) and resolved[0] in {
+                    "07_school_response", "08_offer_acceptance", "offer_acceptance_steps", "09_waiting_coe", OFFER_EXPIRED,
+                }):
+            key, detail = resolved
+            resolved = (key, " · ".join(filter(None, (COE_UPLOAD_NEEDS_REVIEW, detail))))
         if accepted and resolved and resolved[0] in {
             "offer_acceptance_steps", "09_waiting_coe", "10_visa_submission"
         }:

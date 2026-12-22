@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from typing import Iterable
 
 from dashboard_confirmed_stages import (
-    PROFILE_ONLY_STAGES, STAGE_DETAILS, VISA_GRANTED, held_case_cycles, load_confirmed_cycle_stages,
+    PROFILE_ONLY_STAGES, STAGE_DETAILS, VISA_GRANTED, confirmed_stage_label, held_case_cycles, load_confirmed_cycle_stages,
     verified_transfer_contract_for_intake_cycle,
 )
 from workflow_projection import load_current_workflow_projection
@@ -299,7 +299,8 @@ def load_student_workflow_projection_map(
                     stage_key, stage_label, blocker, stage_order = result[0], result[1], None, 0
                 else:
                     stage_key, blocker = result
-                    stage_order, stage_label, _ = STAGE_DETAILS[stage_key]
+                    stage_order = STAGE_DETAILS[stage_key][0]
+                    stage_label = confirmed_stage_label(stage_key, blocker)
             else:
                 stage_key, stage_label, blocker = override or (
                     projection.stage_key, projection.stage_title, projection.blocker

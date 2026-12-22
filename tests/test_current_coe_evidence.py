@@ -56,6 +56,21 @@ class CurrentCoEUploadTests(unittest.TestCase):
         records = self.db.all("SELECT * FROM coe_oshc WHERE student_id=?", (sid,))
         self.assertNotIn(f'/students/{sid}/coe/{previous["id"]}/update', handler.coe_panel(sid, records))
 
+    def test_student_detail_places_inactive_newer_revision_after_active_file(self):
+        older = self.upload("Synthetic Junior Secondary", "2027-01-01")
+        newer = self.upload("Synthetic Junior Secondary", "2027-02-01")
+        with self.db.transaction() as conn:
+            conn.execute(
+                """UPDATE student_documents SET is_active=0, document_status='voided', voided_at=?
+                   WHERE file_path=?""", (self.chain.stamp, newer["file_path"]),
+            )
+        records = self.db.all("SELECT * FROM coe_oshc WHERE student_id=?", (self.chain.sid,))
+        html = self.chain.h.coe_panel(self.chain.sid, records)
+        self.assertLess(
+            html.index(f'/coe-oshc/{older["id"]}/preview'),
+            html.index(f'/coe-oshc/{newer["id"]}/preview'),
+        )
+
     def test_two_cycles_keep_their_own_current_coe(self):
         initial = self.upload("Secondary (7-10)", "2027-01-01")
         other = dict(self.db.one("SELECT * FROM application_cycles WHERE id=?", (self.chain.cycle,)))

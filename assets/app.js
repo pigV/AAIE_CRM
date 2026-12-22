@@ -720,7 +720,7 @@
 
   qa('input[type="file"]').forEach((input) => {
     if (input.matches("[data-contract-signed-file]")) return;
-    if (input.closest("[data-file-drop-zone]")) return;
+    if (input.closest("[data-file-drop-zone], .material-upload-row")) return;
     let zone = input.closest("label");
     if (!zone || zone.classList.contains("choice")) {
       zone = document.createElement("label");
@@ -770,6 +770,27 @@
       input.dispatchEvent(new Event("change", { bubbles: true }));
     });
     describeFiles();
+  });
+
+  // Material tabs can be replaced by the student and Visa workspaces after page load.
+  ["dragover", "dragleave", "drop"].forEach((eventName) => {
+    document.addEventListener(eventName, (event) => {
+      const row = event.target.closest?.(".material-upload-row");
+      const input = row?.querySelector('input[type="file"]');
+      if (!input || input.disabled) return;
+      event.preventDefault();
+      row.classList.toggle("is-dragover", eventName === "dragover");
+      const files = event.dataTransfer?.files;
+      if (eventName !== "drop" || !files?.length) return;
+      if (input.multiple || files.length === 1) {
+        input.files = files;
+      } else {
+        const selection = new DataTransfer();
+        selection.items.add(files[0]);
+        input.files = selection.files;
+      }
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
   });
 
   const parseAustralianAddress = (address) => {
@@ -3081,6 +3102,15 @@
   qa("[data-document-type-select]").forEach((select) => {
     updateExtractionReview(select);
     select.addEventListener("change", () => updateExtractionReview(select));
+  });
+
+  document.addEventListener("change", ({ target }) => {
+    if (!target.matches?.("[data-prior-review-kind]")) return;
+    qa("[data-prior-review-for]", target.form).forEach((field) => {
+      const visible = field.dataset.priorReviewFor.split(" ").includes(target.value);
+      field.hidden = !visible;
+      q("input", field).disabled = !visible;
+    });
   });
 
   const businessFormStamp = data => JSON.stringify(Array.from(data, ([key, value]) => [key,

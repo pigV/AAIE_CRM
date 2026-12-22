@@ -17,6 +17,7 @@ from application_cycle import create_student_cycle
 from database import Database
 from workflow_cutover import activate_workflow_v2,REQUIRED_EVIDENCE_KEYS
 from school_plan_lifecycle import activate_created_report,normalize_parent_decision,save_parent_confirmation
+from student_workflow_projection import load_student_workflow_projection_map
 from workflow_application_service import create_private_application,submit_private_application
 from workflow_offer_events import select_final_acceptance,record_final_school_submission
 from student_application_stage_distribution import load_application_stage_result_map
@@ -75,6 +76,13 @@ class SchoolMaterialChainTests(unittest.TestCase):
     def stage(self):
         with self.db.read_snapshot() as conn:return load_application_stage_result_map(conn,[self.sid])[self.sid].key
 
+    def assert_coe_stage(self, key, label):
+        with self.db.read_snapshot() as conn:
+            profile = load_student_workflow_projection_map(conn, [self.sid])[self.sid]
+            student_list = load_application_stage_result_map(conn, [self.sid])[self.sid]
+        self.assertEqual((key, label), (profile.stage_key, profile.stage_label))
+        self.assertEqual((key, label), (student_list.key, student_list.label))
+
     def review(self,module,kind,context=None,extra=None):
         data=self.pdf('SYNTHETIC ONLY - '+kind)
         token=app.create_upload_review(self.sid,module,[app.Upload('files',kind+'.pdf','application/pdf',data)],self.actor,context or {})
@@ -131,10 +139,11 @@ class SchoolMaterialChainTests(unittest.TestCase):
                 signed_offer_completed_at=self.stamp,payment_completed_at=self.stamp)
             record_final_school_submission(conn,accepted.id,submitted_at=self.stamp,submission_channel='synthetic manual review',submission_reference='SYNTHETIC ONLY',actor_user_id=1)
         self.assertEqual('09_waiting_coe',self.stage())
+        self.assert_coe_stage('09_waiting_coe', '等待 CoE')
         coe_doc=self.review('COE + OSHC','COE',{'school_name':self.school},
             {'intake_defer_0':'1','extract_coe_provider_0':self.school,'extract_school_name_0':self.school,'extract_coe_course_0':'Secondary Year 10',
              'extract_coe_start_date_0':'2027-01-25','extract_coe_end_date_0':'2035-12-31'})
-        self.assertEqual('09_waiting_coe',self.stage())
+        self.assert_coe_stage('09_waiting_coe', '待确认最终学校及 CoE')
         self.assertEqual(0, self.db.one('SELECT count(*) FROM final_school_coe_confirmations')[0])
         html = self.h.coe_panel(self.sid, self.db.all("SELECT * FROM coe_oshc WHERE student_id=?", (self.sid,)))
         self.assertIn("confirm-final-school", html)
@@ -142,7 +151,9 @@ class SchoolMaterialChainTests(unittest.TestCase):
         coe_id = self.db.one("SELECT id FROM coe_oshc WHERE student_id=?", (self.sid,))[0]
         self.h.form = {"acceptance_id": str(accepted.id), "evidence_reviewed": "yes"}
         self.assertEqual("success", self.h.student_coe_confirm_final_school("POST", self.sid, coe_id)[2])
-        self.assertEqual('10_visa_submission',self.stage())
+        self.assert_coe_stage('10_visa_submission', 'CoE 已确认 · 等待递交 Visa')
+        self.db.execute("UPDATE offers SET offer_status='expired',offer_expiry_date='2000-01-01' WHERE id=?", (offer,))
+        self.assert_coe_stage('10_visa_submission', 'CoE 已确认 · 等待递交 Visa')
         # Removing the currently valid source must also remove readiness.
         self.db.execute("UPDATE student_documents SET is_active=0,document_status='voided',voided_at=? WHERE id=?",(self.stamp,coe_doc['id']))
         self.assertEqual('09_waiting_coe',self.stage())

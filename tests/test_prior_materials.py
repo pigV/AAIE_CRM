@@ -11,7 +11,7 @@ import app
 import application_cycle as cycles
 from database import Database
 from nas import NasManager, STANDARD_FOLDERS
-from prior_materials import INTENT_SQL
+from prior_materials import INTENT_SQL, engagement
 from tests.test_student_case_phase2_transfer import _service_fixture_template
 
 
@@ -94,8 +94,16 @@ class PriorMaterialTests(unittest.TestCase):
                 self.assertIn(f'/prior/{tab}/upload',self.h.prior_material_panel(sid,tab))
             self.advance(sid,intent,'superseded_by_'+intent)
             self.assertIn('/prior/visa/upload',self.h.prior_material_panel(sid,'visa'))
+            active = self.db.one(
+                "SELECT id FROM application_cycles WHERE student_id=? ORDER BY sequence_no DESC LIMIT 1",
+                (sid,),
+            )[0]
+            with self.db.read_snapshot() as connection:
+                self.assertEqual(active, engagement(connection, sid).current_cycle_id)
             other = 'transfer' if intent=='progression' else 'progression'
             self.advance(sid,other)
+            with self.db.read_snapshot() as connection:
+                self.assertIsNone(engagement(connection, sid).current_cycle_id)
             self.assertFalse(self.h.prior_material_panel(sid,'visa'))
             self.assertEqual(self.upload(sid,'visa',[('visa.txt','test')]),403)
 
@@ -168,3 +176,70 @@ class PriorMaterialTests(unittest.TestCase):
         self.assertIn('<details class="prior-reviewed">',html)
         self.assertNotIn('class="prior-reviewed" open',html)
         self.assertNotIn('id="prior-coe-',self.h.prior_material_panel('707','coe',True))
+
+    def upload_extracted_values(self, sid, module, kind, values):
+        extraction = json.dumps({'kind': kind, 'values': values, 'source': 'test OCR'})
+        with patch('prior_materials.extract', return_value=(kind, extraction)):
+            self.assertEqual(self.upload(sid, module, [('prior.txt', 'test original')]), 303)
+        return str(self.db.one('SELECT max(id) FROM prior_materials')[0])
+
+    def test_prior_coe_archive_hides_fields_and_preserves_extracted_values(self):
+        self.student('708', 'transfer')
+        documents = (
+            ('CAAW', {'coe_provider': 'Prior School', 'coe_course': 'Prior Course',
+                      'coe_number': 'PRIOR1'}, 'caaw_welfare_start_date'),
+            ('COE', {'coe_provider': 'Prior School', 'coe_number': 'PRIOR2',
+                     'coe_issued_date': 'OCR unreadable'}, 'coe_start_date'),
+            ('OSHC', {'oshc_policy_issue_date': 'OCR unreadable'}, 'oshc_commencement_date'),
+        )
+        for kind, hidden, date_field in documents:
+            with self.subTest(kind=kind):
+                values = {**hidden, date_field: '2026-01-29'}
+                rid = self.upload_extracted_values('708', 'coe', kind, values)
+                panel = self.h.prior_material_panel('708', 'coe')
+                record = panel.split(f'id="prior-coe-{rid}"', 1)[1].split('</article>', 1)[0]
+                self.assertNotIn('其他类型字段', record)
+                for field in hidden:
+                    if field == 'coe_course':
+                        self.assertIn('data-prior-review-for="COE" hidden><label>课程名称<input disabled', record)
+                    else:
+                        self.assertNotIn(f'name="{field}"', record)
+                self.assertIn(f'name="{date_field}" value="29/01/2026"', record)
+                self.h.form = {'kind': kind, date_field: '13/02/2026'}
+                self.assertEqual(self.h.prior_material_action('POST', '708', 'coe', 'review', rid), 303)
+                row = self.db.one('SELECT extracted_json, reviewed_json FROM prior_materials WHERE id=?', (rid,))
+                self.assertEqual(json.loads(row['extracted_json'])['values'], values)
+                self.assertEqual(json.loads(row['reviewed_json']), {**hidden, date_field: '2026-02-13'})
+                self.assertIn('13/02/2026', self.h.prior_material_panel('708', 'coe', True))
+
+    def test_prior_offer_and_visa_dates_validate_save_and_redisplay(self):
+        self.student('709', 'progression')
+        documents = (
+            ('offer', 'Offer', 'offer_date', 'course_start_date', '录取日期'),
+            ('visa', 'Visa', 'visa_grant_date', 'visa_expiry_date', '签发日期'),
+        )
+        for module, kind, date_field, blankable_date, label in documents:
+            with self.subTest(module=module):
+                values = {date_field: '2026-01-29', blankable_date: '2026-02-13'}
+                rid = self.upload_extracted_values('709', module, kind, values)
+                self.assertIn(f'name="{date_field}" value="29/01/2026"', self.h.prior_material_panel('709', module))
+                self.h.form = {date_field: '31/02/2026'}
+                self.assertEqual(self.h.prior_material_action('POST', '709', module, 'review', rid), 422)
+                row = self.db.one('SELECT reviewed_json FROM prior_materials WHERE id=?', (rid,))
+                self.assertIsNone(row['reviewed_json'])
+                self.h.form = {date_field: '14/03/2026', blankable_date: ''}
+                self.assertEqual(self.h.prior_material_action('POST', '709', module, 'review', rid), 303)
+                row = self.db.one('SELECT reviewed_json FROM prior_materials WHERE id=?', (rid,))
+                self.assertEqual(json.loads(row['reviewed_json']), {date_field: '2026-03-14', blankable_date: ''})
+                self.assertIn(f'{label} 14/03/2026', self.h.prior_material_panel('709', module))
+
+    def test_prior_review_type_change_saves_only_fields_for_selected_type(self):
+        self.student('710', 'transfer')
+        values = {'coe_course': 'Prior Course', 'coe_start_date': '2026-01-29'}
+        rid = self.upload_extracted_values('710', 'coe', 'COE', values)
+        self.h.form = {'kind': 'CAAW', 'coe_course': '', 'coe_start_date': 'not a date',
+                       'caaw_welfare_start_date': '13/02/2026'}
+        self.assertEqual(self.h.prior_material_action('POST', '710', 'coe', 'review', rid), 303)
+        row = self.db.one('SELECT kind, reviewed_json FROM prior_materials WHERE id=?', (rid,))
+        self.assertEqual(row['kind'], 'CAAW')
+        self.assertEqual(json.loads(row['reviewed_json']), {**values, 'caaw_welfare_start_date': '2026-02-13'})

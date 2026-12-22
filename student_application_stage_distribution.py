@@ -7,7 +7,7 @@ from typing import Iterable, Mapping
 
 from security import is_expired
 from dashboard_confirmed_stages import (
-    DISTRIBUTION_HIDDEN_STAGES, PROFILE_ONLY_STAGES, STAGES as DASHBOARD_STAGE_DEFINITIONS, STAGE_DETAILS, load_confirmed_cycle_stages,
+    DISTRIBUTION_HIDDEN_STAGES, PROFILE_ONLY_STAGES, STAGES as DASHBOARD_STAGE_DEFINITIONS, STAGE_DETAILS, confirmed_stage_label, load_confirmed_cycle_stages,
 )
 from workflow_projection import load_current_workflow_projection
 from workflow_resolver import ACTIVE_WORKFLOW_STAGES
@@ -501,7 +501,8 @@ def _canonical_distribution(connection, *, read_context=None, cycles_only=False)
                 if resolved is None or resolved[0] in PROFILE_ONLY_STAGES or resolved[0] in DISTRIBUTION_HIDDEN_STAGES:
                     continue
                 key, blocker = resolved
-                index, label, destination = STAGE_DETAILS[key]
+                index, _, destination = STAGE_DETAILS[key]
+                label = confirmed_stage_label(key, blocker)
                 stage = replace(stage, key=key, index=index, label=label, blocker=blocker,
                                 destination=destination)
         results.append(

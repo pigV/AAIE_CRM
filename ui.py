@@ -77,6 +77,15 @@ def icon(name):
     return f'<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">{ICONS.get(name, "")}</svg>'
 
 
+def material_upload_row(file_input, button_label, *, button_attributes=""):
+    """Render a shared upload row using the caller's existing file control and form."""
+    return (
+        f'<div class="material-upload-row">{icon("files")}{file_input}'
+        f'<button class="primary" type="submit"{button_attributes}>'
+        f'{esc(button_label)}</button></div>'
+    )
+
+
 def nav_link(active, key, href, label, icon_name):
     state = "active" if active == key else ""
     return f'<a class="{state}" href="{href}" data-nav-key="{esc(key)}">{icon(icon_name)}<span>{esc(label)}</span></a>'

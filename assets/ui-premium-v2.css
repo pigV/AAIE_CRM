@@ -6899,8 +6899,7 @@
   outline: none;
 }
 
-.ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="visa"] #visa-dialog input[type="file"]::file-selector-button,
-.ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="visa"] dialog[id^="visa-edit-"] input[type="file"]::file-selector-button {
+.ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="visa"] .dialog-grid input[type="file"]::file-selector-button {
   background: rgba(233, 239, 255, .86);
   border: 1px solid rgba(49, 91, 239, .18);
   border-radius: 10px;
@@ -6911,8 +6910,7 @@
   transition: background 180ms ease, border-color 180ms ease, color 180ms ease;
 }
 
-.ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="visa"] #visa-dialog input[type="file"]::file-selector-button:hover,
-.ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="visa"] dialog[id^="visa-edit-"] input[type="file"]::file-selector-button:hover {
+.ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="visa"] .dialog-grid input[type="file"]::file-selector-button:hover {
   background: var(--visa-premium-blue);
   border-color: var(--visa-premium-blue);
   color: #ffffff;
@@ -20218,15 +20216,10 @@
 
 .ui-premium-v2 .visa-material-batch-upload-page .visa-material-batch-upload-form {
   display: grid;
-  grid-template-columns: minmax(280px, 1fr) minmax(240px, .75fr) auto;
-  align-items: end;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   min-width: 0;
   margin: 0;
-  padding: 16px;
-  border: 1px dashed color-mix(in srgb, var(--visa-batch-blue) 35%, var(--border));
-  border-radius: 7px;
-  background: var(--visa-batch-soft);
 }
 
 .ui-premium-v2 .visa-material-batch-upload-page .visa-material-batch-file-input {
@@ -20279,6 +20272,39 @@
   padding: 8px 14px;
   border-radius: 6px;
   white-space: normal;
+}
+
+.ui-premium-v2 [data-panel="applications"] .material-upload-row {
+  --upload-accent: var(--applications-premium-blue);
+  --upload-secondary: var(--applications-premium-teal);
+}
+.ui-premium-v2 [data-panel="offer"] .material-upload-row {
+  --upload-accent: var(--offer-premium-blue);
+  --upload-secondary: var(--offer-premium-teal);
+}
+.ui-premium-v2 [data-panel="coe"] .material-upload-row {
+  --upload-accent: var(--coe-premium-blue);
+  --upload-secondary: var(--coe-premium-teal);
+}
+.ui-premium-v2 [data-panel="payments"] .material-upload-row {
+  --upload-accent: var(--payments-premium-green);
+  --upload-secondary: var(--payments-premium-blue);
+}
+.ui-premium-v2 [data-panel="homestay"] .material-upload-row {
+  --upload-accent: var(--homestay-premium-teal);
+  --upload-secondary: var(--homestay-premium-blue);
+}
+.ui-premium-v2 :is([data-panel="visa"], .visa-management-page) .material-upload-row {
+  --upload-accent: var(--visa-batch-blue, var(--visa-premium-blue, #315bef));
+  --upload-secondary: var(--visa-batch-teal, var(--visa-premium-teal, #35afcb));
+}
+.ui-premium-v2 .material-upload-row {
+  background: color-mix(in srgb, var(--upload-accent, var(--primary)) 6%, var(--card));
+  border-color: color-mix(in srgb, var(--upload-accent, var(--primary)) 26%, var(--border));
+}
+.ui-premium-v2 .material-upload-row > .icon { color: var(--upload-accent, var(--primary)); }
+.ui-premium-v2 .material-upload-row > .primary:enabled {
+  background: linear-gradient(135deg, var(--upload-accent, var(--primary)), var(--upload-secondary, var(--primary)));
 }
 
 .ui-premium-v2 .visa-material-batch-review-page .visa-material-batch-review-panel {
@@ -20520,14 +20546,6 @@
 
   .ui-premium-v2 .visa-material-batch-upload-page .visa-material-batch-notice {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .ui-premium-v2 .visa-material-batch-upload-page .visa-material-batch-upload-form {
-    padding: 12px;
-  }
-
-  .ui-premium-v2 .visa-material-batch-upload-page .visa-material-batch-upload-form > .primary {
-    width: 100%;
   }
 
   .ui-premium-v2 .visa-material-batch-review-page .visa-material-batch-review-table > table {

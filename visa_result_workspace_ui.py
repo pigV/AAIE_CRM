@@ -3,6 +3,7 @@ from collections import OrderedDict
 from visa_overview_ui import visa_state_tone
 from html import escape
 from urllib.parse import quote, urlencode
+from ui import material_upload_row
 from visa_document_processing_ui import document_return_context
 
 GROUPS = (
@@ -77,12 +78,12 @@ def render_result_materials(handler, student_id, case, rows):
             files_html=document_return_context(h.visa_material_file_area_html(student_id,cid,item),
                                                'visa_result',f'visa-result-item-{iid}')
             if student_id:
+                file_input = f'<input type="file" name="files" aria-label="选择{escape(name)}文件" accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.heic" multiple required>'
                 upload=f'''<details class="visa-result-upload"><summary>上传到此项</summary>
                   <form method="post" enctype="multipart/form-data" action="{base}/material-items/{iid}/files" data-result-upload>
                     <input type="hidden" name="csrf" value="{escape(h.csrf)}"><input type="hidden" name="visa_tab" value="visa_result">
                     <input type="hidden" name="return_anchor" value="visa-result-item-{iid}">
-                    <label>选择{escape(name)}文件<input type="file" name="files" accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.heic" multiple required></label>
-                    <button class="primary" type="submit">确认上传</button></form></details>'''
+                    {material_upload_row(file_input, '确认上传')}</form></details>'''
             else:
                 upload=f'<a class="secondary button-link compact" href="{escape(batch+"&"+urlencode({"target_material_item":iid}))}" data-result-resume>上传到此项</a>'
             cards.append(f'''<article class="visa-result-item" id="visa-result-item-{iid}" data-result-item="{iid}">
@@ -118,7 +119,7 @@ def render_result_workspace(case, result, materials_html, processing_html, lodge
     if not dict(case).get('student_id') and target=='visa-result-lodgement':target='visa-result-case-documents'
     navigation=''.join(f'<a href="#visa-result-group-{key}" data-result-jump>{label}</a>' for key,label,_ in GROUPS if key!='other')
     extra=(f'<details class="visa-result-case-documents" id="visa-result-case-documents"><summary>案件文件与递交版本 / Prepared · IMMI Submitted</summary>{case_documents}</details>' if case_documents else '')
-    return f'''<link rel="stylesheet" href="/assets/visa-material-workspace.css?v=4"><link rel="stylesheet" href="/assets/visa-result-workspace.css?v=2"><script src="/assets/visa-result-workspace.js?v=5" defer></script>
+    return f'''<link rel="stylesheet" href="/assets/visa-material-workspace.css?v=4"><link rel="stylesheet" href="/assets/visa-result-workspace.css?v=3"><script src="/assets/visa-result-workspace.js?v=5" defer></script>
       <div class="visa-result-workspace" data-visa-result-workspace data-case-id="{int(case['id'])}" data-stage="{stage['key']}">
         <section class="visa-result-current visa-result-{stage['tone']}" data-visa-tone="{tone}"><div><span>当前结果记录</span><h2>{escape(stage['label'])}</h2><p>{escape(stage['hint'])}</p></div><a class="primary button-link" href="#{target}" data-result-jump>{escape(stage['action'])}</a></section>
         <nav class="visa-result-nav" aria-label="结果页分区">{navigation}<a href="#visa-result-dates" data-result-jump>关键日期与结果核对</a></nav>

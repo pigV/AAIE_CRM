@@ -7,6 +7,7 @@ from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
+from ui import material_upload_row
 from visa_only_materials import VisaOnlyMaterialsMixin
 from visa_overview_ui import visa_state_tone
 
@@ -79,7 +80,8 @@ def document_workspace_html(case_id, csrf, documents, submissions, extractions, 
     if compact_result_controls:
         correction='<details class="visa-result-correction"><summary>更正结果记录</summary>'+correction+'</details>'
     # Result events remain retained in the audit store; daily UI omits their history.
-    prepared_html='<section class="panel" id="visa-documents"><h2>Prepared / Case Documents</h2>'+form('upload','<label>Document Upload<input type="file" name="document" required accept=".pdf,.png,.jpg,.jpeg,.docx,.txt"></label><button>Upload prepared document</button>')+form('link','<label>Existing linked Student Document ID<input name="student_document_id" required inputmode="numeric"></label><button>Link existing physical file</button>')+'<div class="visa-document-grid">'+''.join(prepared)+'</div></section><section class="panel" id="immi-submitted"><h2>IMMI Submitted Documents</h2><p>Only these submitted versions enter Visa Submission Analysis. Prepared records and physical files are retained.</p>'+submitted+'</section>'
+    upload = material_upload_row('<input type="file" name="document" aria-label="Document Upload / 选择签证案件文件" required accept=".pdf,.png,.jpg,.jpeg,.docx,.txt">', '上传文件')
+    prepared_html='<section class="panel" id="visa-documents"><h2>Prepared / Case Documents</h2>'+form('upload',upload)+form('link','<label>Existing linked Student Document ID<input name="student_document_id" required inputmode="numeric"></label><button>Link existing physical file</button>')+'<div class="visa-document-grid">'+''.join(prepared)+'</div></section><section class="panel" id="immi-submitted"><h2>IMMI Submitted Documents</h2><p>Only these submitted versions enter Visa Submission Analysis. Prepared records and physical files are retained.</p>'+submitted+'</section>'
     if not include_result_section:
         return prepared_html+'<section class="panel" id="visa-official-review"><h2>官方结果确认</h2>'+(''.join(reviews) or '<p>当前没有待确认的官方结果。收到下签或拒签信后，请先在签证结果文件分组上传并核对。</p>')+'</section>'
     return prepared_html+'<section class="panel" id="visa-result"><h2>Visa Result</h2>'+result_card+correction+'<div class="visa-result-documents">'+''.join(reviews)+'</div></section>'
@@ -728,7 +730,14 @@ class VisaWorkspaceCandidateMixin(VisaOnlyMaterialsMixin):
                         if not extraction:raise ValueError('Extraction not found in this Case.')
                         evidence=conn.execute('SELECT * FROM visa_case_documents WHERE id=? AND visa_case_id=?',(extraction['document_id'],case_id)).fetchone()
                         self._visa_document_path(dict(case),dict(evidence))
-                        service.confirm_letter(conn,int(case_id),int(value('extraction_id')),values={k:value(k) for k in ('document_kind','decision_type','decision_date','official_date','length_of_stay','expiry_date','medical_completed_date')},actor_user_id=actor,occurred_at=stamp)
+                        service.confirm_letter(
+                            conn, int(case_id), int(value('extraction_id')),
+                            values={key: value(key) for key in (
+                                'document_kind', 'decision_type', 'decision_date', 'official_date',
+                                'length_of_stay', 'expiry_date', 'medical_completed_date',
+                            )},
+                            actor_user_id=actor, occurred_at=stamp, confirm_case_document_category=True,
+                        )
                     else:raise ValueError('Unsupported action.')
                 result_action = action in {'confirm','resolve-unknown','correct-result-status','upload','legacy-extract','extract'}
                 from dashboard_visa_metrics import is_student_visa_case

@@ -12265,3 +12265,83 @@ body.backup-running .backup-control-card.is-backup-running .backup-control-panel
 .prior-file .prior-actions .button-link { min-width: 68px; min-height: 36px; }
 .prior-file summary { cursor: pointer; padding: 6px 0; }
 .prior-file .prior-reviewed summary { color: #285ea9; }
+
+.material-upload-form {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.material-upload-form:last-child { margin-bottom: 0; }
+.material-upload-row {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  gap: 10px;
+  padding: 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--card-subtle);
+}
+.material-upload-row > .icon {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  color: var(--muted);
+}
+.material-upload-row.is-dragover {
+  border-color: var(--upload-accent, var(--primary));
+  box-shadow: 0 0 0 2px var(--ring);
+}
+.material-upload-row > input[type="file"] {
+  box-sizing: border-box;
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  height: 40px;
+  min-height: 40px;
+  padding: 3px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 14px;
+  text-overflow: ellipsis;
+}
+.material-upload-row > input[type="file"]::file-selector-button {
+  height: 32px;
+  margin: 0 8px 0 0;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card-subtle);
+  color: var(--foreground);
+  font: inherit;
+  cursor: pointer;
+}
+.material-upload-row > button.primary {
+  flex: 0 0 108px;
+  width: 108px;
+  height: 40px;
+  min-height: 40px;
+  margin-left: auto;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.material-upload-row > :is(input, button):focus-visible { outline-offset: 2px; }
+.material-upload-with-dialog { margin: 12px 0; }
+.material-upload-with-dialog + .dialog-actions { padding-top: 0; }
+.payments-panel td:has(> form[action$="/append-proof"]) { min-width: 260px; }
+.material-cycle-group { display: grid; min-width: 0; gap: 14px; margin-top: 14px; }
+.material-cycle-group > h3, .material-cycle-group > h4 { margin: 0; }
+
+@media (max-width: 520px) {
+  .material-upload-row { gap: 6px; padding: 8px; }
+  .material-upload-row > input[type="file"]::file-selector-button { margin-right: 4px; padding: 0 4px; }
+}

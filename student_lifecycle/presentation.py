@@ -401,14 +401,51 @@ def _transfer_record_link(
     }
 
 
+def _visa_record_cycles(connection, student_id, ids):
+    """Read explicit Visa Case ownership, leaving conflicting file links unresolved."""
+    case_columns = _columns(connection, "visa_cases")
+    if "application_cycle_id" not in case_columns:
+        return {}
+    marks = ",".join("?" for _ in ids)
+    sources = []
+    if "legacy_visa_id" in case_columns:
+        sources.append("SELECT legacy_visa_id,application_cycle_id,0 FROM visa_cases WHERE student_id=?")
+    if _table_exists(connection, "visa_case_document_links"):
+        sources.append("""SELECT linked_visa.id,visa_case.application_cycle_id,1
+            FROM visas linked_visa
+            JOIN student_documents doc ON doc.student_id=linked_visa.student_id AND doc.file_path=linked_visa.file_path
+            JOIN visa_case_document_links link ON link.student_document_id=doc.id
+            JOIN visa_cases visa_case ON visa_case.id=link.visa_case_id AND visa_case.student_id=doc.student_id
+            WHERE linked_visa.student_id=? AND linked_visa.file_path<>''""")
+    if _table_exists(connection, "visa_case_documents"):
+        sources.append("""SELECT linked_visa.id,visa_case.application_cycle_id,1
+            FROM visas linked_visa
+            JOIN visa_case_documents doc ON doc.file_path=linked_visa.file_path
+            JOIN visa_cases visa_case ON visa_case.id=doc.visa_case_id AND visa_case.student_id=linked_visa.student_id
+            WHERE linked_visa.student_id=? AND linked_visa.file_path<>''""")
+    if not sources:
+        return {}
+    matches = {}
+    for record_id, cycle_id, priority in connection.execute(
+        f"""WITH links(record_id,cycle_id,priority) AS ({' UNION ALL '.join(sources)})
+            SELECT record_id,cycle_id,priority FROM links
+            WHERE cycle_id IS NOT NULL AND record_id IN ({marks}) ORDER BY priority""",
+        (student_id,) * len(sources) + ids,
+    ):
+        best, cycles = matches.setdefault(int(record_id), (priority, set()))
+        if priority == best:
+            cycles.add(int(cycle_id))
+    return {record_id: next(iter(cycles)) for record_id, (_, cycles) in matches.items() if len(cycles) == 1}
+
+
 def load_record_contexts(
     connection: sqlite3.Connection, student_id: str, record_type: str,
     record_ids: Iterable[int],
 ) -> dict[int, RecordLifecycleContext]:
     ids = tuple(dict.fromkeys(int(value) for value in record_ids))
-    if record_type not in {"offer", "coe", "contract", "document"}:
+    if record_type not in {"offer", "coe", "contract", "document", "visa"}:
         raise ValueError("unsupported lifecycle record type")
-    table = {"offer": "offers", "coe": "coe_oshc", "contract": "contracts", "document": "student_documents"}[record_type]
+    table = {"offer": "offers", "coe": "coe_oshc", "contract": "contracts", "document": "student_documents", "visa": "visas"}[record_type]
     if not ids:
         return {}
     marks = ",".join("?" for _ in ids)
@@ -431,7 +468,10 @@ def load_record_contexts(
     invalid_payment_documents: set[int] = set()
     if present_ids:
         record_marks = ",".join("?" for _ in present_ids)
-        if record_type == "offer" and _table_exists(connection, "progression_case_offers"):
+        if record_type == "visa":
+            for record_id, cycle_id in _visa_record_cycles(connection, student_id, present_ids).items():
+                direct_cycle.setdefault(record_id, cycle_id)
+        elif record_type == "offer" and _table_exists(connection, "progression_case_offers"):
             offer_columns = _columns(connection, "progression_case_offers")
             target_column = (
                 "offer.target_application_id"
@@ -457,13 +497,9 @@ def load_record_contexts(
             component_columns = _columns(connection, "progression_pathway_components")
             oshc = " OR component.oshc_record_id IN ({0})".format(record_marks) if "oshc_record_id" in component_columns else ""
             parameters = present_ids + present_ids if oshc else present_ids
-            record_expression = (
-                "COALESCE(component.coe_record_id,component.oshc_record_id)"
-                if "oshc_record_id" in component_columns
-                else "component.coe_record_id"
-            )
+            oshc_column = "component.oshc_record_id" if oshc else "NULL"
             for row in connection.execute(
-                f"""SELECT {record_expression},
+                f"""SELECT component.coe_record_id,{oshc_column},
                            target.case_id,target.institution_name_snapshot,target.course_name,
                            component.component_order,component.component_role
                       FROM progression_pathway_components AS component
@@ -473,12 +509,14 @@ def load_record_contexts(
                      ORDER BY component.id""",
                 parameters,
             ).fetchall():
-                links[int(row[0])] = {
-                    "case_id": int(row[1]),
-                    "target_context": " · ".join(str(value) for value in row[2:4] if value),
-                    "component_order": int(row[4]) if row[4] is not None else None,
-                    "component_role": str(row[5]) if row[5] is not None else None,
-                }
+                for record_id in row[:2]:
+                    if record_id in present_ids:
+                        links[int(record_id)] = {
+                            "case_id": int(row[2]),
+                            "target_context": " · ".join(str(value) for value in row[3:5] if value),
+                            "component_order": int(row[5]) if row[5] is not None else None,
+                            "component_role": str(row[6]) if row[6] is not None else None,
+                        }
         elif record_type == "document" and _table_exists(connection, "progression_document_links"):
             for row in connection.execute(
                 f"""SELECT link.student_document_id,link.case_id,
@@ -685,6 +723,7 @@ def load_record_contexts(
             'coe': {ownership['confirmation_id']},
             'document': {ownership['offer_document_id'], ownership['confirmation_document_id']},
             'contract': set(),
+            'visa': set(),
         }[record_type]
         for record_id in reviewed_ids:
             current = contexts.get(record_id)
