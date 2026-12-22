@@ -53,8 +53,14 @@ class TransferConfirmationClosureTests(unittest.TestCase):
             handler.form = {
                 "action": "transfer_letter", "reviewed": "yes", "document_id": str(original["id"]),
                 "former_school_id": str(schools[0]), "destination_school_id": str(schools[1]),
+                "approval_date": "2026-07-30",
                 "issued_date": "2026-08-01", "effective_date": "2035-01-31",
             }
+            if expected == "success":
+                handler.form["approval_date"] = "2035-01-01"
+                self.assertEqual("error", handler.student_application_close("POST", student_id, cycle_id)[2])
+                self.assertIsNone(db.one("SELECT id FROM transfer_confirmation_reviews"))
+                handler.form["approval_date"] = "2026-07-30"
             self.assertEqual(expected, handler.student_application_close("POST", student_id, cycle_id)[2])
         handler.form = {
             "action": "close", "result": "transfer_completed", "visa_not_required": "yes",
@@ -64,9 +70,13 @@ class TransferConfirmationClosureTests(unittest.TestCase):
         self.assertEqual("transfer_completed", db.one(
             "SELECT result FROM application_cycle_closures WHERE application_cycle_id=?", (cycle_id,),
         )[0])
-        self.assertEqual("2035-01-31", db.one(
-            "SELECT effective_date FROM transfer_confirmation_reviews WHERE application_cycle_id=?", (cycle_id,),
-        )[0])
+        dates = db.one(
+            """SELECT approval_date, issued_date, effective_date FROM transfer_confirmation_reviews
+               WHERE application_cycle_id=?""", (cycle_id,),
+        )
+        self.assertEqual(("2026-07-30", "2026-08-01", "2035-01-31"), tuple(dates))
+        records = db.all("SELECT * FROM coe_oshc WHERE student_id=?", (student_id,))
+        self.assertIn("30/07/2026", handler.coe_panel(student_id, records))
         self.assertEqual(0, db.one("SELECT count(*) FROM student_school_enrolments WHERE student_id=?", (student_id,))[0])
         self.assertEqual(0, db.one("SELECT count(*) FROM offers WHERE student_id=?", (student_id,))[0])
         self.assertEqual(0, db.one("SELECT count(*) FROM payments WHERE student_id=?", (student_id,))[0])

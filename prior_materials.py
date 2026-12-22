@@ -47,13 +47,17 @@ FIELDS = {
 class Engagement:
     cycle: int
     intent: str
-    current: bool
+    current_cycle_id: int | None
+
+    @property
+    def current(self):
+        return self.current_cycle_id is not None
 
 
 def engagement(conn, sid, *, archive=False):
     rows = conn.execute(f"""SELECT c.id,c.cycle_type,c.outcome,{INTENT_SQL}
         FROM students s JOIN application_cycles c USING(student_id)
-        WHERE s.student_id=? AND s.deleted_at IS NULL ORDER BY c.id""", (sid,)).fetchall()
+        WHERE s.student_id=? AND s.deleted_at IS NULL ORDER BY c.sequence_no,c.id""", (sid,)).fetchall()
     if not rows:
         return None
     first, kind, outcome, intent = rows[0]
@@ -62,15 +66,15 @@ def engagement(conn, sid, *, archive=False):
         saved = conn.execute('''SELECT intake FROM prior_materials WHERE student_id=?
             AND first_cycle_id=? ORDER BY id LIMIT 1''',(sid,first)).fetchone()
         if saved:
-            return Engagement(first,saved[0],False)
+            return Engagement(first, saved[0], None)
     if intent not in ('transfer','progression') or kind not in ('initial',intent):
         return None
     # Some case activations reuse the initial id. Others explicitly supersede it.
-    current = len(rows) == 1 or (
-        len(rows) == 2 and kind == 'initial' and outcome == 'superseded_by_' + intent
-        and rows[1][1] == intent
-    )
-    return Engagement(first, intent, current)
+    current_cycle = first if len(rows) == 1 else None
+    if (len(rows) == 2 and kind == 'initial' and outcome == 'superseded_by_' + intent
+            and rows[1][1] == intent):
+        current_cycle = rows[1][0]
+    return Engagement(first, intent, current_cycle)
 
 
 def extract(api, module, upload):

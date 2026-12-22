@@ -146,7 +146,7 @@ _PROGRESSION_TARGET_ROLES = frozenset({
     "offer", "signed_offer", "payment_receipt", "coe",
 })
 _PROGRESSION_RETURN_SECTIONS = frozenset({
-    "materials", "application", "arrangements",
+    "materials", "application", "student_applications", "arrangements",
 })
 
 
@@ -323,7 +323,7 @@ def begin_progression_upload(
         )
     if section not in _PROGRESSION_RETURN_SECTIONS:
         raise ValueError("升学上传返回位置无效")
-    if section == "application" and not target_application_id:
+    if section in {"application", "student_applications"} and not target_application_id:
         raise ValueError("目标学校申请不能为空")
     return ProgressionUploadContext(
         case_id=case_id,
@@ -438,6 +438,7 @@ def resolve_progression_return_target(
     student_id: str,
     context: ProgressionUploadContext,
 ) -> str:
+    student_profile = f"/students/{quote(str(student_id), safe='')}"
     connection = sqlite3.connect(Path(database_path).resolve())
     connection.row_factory = sqlite3.Row
     try:
@@ -459,13 +460,25 @@ def resolve_progression_return_target(
             ).fetchone()
             if application is None:
                 raise ValueError("升学目标学校申请不匹配")
+            if (
+                context.return_section == "student_applications"
+                and {"student_id", "source_student_case_id", "cycle_type", "status"} <= _columns(connection, "application_cycles")
+                and {"active_slot", "status"} <= _columns(connection, "student_cases")
+                and connection.execute(
+                    """SELECT 1 FROM application_cycles cycle
+                        JOIN student_cases active ON active.id=cycle.source_student_case_id
+                          AND active.student_id=cycle.student_id
+                       WHERE cycle.source_student_case_id=? AND cycle.student_id=?
+                         AND cycle.cycle_type='progression' AND cycle.status='active'
+                         AND active.active_slot=1 AND active.status IN ('preparing','in_progress','waiting')""",
+                    (context.case_id, str(student_id)),
+                ).fetchone()
+            ):
+                return f"{student_profile}?tab=applications#progression-admission-actions"
     finally:
         connection.close()
-    base = (
-        f"/students/{quote(str(student_id), safe='')}"
-        f"/progression-cases/{context.case_id}"
-    )
-    if context.return_section == "application":
+    base = f"{student_profile}/progression-cases/{context.case_id}"
+    if context.return_section in {"application", "student_applications"}:
         return f"{base}#progression-application-{context.target_application_id}"
     if context.return_section == "arrangements":
         return f"{base}#progression-arrangements"

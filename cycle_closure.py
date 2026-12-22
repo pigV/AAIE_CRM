@@ -17,6 +17,16 @@ CLOSURE_LABELS = {
     "other_failure": "失败结案 · 其他",
 }
 
+INTAKE_BUSINESS_TYPES = {
+    "ordinary_new_application": "initial",
+    "new_student_transfer": "transfer",
+    "new_student_progression": "progression",
+}
+
+
+class ApplicationBusinessTypeConflict(ValueError):
+    pass
+
 
 def available(connection):
     sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='application_cycle_closures'"
@@ -181,24 +191,51 @@ def reconcile_visa_cycle(connection, cycle_id, actor_id, stamp):
     return record_closure(connection, cycle_id, "visa_granted", "visa", actor_id, stamp)
 
 
-def active_cycle_for_closure(connection, cycle_id, student_id):
+def active_cycle_business_rows(connection, cycle_ids):
+    if not cycle_ids:
+        return {}
+    marks = ",".join("?" for _ in cycle_ids)
     cursor = connection.execute(
-        """SELECT cycle.*,token.intake_type FROM application_cycles cycle
+        f"""SELECT cycle.*,token.intake_type,token.student_id AS token_student_id,student.source_token,
+                   CASE WHEN cycle.sequence_no=1 AND json_valid(student.form_data_json)
+                        THEN json_extract(student.form_data_json,'$.manual_application_intent')
+                    END AS manual_intent
+              FROM application_cycles cycle
+              JOIN students student ON student.student_id=cycle.student_id
               LEFT JOIN parent_form_tokens token ON token.token=cycle.parent_form_token
-             WHERE cycle.id=? AND cycle.student_id=? AND cycle.status='active'""", (cycle_id, student_id),
+             WHERE cycle.id IN ({marks}) AND cycle.status='active'""", tuple(cycle_ids),
     )
-    row = cursor.fetchone()
-    if not row:
+    columns = tuple(field[0] for field in cursor.description)
+    return {row[0]: dict(zip(columns, row)) for row in cursor}
+
+
+def active_cycle_for_closure(connection, cycle_id, student_id):
+    cycle = active_cycle_business_rows(connection, (cycle_id,)).get(cycle_id)
+    if not cycle or cycle["student_id"] != student_id:
         raise ValueError("当前申请轮次已结束或归属已变化。")
-    return dict(zip((field[0] for field in cursor.description), row))
+    return cycle
 
 
 def closure_business_type(cycle):
-    return "transfer" if cycle.get("intake_type") == "new_student_transfer" else cycle["cycle_type"]
+    kind = cycle["cycle_type"]
+    if kind != "initial" or cycle["source_student_case_id"] is not None:
+        return kind
+    if cycle["token_student_id"] not in (None, cycle["student_id"]):
+        raise ApplicationBusinessTypeConflict("本轮家长表单归属与学生记录不一致，请核实后操作。")
+    parent_kind = INTAKE_BUSINESS_TYPES.get(cycle["intake_type"])
+    manual_kind = cycle["manual_intent"]
+    if parent_kind and manual_kind in ("initial", "transfer", "progression") and parent_kind != manual_kind:
+        raise ApplicationBusinessTypeConflict("本轮家长表单与手工建档的申请类型不一致，请核实后操作。")
+    if parent_kind:
+        return parent_kind
+    if (cycle["parent_form_token"] is None and cycle["source_token"] in (None, "", "manual")
+            and manual_kind in ("transfer", "progression")):
+        return manual_kind
+    return kind
 
 
 def confirm_transfer_letter(connection, cycle_id, student_id, document_id, former_school, destination,
-                            issued, effective, actor_id, stamp):
+                            issued, effective, actor_id, stamp, *, approved=None):
     cycle = active_cycle_for_closure(connection, cycle_id, student_id)
     if closure_business_type(cycle) != "transfer":
         raise ValueError("转学确认信必须关联本学生当前转学业务。")
@@ -218,12 +255,22 @@ def confirm_transfer_letter(connection, cycle_id, student_id, document_id, forme
     ).fetchone()[0]
     if public != 2:
         raise ValueError("请核对确认信上的两所公校。")
-    issued_date, effective_date = date.fromisoformat(issued), date.fromisoformat(effective)
-    if issued_date > effective_date or issued_date > datetime.now(ZoneInfo("Australia/Melbourne")).date():
+    try:
+        issued_date, effective_date = date.fromisoformat(issued), date.fromisoformat(effective)
+        approval_date = date.fromisoformat(approved) if approved else None
+    except ValueError as error:
+        raise ValueError("请核对获批、签发及转学生效日期。") from error
+    today = datetime.now(ZoneInfo("Australia/Melbourne")).date()
+    if issued_date > effective_date or issued_date > today:
         raise ValueError("请核对签发日期和转学生效日期。")
-    values = (former_school, destination, issued_date.isoformat(), effective_date.isoformat())
+    if approval_date is not None and approval_date > today:
+        raise ValueError("转学获批日期不能填写未来日期。")
+    values = (
+        former_school, destination, issued_date.isoformat(), effective_date.isoformat(),
+        approval_date.isoformat() if approval_date is not None else None,
+    )
     existing = connection.execute(
-        """SELECT former_school_id,destination_school_id,issued_date,effective_date
+        """SELECT former_school_id,destination_school_id,issued_date,effective_date,approval_date
              FROM transfer_confirmation_reviews WHERE application_cycle_id=? AND student_document_id=?""",
         (cycle_id, document_id),
     ).fetchone()
@@ -236,8 +283,8 @@ def confirm_transfer_letter(connection, cycle_id, student_id, document_id, forme
     connection.execute(
         """INSERT INTO transfer_confirmation_reviews
              (application_cycle_id,student_document_id,former_school_id,destination_school_id,
-              issued_date,effective_date,reviewed_by,reviewed_at)
-           VALUES(?,?,?,?,?,?,?,?)""", (cycle_id, document_id, *values, actor_id, stamp),
+              issued_date,effective_date,approval_date,reviewed_by,reviewed_at)
+           VALUES(?,?,?,?,?,?,?,?,?)""", (cycle_id, document_id, *values, actor_id, stamp),
     )
     return True
 
@@ -251,7 +298,8 @@ def reviewed_transfer_letters(connection, cycle_ids):
         return {}
     marks = ",".join("?" for _ in cycle_ids)
     cursor = connection.execute(
-        f"""SELECT review.*,school.school_name FROM transfer_confirmation_reviews review
+        f"""SELECT review.*,school.school_name,file.file_path AS reviewed_file_path
+               FROM transfer_confirmation_reviews review
               JOIN student_documents file ON file.id=review.student_document_id
               JOIN schools school ON school.id=review.destination_school_id
              WHERE review.application_cycle_id IN ({marks}) AND file.document_type='ConfirmationOfTransfer'
@@ -266,12 +314,100 @@ def reviewed_transfer_letters(connection, cycle_ids):
     return result
 
 
+def _first_round_progression_coe_confirmed(connection, cycle):
+    ids = (cycle["id"],)
+    if cycle["education_stream"] == "higher_education":
+        from dashboard_business_time import business_date_iso
+        from higher_education_workflow_adapter import confirmed_higher_education_coe_cycles
+        from reviewed_tertiary_course import load_course_links
+
+        today = datetime.now(ZoneInfo("Australia/Melbourne")).date().isoformat()
+        return bool(confirmed_higher_education_coe_cycles(connection, ids)) or any(
+            (business_date_iso(link["course_end_date"]) or "") >= today
+            for link in load_course_links(connection, ids).get(cycle["id"], ())
+        )
+    from final_school_coe import current_school_coe_rows, evidence_snapshot
+
+    return any(row["evidence_snapshot"] == evidence_snapshot(row)
+               for row in current_school_coe_rows(connection, ids))
+
+
+def confirmed_transfer_coe_available(connection, cycle_id, student_id):
+    """A Transfer V2 confirmation may omit the document ID selected by its Branch link."""
+    return connection.execute(
+        """SELECT 1 FROM transfer_coe_confirmations confirmation
+            JOIN cycle_final_acceptances acceptance ON acceptance.id=confirmation.final_acceptance_id
+              AND acceptance.application_cycle_id=confirmation.application_cycle_id
+            JOIN student_documents file ON file.student_id=acceptance.student_id
+              AND upper(file.document_type) IN ('COE','COE_CAAW')
+              AND file.is_active=1 AND file.document_status='active' AND file.voided_at IS NULL
+           WHERE confirmation.application_cycle_id=? AND acceptance.student_id=?
+             AND confirmation.status='confirmed' AND acceptance.acceptance_status='active'
+             AND (
+               file.id=confirmation.document_id OR (
+                 confirmation.document_id IS NULL AND EXISTS (
+                   SELECT 1 FROM case_record_links link
+                   JOIN transfer_school_applications branch ON branch.id=link.transfer_application_id
+                     AND branch.case_id=link.case_id AND branch.application_cycle_id=confirmation.application_cycle_id
+                   JOIN application_cycles cycle ON cycle.id=branch.application_cycle_id
+                     AND cycle.source_student_case_id=branch.case_id AND cycle.student_id=acceptance.student_id
+                   JOIN coe_oshc material ON material.id=link.record_id AND material.student_id=cycle.student_id
+                     AND material.application_cycle_id=cycle.id AND upper(material.document_kind) IN ('COE','COE_CAAW')
+                  WHERE branch.id=confirmation.branch_id AND branch.id=acceptance.transfer_branch_id
+                    AND branch.removed_at IS NULL AND material.id=confirmation.coe_oshc_id
+                    AND link.record_type='coe' AND link.validity_status IN ('current','carried_forward')
+                    AND link.document_id=file.id AND material.file_path=file.file_path
+                 )
+               )
+             ) LIMIT 1""",
+        (cycle_id, student_id),
+    ).fetchone() is not None
+
+
+def has_existing_visa_and_oshc_proof(connection, cycle_id, student_id, coverage_date):
+    """Validate the exact records chosen to cover this round without new processing."""
+    from dashboard_business_time import business_date_iso
+    from student_lifecycle.module_dispositions import load_module_dispositions
+
+    dispositions = load_module_dispositions(connection, cycle_id)
+    visa, oshc = dispositions.get("visa"), dispositions.get("coe_oshc")
+    if not (
+        visa and visa.disposition == "existing" and visa.source_record_type == "visa"
+        and oshc and oshc.disposition == "existing" and oshc.source_record_type == "oshc"
+    ):
+        return False
+    active_proof = """EXISTS(
+        SELECT 1 FROM student_documents d WHERE d.file_path=proof.file_path
+          AND d.student_id=proof.student_id AND d.is_active=1
+          AND d.document_status='active' AND d.voided_at IS NULL)"""
+    visa_dates = connection.execute(
+        f"""SELECT coalesce(nullif(proof.visa_start_date,''),proof.visa_grant_date),proof.visa_expiry_date
+             FROM visas proof WHERE proof.id=? AND proof.student_id=?
+               AND lower(trim(coalesce(proof.visa_status,''))) IN ('granted','active')
+               AND {active_proof}""", (visa.source_record_id, student_id)
+    ).fetchone()
+    oshc_dates = connection.execute(
+        f"""SELECT coalesce(nullif(proof.oshc_commencement_date,''),proof.oshc_start_date),
+                    coalesce(nullif(proof.oshc_expiry_date,''),proof.oshc_end_date)
+             FROM coe_oshc proof WHERE proof.id=? AND proof.student_id=?
+               AND upper(proof.document_kind)='OSHC' AND {active_proof}""",
+        (oshc.source_record_id, student_id)
+    ).fetchone()
+    for dates in (visa_dates, oshc_dates):
+        if dates is None:
+            return False
+        start, end = (business_date_iso(value) for value in dates)
+        if not start or not end or not start <= coverage_date <= end:
+            return False
+    return True
+
+
 def staff_close_application(connection, cycle_id, student_id, result, actor_id, stamp,
                             *, note, visa_not_required=False, local_transfer=False):
     cycle = active_cycle_for_closure(connection, cycle_id, student_id)
-    business_type = closure_business_type(cycle)
     if result in {"family_abandoned", "other_failure"}:
         return record_closure(connection, cycle_id, result, "staff", actor_id, stamp, note=note)
+    business_type = closure_business_type(cycle)
     expected = {"transfer": "transfer_completed", "progression": "progression_completed"}.get(business_type)
     if not expected or expected != result or not visa_not_required:
         raise ValueError("请确认本轮申请类型及是否无需办理签证。")
@@ -281,19 +417,11 @@ def staff_close_application(connection, cycle_id, student_id, result, actor_id, 
     if all_cases and (review != ((), tuple(sorted(all_cases)))):
         raise ValueError("本轮仍有签证案件，请先在签证范围中核对。")
 
+    approved = None
     if business_type == "transfer":
         approved = reviewed_transfer_letter(connection, cycle_id)
-        coe = connection.execute(
-            """SELECT 1 FROM transfer_coe_confirmations confirmation
-                JOIN cycle_final_acceptances acceptance ON acceptance.id=confirmation.final_acceptance_id
-                  AND acceptance.application_cycle_id=confirmation.application_cycle_id
-                JOIN student_documents file ON file.id=confirmation.document_id
-               WHERE confirmation.application_cycle_id=? AND confirmation.status='confirmed'
-                 AND acceptance.acceptance_status='active' AND file.is_active=1
-                 AND file.document_status='active' AND file.voided_at IS NULL""",
-            (cycle_id,),
-        ).fetchone()
-        if coe is None and cycle["cycle_type"] == "initial":
+        coe = confirmed_transfer_coe_available(connection, cycle_id, student_id)
+        if not coe and cycle["cycle_type"] == "initial":
             from final_school_coe import current_school_coe_rows, evidence_snapshot
             coe = any(row["evidence_snapshot"] == evidence_snapshot(row)
                       for row in current_school_coe_rows(connection, (cycle_id,)))
@@ -305,6 +433,10 @@ def staff_close_application(connection, cycle_id, student_id, result, actor_id, 
         ).fetchone()
         if not (approved or coe or local_school):
             raise ValueError("未找到本轮已确认的转学学校、CoE 或正式转学确认信。")
+    elif cycle["cycle_type"] == "initial":
+        local_school = False
+        if not _first_round_progression_coe_confirmed(connection, cycle):
+            raise ValueError("请先确认本轮升学 CoE。")
     else:
         local_school = False
         if not connection.execute(
@@ -321,10 +453,9 @@ def staff_close_application(connection, cycle_id, student_id, result, actor_id, 
             (cycle_id,),
         ).fetchone():
             raise ValueError("请先确认本轮升学 CoE。")
-    if not local_school:
-        from student_lifecycle.module_dispositions import load_module_dispositions
-        dispositions = load_module_dispositions(connection, cycle_id)
-        if not all(module in dispositions and dispositions[module].disposition == "existing"
-                   for module in ("visa", "oshc")) and not note.strip():
-            raise ValueError("未找到本轮沿用的签证或 OSHC 记录，请填写原因后继续。")
+    if not local_school and not note.strip():
+        today = datetime.now(ZoneInfo("Australia/Melbourne")).date().isoformat()
+        coverage_date = max(today, approved["effective_date"]) if approved else today
+        if not has_existing_visa_and_oshc_proof(connection, cycle_id, student_id, coverage_date):
+            raise ValueError("本轮沿用的签证或 OSHC 缺少有效凭证，请核实并填写原因后继续。")
     return record_closure(connection, cycle_id, result, "staff", actor_id, stamp, note=note)

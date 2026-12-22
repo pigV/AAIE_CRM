@@ -114,12 +114,26 @@ class LocalStudentAdmissionRouteTests(unittest.TestCase):
         import app
         cls.app = app
         from database import Database
+        from staging_environment import ACTIVE
         cls.folder = tempfile.TemporaryDirectory(dir=app.APP_DIR)
         cls.addClassCleanup(cls.folder.cleanup)
-        cls.database = Database(Path(cls.folder.name) / 'routes.db')
+        path = Path(cls.folder.name) / 'routes.db'
+        if ACTIVE is not None:
+            # The managed staging schema already passed forward migrations.
+            # Copy only DDL here so route tests neither reuse browser fixtures nor
+            # attempt a historical database rebuild outside a SAFEBOX.
+            with app.db.read_snapshot() as connection:
+                statements = [row[0] for row in connection.execute("""
+                    SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+                    ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'view' THEN 2 ELSE 3 END,name
+                """)]
+            with sqlite3.connect(path) as connection:
+                connection.executescript("BEGIN;\n" + ";\n".join(statements) + ";\nCOMMIT;")
+        cls.database = Database(path)
         cls.database.initialize()
-        from tests.test_core import prepare_visa_candidate_test_database
-        prepare_visa_candidate_test_database(cls.database)
+        if ACTIVE is None:
+            from tests.test_core import prepare_visa_candidate_test_database
+            prepare_visa_candidate_test_database(cls.database)
         cls.old_db = app.db
         app.db = cls.database
         cls.addClassCleanup(setattr, app, 'db', cls.old_db)
@@ -189,13 +203,16 @@ class LocalStudentAdmissionRouteTests(unittest.TestCase):
         self.assertIn('MacGregor State School', html)
         self.assertIn('"id": 1081', html)
 
-    def test_homepage_keeps_local_admission_and_management_without_current_shortcut(self):
+    def test_overview_places_unified_closure_before_management(self):
         from types import SimpleNamespace
         html = self.app.student_detail_business_operations_html(
-            SimpleNamespace(student_id='20260112',current_school=None), (), can_edit_profile=True)
+            SimpleNamespace(student_id='20260112', current_school=None), (), can_edit_profile=True,
+            closure_button='<button data-dialog-open="application-closure-dialog">结案</button>',
+        )
         self.assertNotIn('>确认当前学校<', html)
-        self.assertIn('确认入学（本地生）', html)
+        self.assertNotIn('确认入学（本地生）', html)
         self.assertIn('管理入读学校', html)
+        self.assertLess(html.index('>结案<'), html.index('管理入读学校'))
 
     def test_management_page_explains_future_and_started_dates_and_initial_promotion(self):
         from student_lifecycle.workbench import EnrolmentWorkbenchContext, render_enrolment_workbench

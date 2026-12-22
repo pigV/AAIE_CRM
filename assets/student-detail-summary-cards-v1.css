@@ -127,6 +127,28 @@
   justify-self: start;
 }
 
+.application-closure-dialog {
+  box-sizing: border-box;
+  width: min(42rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+}
+
+.application-closure-dialog .application-closure-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: 0.75rem;
+  margin: 0 0 1rem;
+}
+
+.application-closure-summary dd {
+  margin: 0.2rem 0 0;
+}
+
+.application-closure-dialog fieldset[hidden] {
+  display: none;
+}
+
 @media (max-width: 640px) {
   [data-student-detail-followup-card] .student-detail-quick-add form {
     grid-template-columns: minmax(0, 1fr);

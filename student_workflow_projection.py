@@ -27,6 +27,8 @@ class StudentWorkflowProjection:
     diagnostic: str | None = None
     final_school_name: str | None = None
     transfer_precreation: bool = False
+    business_type: str | None = None
+    business_type_issue: str | None = None
 
 
 def _visa_fact_fallbacks(connection, student_ids, *, cycle_ids=None):
@@ -198,6 +200,8 @@ def load_student_workflow_projection_map(
     active = {}
     closed = {}
     for row in cycle_rows:
+        if str(row[1]) not in existing:
+            continue
         target = active if str(row[3]) == "active" else closed
         target.setdefault(str(row[1]), row)
 
@@ -409,7 +413,10 @@ def load_student_workflow_projection_map(
                 results[student_id]=replace(current,stage_key='visa_result_needs_review',stage_label='签证材料需核实',
                     stage_order=99,issue_codes=tuple(dict.fromkeys((*current.issue_codes,issue['code']))),
                     diagnostic=issue['message'])
-    from cycle_closure import CLOSURE_LABELS, available as cycle_closure_available, reviewed_transfer_letters
+    from cycle_closure import (
+        CLOSURE_LABELS, ApplicationBusinessTypeConflict, active_cycle_business_rows,
+        available as cycle_closure_available, closure_business_type, reviewed_transfer_letters,
+    )
     has_closure_schema = cycle_closure_available(connection)
     if has_closure_schema:
         approvals = reviewed_transfer_letters(connection, tuple(int(row[0]) for row in active.values()))
@@ -442,4 +449,17 @@ def load_student_workflow_projection_map(
                     current, state="closed", stage_key=result, stage_label=CLOSURE_LABELS[result],
                     stage_order=100, outcome=str(row[4] or ""),
                 )
+    if confirmed_schema and {"form_data_json", "source_token"} <= student_columns:
+        initial_cycles = tuple(int(row[0]) for row in active.values() if row[2] == "initial")
+        for cycle in active_cycle_business_rows(connection, initial_cycles).values():
+            student_id = str(cycle["student_id"])
+            current = results[student_id]
+            if current.cycle_id != cycle["id"]:
+                continue
+            try:
+                business_type = closure_business_type(cycle)
+            except ApplicationBusinessTypeConflict as error:
+                results[student_id] = replace(current, business_type_issue=str(error))
+            else:
+                results[student_id] = replace(current, business_type=business_type)
     return results

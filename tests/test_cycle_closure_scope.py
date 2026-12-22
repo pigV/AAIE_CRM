@@ -1,9 +1,55 @@
 import json
 from pathlib import Path
+import sqlite3
 import unittest
 
-from cycle_closure import confirm_visa_scope, reconcile_visa_cycle
+from cycle_closure import (
+    ApplicationBusinessTypeConflict, active_cycle_for_closure, closure_business_type,
+    confirm_visa_scope, reconcile_visa_cycle,
+)
 from tests import test_visa_documents_candidate as visa_fixture
+
+
+class FirstRoundBusinessTypeTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        self.conn.executescript("""
+            CREATE TABLE students(student_id, source_token, form_data_json);
+            CREATE TABLE parent_form_tokens(token,student_id,intake_type);
+            CREATE TABLE application_cycles(id,student_id,cycle_type,sequence_no,status,
+                parent_form_token,source_student_case_id);
+            INSERT INTO students VALUES ('SYNTHETIC','manual','{"manual_application_intent":"transfer"}');
+            INSERT INTO application_cycles VALUES (1,'SYNTHETIC','initial',1,'active',NULL,NULL);
+        """)
+
+    def business_type(self, cycle_id=1):
+        return closure_business_type(active_cycle_for_closure(self.conn, cycle_id, "SYNTHETIC"))
+
+    def test_first_manual_round_resolves_transfer_or_progression(self):
+        self.assertEqual("transfer", self.business_type())
+        self.conn.execute("UPDATE students SET form_data_json=?", ('{"manual_application_intent":"progression"}',))
+        self.assertEqual("progression", self.business_type())
+
+    def test_closed_round_and_unrelated_next_round_do_not_take_manual_intent(self):
+        self.conn.execute("UPDATE application_cycles SET status='closed' WHERE id=1")
+        self.conn.execute("INSERT INTO application_cycles VALUES (2,'SYNTHETIC','initial',2,'active',NULL,NULL)")
+        with self.assertRaisesRegex(ValueError, "当前申请轮次已结束"):
+            self.business_type()
+        self.assertEqual("initial", self.business_type(2))
+        self.conn.execute("UPDATE application_cycles SET cycle_type='progression',source_student_case_id=3 WHERE id=2")
+        self.assertEqual("progression", self.business_type(2))
+
+    def test_conflicting_parent_and_manual_intent_requires_review(self):
+        self.conn.execute("INSERT INTO parent_form_tokens VALUES ('synthetic','SYNTHETIC','new_student_progression')")
+        self.conn.execute("UPDATE application_cycles SET parent_form_token='synthetic'")
+        with self.assertRaises(ApplicationBusinessTypeConflict):
+            self.business_type()
+        self.conn.execute("UPDATE application_cycles SET sequence_no=2")
+        self.assertEqual("progression", self.business_type())
+        self.conn.execute("UPDATE parent_form_tokens SET student_id='OTHER'")
+        with self.assertRaisesRegex(ApplicationBusinessTypeConflict, '家长表单归属'):
+            self.business_type()
 
 
 class VisaClosureScopeTests(unittest.TestCase):

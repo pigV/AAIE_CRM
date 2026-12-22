@@ -582,6 +582,7 @@ class SchoolEnrolmentService:
         start_date: str, school_confirmed: bool,
         course_name_snapshot: str | None = None,
         year_level_snapshot: str | None = None,
+        expected_cycle_id: int | None = None,
     ) -> EnrolmentResult:
         """Record explicit local admission and finish its Initial Cycle atomically.
 
@@ -615,6 +616,16 @@ class SchoolEnrolmentService:
                 ).fetchall()
                 if cycles and (len(cycles) != 1 or cycles[0]["cycle_type"] != "initial"):
                     raise SchoolEnrolmentConflictError("active cycle is not Initial")
+                if expected_cycle_id is not None and (not cycles or cycles[0]["id"] != expected_cycle_id):
+                    raise SchoolEnrolmentConflictError("local admission cycle changed")
+                if cycles:
+                    from cycle_closure import active_cycle_for_closure, closure_business_type
+                    try:
+                        cycle = active_cycle_for_closure(connection, cycles[0]["id"], str(student_id))
+                        if closure_business_type(cycle) != "initial":
+                            raise ValueError("local admission does not match the selected cycle")
+                    except ValueError as error:
+                        raise SchoolEnrolmentConflictError("local admission cycle changed") from error
                 relationships = connection.execute(
                     """SELECT * FROM student_school_enrolments
                         WHERE student_id=? AND status='active'

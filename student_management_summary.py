@@ -79,6 +79,7 @@ def _management_stage(
     """Present one canonical lifecycle without re-deriving its business stage."""
     state = getattr(lifecycle_item, "state", None)
     lifecycle_type = getattr(lifecycle_item, "cycle_type", None)
+    business_type = getattr(lifecycle_item, "business_type", None) or lifecycle_type
     from cycle_closure import CLOSURE_LABELS
     if state == "closed" and CLOSURE_LABELS.get(lifecycle_item.stage_key) == lifecycle_item.stage_label:
         business_type = {
@@ -119,7 +120,7 @@ def _management_stage(
             str(stage.key),
             str(stage.label or ""),
             int(stage.index or 0),
-            lifecycle_type if state == "active" else None,
+            business_type if state == "active" else None,
         )
     if not has_cycle_schema and stage.excluded_reason == "尚未生成家长表单 Link":
         return "not_started", "尚未开始申请", 0, None

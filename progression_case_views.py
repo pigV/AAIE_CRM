@@ -189,9 +189,9 @@ def _hidden(values):
     )
 
 
-def _upload_fields(case_id, role, application_id=None):
+def _upload_fields(case_id, role, application_id=None, *, return_section=None):
     context = record_picker_and_uploader.begin_progression_upload(
-        int(case_id), role, target_application_id=application_id
+        int(case_id), role, target_application_id=application_id, return_section=return_section
     )
     return _hidden(context.form_values())
 
@@ -397,13 +397,13 @@ def _dialog(dialog_id, title, content):
 
 def _document_dialog(
     student_id, case_id, application, role, label, csrf, documents,
-    *, upload_action, file_field="file", upload_hidden="",
+    *, upload_action, file_field="file", upload_hidden="", return_query="", return_section=None,
 ):
     application_id = application["id"]
     dialog_id = f"progression-{role}-{application_id}"
     existing_options = _existing_document_select(documents)
     content = f'''
-      <form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/documents" class="stack-form">
+      <form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/documents{return_query}" class="stack-form">
         <input type="hidden" name="csrf" value="{_e(csrf)}">
         <input type="hidden" name="document_role" value="{_e(role)}">
         <input type="hidden" name="target_application_id" value="{application_id}">
@@ -413,7 +413,7 @@ def _document_dialog(
       <hr>
       <form method="post" enctype="multipart/form-data" action="{_e(upload_action)}" class="stack-form">
         <input type="hidden" name="csrf" value="{_e(csrf)}">
-        {_upload_fields(case_id, role, application_id)}
+        {_upload_fields(case_id, role, application_id, return_section=return_section)}
         {upload_hidden}
         <label><span>上传新{_e(label)}</span><input type="file" name="{_e(file_field)}" required></label>
         <button class="secondary" type="submit">上传到 Application 并核对</button>
@@ -427,7 +427,7 @@ def _document_dialog(
 
 def _application_card(
     student_id, case_id, application, user, flags, csrf, documents, terminal,
-    position, canonical_offers=(),
+    position, canonical_offers=(), *, return_query="", return_section=None,
 ):
     application_id = application["id"]
     can_update = _can(user, flags, "update") and not terminal
@@ -437,7 +437,7 @@ def _application_card(
     final_form = ""
     if can_update:
         lifecycle_kind = "" if application["is_final"] else '''<label><span>Application 类型</span><select name="canonical_application_kind" required><option value="private">Private</option><option value="public">Public</option></select></label>'''
-        final_form = f'''<form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/target-applications/{application_id}/final" class="inline-grid compact-form"><input type="hidden" name="csrf" value="{_e(csrf)}">{lifecycle_kind}<button class="secondary compact">{"取消最终方案" if application["is_final"] else "加入最终方案"}</button></form>'''
+        final_form = f'''<form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/target-applications/{application_id}/final{return_query}" class="inline-grid compact-form"><input type="hidden" name="csrf" value="{_e(csrf)}">{lifecycle_kind}<button class="secondary compact">{"取消最终方案" if application["is_final"] else "加入最终方案"}</button></form>'''
     offer_parts = []
     for item in application["offers"]:
         controls = ""
@@ -446,7 +446,7 @@ def _application_card(
                 '<option value="accepted">接受最终 Offer</option>'
                 if item["offer_type"] == "unconditional" else ""
             )
-            controls = f'''<form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/offers/{item["id"]}" class="inline-grid compact-form"><input type="hidden" name="csrf" value="{_e(csrf)}"><select name="offer_status"><option value="{_e(item["offer_status"])}">{_e(item["offer_status"])}</option>{accepted}<option value="declined">declined</option><option value="withdrawn">withdrawn</option></select><input name="notes" placeholder="备注"><button>更新 Offer</button></form>'''
+            controls = f'''<form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/offers/{item["id"]}{return_query}" class="inline-grid compact-form"><input type="hidden" name="csrf" value="{_e(csrf)}"><select name="offer_status"><option value="{_e(item["offer_status"])}">{_e(item["offer_status"])}</option>{accepted}<option value="declined">declined</option><option value="withdrawn">withdrawn</option></select><input name="notes" placeholder="备注"><button>更新 Offer</button></form>'''
         offer_parts.append(
             f'<li>{_e(item["offer_type"])} · {_e(item["offer_status"])} · '
             f'{_e(item["course_name"])} · 开学时间 {_e(item["offer_date"])}{controls}</li>'
@@ -458,6 +458,7 @@ def _application_card(
         dialog_id, offer_dialog = _document_dialog(
             student_id, case_id, application, "offer", "Offer", csrf,
             documents, upload_action=f"/students/{student_id}/offer",
+            return_query=return_query, return_section=return_section,
             upload_hidden=(
                 '<input type="hidden" name="document_type" value="Offer">'
                 f'<input type="hidden" name="school_name" value="{_e(application["institution_name_snapshot"])}">'
@@ -496,7 +497,7 @@ def _application_card(
             )
         )
         disabled = "" if offer_options else " disabled"
-        offer_form = f'''<form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/offers" class="stack-form progression-offer-confirm"><input type="hidden" name="csrf" value="{_e(csrf)}"><input type="hidden" name="target_application_id" value="{application_id}"><input type="hidden" name="course_name" value="{_e(application["course_name"])}"><input type="hidden" name="institution_name_snapshot" value="{_e(application["institution_name_snapshot"])}">{selector}<label><span>Offer 类型</span><select name="offer_type"><option value="conditional">Conditional</option><option value="unconditional">Unconditional</option></select></label><label><span>开学时间</span><input type="date" name="offer_date" value="{_e(application.get("expected_start_date") or "")}" required></label><label><span>条件说明</span><textarea name="conditions_text" placeholder="如无条件可留空"></textarea></label><button class="primary"{disabled}>确认</button></form>'''
+        offer_form = f'''<form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/offers{return_query}" class="stack-form progression-offer-confirm"><input type="hidden" name="csrf" value="{_e(csrf)}"><input type="hidden" name="target_application_id" value="{application_id}"><input type="hidden" name="course_name" value="{_e(application["course_name"])}"><input type="hidden" name="institution_name_snapshot" value="{_e(application["institution_name_snapshot"])}">{selector}<label><span>Offer 类型</span><select name="offer_type"><option value="conditional">Conditional</option><option value="unconditional">Unconditional</option></select></label><label><span>开学时间</span><input type="date" name="offer_date" value="{_e(application.get("expected_start_date") or "")}" required></label><label><span>条件说明</span><textarea name="conditions_text" placeholder="如无条件可留空"></textarea></label><button class="primary"{disabled}>确认</button></form>'''
         offer_confirm_dialog = _dialog(
             f"progression-confirm-offer-{application_id}",
             f'{application["institution_name_snapshot"]} · 确认 Offer',
@@ -521,6 +522,7 @@ def _application_card(
 
 def _final_admission_section(
     student_id, case_id, application, user, flags, csrf, documents, terminal,
+    *, return_query="", return_section=None,
 ):
     if not application:
         return '<p class="empty">请先从目标学校申请中选择一至三个最终目标。</p>'
@@ -549,7 +551,7 @@ def _final_admission_section(
             dialog_id, dialog = _document_dialog(
                 student_id, case_id, application, role, label, csrf,
                 documents, upload_action=action, file_field=file_field,
-                upload_hidden=hidden,
+                upload_hidden=hidden, return_query=return_query, return_section=return_section,
             )
             dialogs.append(dialog)
             actions.append(
@@ -559,7 +561,7 @@ def _final_admission_section(
         dialogs.append(_dialog(
             f"progression-payment-exemption-{application['id']}",
             "确认付款收据不适用",
-            f'''<form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/documents" class="stack-form"><input type="hidden" name="csrf" value="{_e(csrf)}"><input type="hidden" name="document_role" value="payment_receipt"><input type="hidden" name="target_application_id" value="{application['id']}"><input type="hidden" name="status" value="not_applicable"><label><span>不适用原因</span><textarea name="not_applicable_reason" required></textarea></label><button class="primary">确认不适用</button></form>''',
+            f'''<form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/documents{return_query}" class="stack-form"><input type="hidden" name="csrf" value="{_e(csrf)}"><input type="hidden" name="document_role" value="payment_receipt"><input type="hidden" name="target_application_id" value="{application['id']}"><input type="hidden" name="status" value="not_applicable"><label><span>不适用原因</span><textarea name="not_applicable_reason" required></textarea></label><button class="primary">确认不适用</button></form>''',
         ))
         actions.append(
             f'<button type="button" class="secondary" data-dialog-open="progression-payment-exemption-{application["id"]}">付款收据不适用</button>'
@@ -573,6 +575,82 @@ def _final_admission_section(
       <div class="progression-final-file-grid">{statuses}</div>
       <div class="progression-final-pathway-actions row-actions">{''.join(actions)}</div>{''.join(dialogs)}
     </article>'''
+
+
+def _admission_action_parts(
+    student_id, case_id, model, service_data, user, flags, *, csrf, school_choices,
+    from_student_applications=False,
+):
+    return_query = "?return_view=student_applications" if from_student_applications else ""
+    return_section = "student_applications" if from_student_applications else None
+    documents = service_data.get("student_documents", ())
+    terminal = model["case"]["case_outcome"] is not None
+    final_applications = tuple(item for item in model["applications"] if item["is_final"])
+    application_rows = "".join(
+        _application_card(
+            student_id, case_id, application, user, flags, csrf, documents,
+            terminal, position, service_data.get("canonical_offers", ()),
+            return_query=return_query, return_section=return_section,
+        )
+        for position, application in enumerate(model["applications"], 1)
+    )
+    if application_rows:
+        application_cards = f'''<div class="progression-application-table" role="table" aria-label="目标学校申请列表"><div class="progression-application-table-head" role="row"><span role="columnheader">序号</span><span role="columnheader">学校与课程</span><span role="columnheader">预计开学</span><span role="columnheader">申请状态</span><span role="columnheader">Offer 文件</span></div>{application_rows}</div>'''
+    else:
+        application_cards = '<div class="empty">尚未添加目标学校</div>'
+    add_application = ""
+    if not terminal and _can(user, flags, "update"):
+        picker = transfer_case_views._school_picker(
+            school_choices,
+            picker_id=f"progression-{case_id}-add-target",
+            id_field="institution_id",
+            name_field="institution_name_snapshot",
+            context="target",
+        )
+        add_form = f'''<form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/target-applications{return_query}" class="stack-form"><input type="hidden" name="csrf" value="{_e(csrf)}"><label>学校{picker}</label><label>课程类型<select name="course_type"><option value="foundation">Foundation</option><option value="diploma">Diploma</option><option value="bachelor">Bachelor</option><option value="postgraduate">Postgraduate</option><option value="other">Other</option></select></label><label>课程名称<input name="course_name" required></label><label>预计开学<input type="date" name="expected_start_date"></label><label>备注<textarea name="notes"></textarea></label><button class="primary">添加目标学校</button></form>'''
+        add_application = (
+            '<button type="button" class="primary compact" '
+            'data-dialog-open="progression-add-application">添加目标学校</button>'
+            + _dialog("progression-add-application", "添加目标学校", add_form)
+        )
+    final_admission_cards = "".join(
+        _final_admission_section(
+            student_id, case_id, application, user, flags, csrf, documents,
+            terminal, return_query=return_query, return_section=return_section,
+        )
+        for application in final_applications
+    ) or _final_admission_section(
+        student_id, case_id, None, user, flags, csrf, documents, terminal
+    )
+    return add_application, application_cards, final_admission_cards, final_applications
+
+
+def render_progression_admission_actions(
+    database_path, student_id, case_id, user, flags, *, csrf,
+    school_choices=(), connection=None,
+):
+    """Render current target and admission controls in the student profile."""
+    model = progression_workspace_view_model.build_progression_workspace(
+        database_path, case_id, connection=connection,
+    )
+    case = model["case"]
+    if str(case["student_id"]) != str(student_id):
+        raise ValueError("cross-student progression case")
+    if (case["active_slot"] != 1 or case["case_outcome"] is not None
+            or case["status"] not in {"preparing", "in_progress", "waiting"}):
+        return ""
+    service_data = ProgressionCaseService(database_path).get_case_data(case_id, connection=connection)
+    add_application, application_cards, final_admission_cards, _ = _admission_action_parts(
+        student_id, case_id, model, service_data, user, flags,
+        csrf=csrf, school_choices=school_choices, from_student_applications=True,
+    )
+    return f'''<link rel="stylesheet" href="/assets/student-case.css">
+      <section class="panel progression-admission-actions" id="progression-admission-actions">
+        <div class="panel-head"><h2>升学申请</h2>{add_application}</div>
+        <div class="progression-application-list">{application_cards}</div>
+        <h3>最终升学方案办理</h3>
+        {final_admission_cards}
+      </section>'''
 
 
 def render_progression_case_detail(
@@ -609,45 +687,11 @@ def render_progression_case_detail(
     )
     service_data = ProgressionCaseService(database_path).get_case_data(case_id)
     documents = service_data.get("student_documents", ())
-    application_rows = "".join(
-        _application_card(
-            student_id, case_id, application, user, flags, csrf, documents
-            , terminal, position, service_data.get("canonical_offers", ())
-        )
-        for position, application in enumerate(model["applications"], 1)
+    add_application, application_cards, final_admission_cards, final_applications = _admission_action_parts(
+        student_id, case_id, model, service_data, user, flags,
+        csrf=csrf, school_choices=school_choices,
     )
-    if application_rows:
-        application_cards = f'''<div class="progression-application-table" role="table" aria-label="目标学校申请列表"><div class="progression-application-table-head" role="row"><span role="columnheader">序号</span><span role="columnheader">学校与课程</span><span role="columnheader">预计开学</span><span role="columnheader">申请状态</span><span role="columnheader">Offer 文件</span></div>{application_rows}</div>'''
-    else:
-        application_cards = '<div class="empty">尚未添加目标学校</div>'
-    add_application = ""
-    if not terminal and _can(user, flags, "update"):
-        picker = transfer_case_views._school_picker(
-            school_choices,
-            picker_id=f"progression-{case_id}-add-target",
-            id_field="institution_id",
-            name_field="institution_name_snapshot",
-            context="target",
-        )
-        add_form = f'''<form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/target-applications" class="stack-form"><input type="hidden" name="csrf" value="{_e(csrf)}"><label>学校{picker}</label><label>课程类型<select name="course_type"><option value="foundation">Foundation</option><option value="diploma">Diploma</option><option value="bachelor">Bachelor</option><option value="postgraduate">Postgraduate</option><option value="other">Other</option></select></label><label>课程名称<input name="course_name" required></label><label>预计开学<input type="date" name="expected_start_date"></label><label>备注<textarea name="notes"></textarea></label><button class="primary">添加目标学校</button></form>'''
-        add_application = (
-            '<button type="button" class="primary compact" '
-            'data-dialog-open="progression-add-application">添加目标学校</button>'
-            + _dialog("progression-add-application", "添加目标学校", add_form)
-        )
     case_docs = model["case_documents"]
-    final_applications = tuple(
-        item for item in model["applications"] if item["is_final"]
-    )
-    final_admission_cards = "".join(
-        _final_admission_section(
-            student_id, case_id, application, user, flags, csrf, documents,
-            terminal,
-        )
-        for application in final_applications
-    ) or _final_admission_section(
-        student_id, case_id, None, user, flags, csrf, documents, terminal
-    )
     document_names = {
         item["id"]: item["original_name"] for item in documents
     }

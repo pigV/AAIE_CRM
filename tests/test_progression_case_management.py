@@ -1384,6 +1384,7 @@ class ProgressionServiceTests(unittest.TestCase):
             case.case_id,
             "payment_receipt",
             target_application_id=application["id"],
+            return_section="student_applications",
         )
         stored_form = context.form_values()
         parsed = record_picker_and_uploader.upload_context_from_form(
@@ -1394,8 +1395,16 @@ class ProgressionServiceTests(unittest.TestCase):
             record_picker_and_uploader.resolve_upload_return_target(
                 self.database_path, "student-1", context
             ),
-            f"/students/student-1/progression-cases/{case.case_id}"
-            f"#progression-application-{application['id']}",
+            "/students/student-1?tab=applications#progression-admission-actions",
+        )
+        workbench_context = record_picker_and_uploader.begin_progression_upload(
+            case.case_id, "payment_receipt", target_application_id=application["id"]
+        )
+        self.assertEqual(
+            record_picker_and_uploader.resolve_upload_return_target(
+                self.database_path, "student-1", workbench_context
+            ),
+            f"/students/student-1/progression-cases/{case.case_id}#progression-application-{application['id']}",
         )
         record_picker_and_uploader.complete_upload_and_link(
             self.database_path,
@@ -1411,6 +1420,14 @@ class ProgressionServiceTests(unittest.TestCase):
         ][application["id"]]
         self.assertEqual(documents[0]["document_role"], "payment_receipt")
         self.assertEqual(documents[0]["student_document_id"], 1600)
+        self.service.close_case(
+            case.case_id, outcome="withdrawn", reason="Synthetic historical case",
+            actor_user_id=1, actor_permissions={"progression_cases.close"}, flags=self.write_flags,
+        )
+        self.assertEqual(
+            record_picker_and_uploader.resolve_upload_return_target(self.database_path, "student-1", context),
+            f"/students/student-1/progression-cases/{case.case_id}#progression-application-{application['id']}",
+        )
 
     def test_progression_upload_context_rejects_cross_case_application(self):
         first = self.create_case()

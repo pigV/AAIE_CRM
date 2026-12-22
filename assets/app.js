@@ -370,6 +370,21 @@
     if (closeButton) closeButton.closest("dialog")?.close();
   });
 
+  document.addEventListener("change", (event) => {
+    const result = event.target.closest("[data-application-closure-form] select[name=result]");
+    if (!result) return;
+    const form = result.form;
+    const localFields = form.querySelector("[data-closure-local-admission]");
+    const isLocalAdmission = result.value === "admission_completed";
+    if (localFields) {
+      localFields.hidden = !isLocalAdmission;
+      localFields.disabled = !isLocalAdmission;
+    }
+    form.elements.reason.required = isLocalAdmission || result.value === "other_failure";
+  });
+  const closureToOpen = document.querySelector("dialog[data-open-closure-on-load]");
+  if (closureToOpen) closureToOpen.showModal();
+
   const showContractDeleteNotice = (form, message, type = "error") => {
     const section = form.closest("#contracts-section") || form.closest("section") || document.body;
     let notice = q("[data-contract-delete-notice]", section);
