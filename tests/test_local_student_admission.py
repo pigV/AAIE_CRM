@@ -16,6 +16,9 @@ class LocalStudentAdmissionTests(unittest.TestCase):
         self.path = Path(self.folder.name) / 'admission.db'
         _service_fixture_template().copy_to(self.path)
         with closing(sqlite3.connect(self.path)) as conn:
+            if "deleted_at" not in {row[1] for row in conn.execute("PRAGMA table_info(students)")}:
+                conn.execute("ALTER TABLE students ADD COLUMN deleted_at TEXT")
+            conn.execute("UPDATE students SET visa_status='澳洲PR' WHERE student_id='student-1'")
             conn.execute("""INSERT INTO application_cycles(
                 cycle_uid,student_id,cycle_type,sequence_no,status,opened_at,created_at,updated_at)
                 VALUES('local-initial','student-1','initial',1,'active','2026-08-01','2026-08-01','2026-08-01')""")
@@ -138,9 +141,9 @@ class LocalStudentAdmissionRouteTests(unittest.TestCase):
         app.db = cls.database
         cls.addClassCleanup(setattr, app, 'db', cls.old_db)
         cls.database.execute("""INSERT INTO students(student_id,passport_first_name,passport_last_name,
-            created_date,updated_at,form_data_json) VALUES('20260112','Xiangrong','Liu','2026-11-19','2026-11-19','{}')""")
+            created_date,updated_at,form_data_json,visa_status) VALUES('20260112','Xiangrong','Liu','2026-11-19','2026-11-19','{}','澳洲公民')""")
         cls.database.execute("""INSERT INTO students(student_id,passport_first_name,passport_last_name,
-            created_date,updated_at,form_data_json) VALUES('20260087','Mika','Wang','2026-11-19','2026-11-19','{}')""")
+            created_date,updated_at,form_data_json,visa_status) VALUES('20260087','Mika','Wang','2026-11-19','2026-11-19','{}','澳洲PR')""")
         with cls.database.transaction() as conn:
             conn.execute("""INSERT INTO application_cycles(cycle_uid,student_id,cycle_type,sequence_no,
                 status,opened_at,created_at,updated_at)

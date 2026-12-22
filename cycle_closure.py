@@ -71,6 +71,19 @@ def visa_scope_review(connection, cycle_id):
     return tuple(tuple(json.loads(value)) for value in row) if row else None
 
 
+def is_confirmed_local_student(visa_status):
+    return str(visa_status or "").strip() in {"澳洲PR", "澳洲公民"}
+
+
+def local_admission_block_reason(visa_status, cases, review):
+    if not is_confirmed_local_student(visa_status):
+        return "学生档案未确认本地生身份，不能办理本地生入学结案。"
+    active_ids = tuple(sorted(case["id"] for case in cases if not case["archived_at"]))
+    if active_ids and review != ((), active_ids):
+        return "本轮有受托或尚未核清范围的签证案件，不能办理本地生入学结案。"
+    return None
+
+
 def confirm_visa_scope(connection, cycle_id, student_id, case_ids, actor_id, stamp):
     owner = connection.execute(
         "SELECT 1 FROM application_cycles WHERE id=? AND student_id=? AND status='active'",

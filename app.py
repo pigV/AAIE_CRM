@@ -56197,7 +56197,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         from business_changes.snapshots import read_scope
         from cycle_closure import (
             active_cycle_business_rows, active_cycle_for_closure, closure_business_type,
-            reviewed_transfer_letter, visa_scope_cases, visa_scope_review,
+            is_confirmed_local_student, local_admission_block_reason, reviewed_transfer_letter,
+            visa_scope_cases, visa_scope_review,
         )
 
         from prior_materials import engagement
@@ -56231,7 +56232,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         f'<a class="secondary button-link" href="{esc(link)}">'
                         f'第 {candidate["sequence_no"]} 轮 · {stream} · {label}</a>'
                     )
-            if local_admission_href:
+            if local_admission_href and is_confirmed_local_student(student["visa_status"]):
                 links.append(f'<a class="secondary button-link" href="{esc(local_admission_href)}">确认入学（本地生）</a>')
             return (
                 f'{head}<p>{identity}</p><p role="status">{esc(unavailable_reason)}</p>'
@@ -56310,6 +56311,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         local_admission = (
             business_type == "initial" and cycle["education_stream"] == "school_education"
             and self._student_enrolment_write_allowed(student_id)
+            and not local_admission_block_reason(student["visa_status"], cases, review)
         )
         if local_admission:
             success = ("admission_completed", "入学成功（本地生）")

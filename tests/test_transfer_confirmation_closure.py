@@ -15,6 +15,7 @@ class TransferConfirmationClosureTests(unittest.TestCase):
             """INSERT INTO schools(school_name,state,sector_key,school_type,created_at,updated_at)
                VALUES('Synthetic Local School','VIC','public','Secondary',?,?)""", (fixture.stamp, fixture.stamp),
         )
+        fixture.db.execute("UPDATE students SET visa_status='澳洲公民' WHERE student_id=?", (fixture.sid,))
         service = SchoolEnrolmentService(fixture.db.path, clock=lambda: fixture.stamp)
         enrolment = service.confirm_local_admission(
             student_id=fixture.sid, school_id=school_id, school_name_snapshot="Synthetic Local School",

@@ -621,13 +621,29 @@ class SchoolEnrolmentService:
                 if expected_cycle_id is not None and (not cycles or cycles[0]["id"] != expected_cycle_id):
                     raise SchoolEnrolmentConflictError("local admission cycle changed")
                 if cycles:
-                    from cycle_closure import active_cycle_for_closure, closure_business_type
+                    from cycle_closure import (
+                        active_cycle_for_closure, closure_business_type, local_admission_block_reason,
+                        visa_scope_cases, visa_scope_review,
+                    )
+
+                    cycle_id = int(cycles[0]["id"])
                     try:
-                        cycle = active_cycle_for_closure(connection, cycles[0]["id"], str(student_id))
+                        cycle = active_cycle_for_closure(connection, cycle_id, str(student_id))
                         if closure_business_type(cycle) != "initial":
                             raise ValueError("local admission does not match the selected cycle")
                     except ValueError as error:
                         raise SchoolEnrolmentConflictError("local admission cycle changed") from error
+                    student = connection.execute(
+                        "SELECT visa_status FROM students WHERE student_id=? AND deleted_at IS NULL",
+                        (str(student_id),),
+                    ).fetchone()
+                    block_reason = local_admission_block_reason(
+                        student[0] if student is not None else None,
+                        visa_scope_cases(connection, cycle_id, str(student_id)),
+                        visa_scope_review(connection, cycle_id),
+                    )
+                    if block_reason:
+                        raise ValueError(block_reason)
                 relationships = connection.execute(
                     """SELECT * FROM student_school_enrolments
                         WHERE student_id=? AND status='active'

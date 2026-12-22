@@ -5,7 +5,7 @@ import unittest
 
 from cycle_closure import (
     ApplicationBusinessTypeConflict, active_cycle_for_closure, closure_business_type,
-    confirm_visa_scope, reconcile_visa_cycle,
+    confirm_visa_scope, local_admission_block_reason, reconcile_visa_cycle,
 )
 from tests import test_visa_documents_candidate as visa_fixture
 
@@ -50,6 +50,27 @@ class FirstRoundBusinessTypeTests(unittest.TestCase):
         self.conn.execute("UPDATE parent_form_tokens SET student_id='OTHER'")
         with self.assertRaisesRegex(ApplicationBusinessTypeConflict, '家长表单归属'):
             self.business_type()
+
+
+class LocalAdmissionEligibilityTests(unittest.TestCase):
+    def test_only_confirmed_local_identity_is_eligible(self):
+        for identity in ("澳洲PR", "澳洲公民"):
+            with self.subTest(identity=identity):
+                self.assertIsNone(local_admission_block_reason(identity, (), None))
+        for identity in (None, "中国护照", "其他", "不确定"):
+            with self.subTest(identity=identity):
+                self.assertIn("未确认本地生身份", local_admission_block_reason(identity, (), None))
+
+    def test_pending_case_is_blocked_without_a_current_exclusion(self):
+        cases = [{"id": 30, "archived_at": None, "result_status": "Pending"}]
+        for review in (None, ((30,), (30,)), ((), (20, 30))):
+            with self.subTest(review=review):
+                self.assertIn("签证案件", local_admission_block_reason("澳洲PR", cases, review))
+        self.assertIsNone(local_admission_block_reason("澳洲PR", cases, ((), (30,))))
+
+    def test_archived_case_does_not_block_local_admission(self):
+        cases = [{"id": 30, "archived_at": "2026-12-01", "result_status": "Pending"}]
+        self.assertIsNone(local_admission_block_reason("澳洲公民", cases, None))
 
 
 class VisaClosureScopeTests(unittest.TestCase):
