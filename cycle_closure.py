@@ -17,6 +17,23 @@ CLOSURE_LABELS = {
     "other_failure": "失败结案 · 其他",
 }
 
+STAFF_CLOSURE_OPTIONS = {
+    "admission_completed": "入学成功（本地生）",
+    "transfer_completed": "转学成功",
+    "progression_completed": "升学成功",
+    "family_abandoned": "家长放弃",
+    "other_failure": "其他（需填写具体原因）",
+}
+
+CLOSURE_SUPPLEMENT_TYPES = {
+    "COE": "CoE",
+    "ConfirmationOfTransfer": "正式转学确认信",
+    "CAAW": "CAAW",
+    "OSHC": "OSHC",
+    "Other": "其他补充文件",
+}
+
+
 INTAKE_BUSINESS_TYPES = {
     "ordinary_new_application": "initial",
     "new_student_transfer": "transfer",
@@ -415,60 +432,39 @@ def has_existing_visa_and_oshc_proof(connection, cycle_id, student_id, coverage_
     return True
 
 
-def staff_close_application(connection, cycle_id, student_id, result, actor_id, stamp,
-                            *, note, visa_not_required=False, local_transfer=False):
-    cycle = active_cycle_for_closure(connection, cycle_id, student_id)
-    if result in {"family_abandoned", "other_failure"}:
-        return record_closure(connection, cycle_id, result, "staff", actor_id, stamp, note=note)
-    business_type = closure_business_type(cycle)
-    expected = {"transfer": "transfer_completed", "progression": "progression_completed"}.get(business_type)
-    if not expected or expected != result or not visa_not_required:
-        raise ValueError("请确认本轮申请类型及是否无需办理签证。")
-    all_cases = {case["id"] for case in visa_scope_cases(connection, cycle_id, student_id)
-                 if not case["archived_at"]}
-    review = visa_scope_review(connection, cycle_id)
-    if all_cases and (review != ((), tuple(sorted(all_cases)))):
-        raise ValueError("本轮仍有签证案件，请先在签证范围中核对。")
-
-    approved = None
-    if business_type == "transfer":
-        approved = reviewed_transfer_letter(connection, cycle_id)
-        coe = confirmed_transfer_coe_available(connection, cycle_id, student_id)
-        if not coe and cycle["cycle_type"] == "initial":
-            from final_school_coe import current_school_coe_rows, evidence_snapshot
-            coe = any(row["evidence_snapshot"] == evidence_snapshot(row)
-                      for row in current_school_coe_rows(connection, (cycle_id,)))
-        local_school = local_transfer and connection.execute(
-            """SELECT 1 FROM student_school_enrolments
-                WHERE application_cycle_id=? AND student_id=? AND lifecycle_context='transfer'
-                  AND enrolment_role IN ('current','upcoming') AND status='active' AND confirmed_at IS NOT NULL""",
-            (cycle_id, student_id),
-        ).fetchone()
-        if not (approved or coe or local_school):
-            raise ValueError("未找到本轮已确认的转学学校、CoE 或正式转学确认信。")
-    elif cycle["cycle_type"] == "initial":
-        local_school = False
-        if not _first_round_progression_coe_confirmed(connection, cycle):
-            raise ValueError("请先确认本轮升学 CoE。")
-    else:
-        local_school = False
-        if not connection.execute(
-            """SELECT 1 FROM progression_pathway_acceptances pathway
-                JOIN progression_pathway_components component ON component.pathway_id=pathway.id
-                LEFT JOIN progression_document_links link ON link.id=component.coe_document_link_id
-                LEFT JOIN student_documents file ON file.id=link.student_document_id
-               WHERE pathway.application_cycle_id=? AND pathway.status='accepted'
-                 AND component.active_final=1 AND component.component_role='required'
-               GROUP BY pathway.id
-               HAVING count(*)=sum(CASE WHEN link.document_role='coe' AND link.status='confirmed'
-                   AND link.is_current=1 AND file.is_active=1 AND file.document_status='active'
-                   AND file.voided_at IS NULL THEN 1 ELSE 0 END)""",
-            (cycle_id,),
-        ).fetchone():
-            raise ValueError("请先确认本轮升学 CoE。")
-    if not local_school and not note.strip():
-        today = datetime.now(ZoneInfo("Australia/Melbourne")).date().isoformat()
-        coverage_date = max(today, approved["effective_date"]) if approved else today
-        if not has_existing_visa_and_oshc_proof(connection, cycle_id, student_id, coverage_date):
-            raise ValueError("本轮沿用的签证或 OSHC 缺少有效凭证，请核实并填写原因后继续。")
+def staff_close_application(connection, cycle_id, student_id, result, actor_id, stamp, *, note):
+    if result not in STAFF_CLOSURE_OPTIONS:
+        raise ValueError("请选择有效的人工结案结果。")
+    note = note.strip()
+    if result == "other_failure" and not note:
+        raise ValueError("请填写其他失败的具体原因。")
+    closed = closed_closure_round(connection, cycle_id, student_id)
+    if closed:
+        if closed["result"]:
+            if closed["result"] == result:
+                return False
+            raise ValueError("本轮已有结案结果，请核对原记录。")
+        # A legacy terminal round can receive a staff decision without rewriting
+        # its original outcome, status, owner or operational dates.
+        connection.execute(
+            """INSERT INTO application_cycle_closures
+                 (application_cycle_id,result,source,note,actor_user_id,closed_at)
+               VALUES(?,?,'staff',?,?,?)""",
+            (cycle_id, result, note, actor_id, stamp),
+        )
+        return True
+    active_cycle_for_closure(connection, cycle_id, student_id)
     return record_closure(connection, cycle_id, result, "staff", actor_id, stamp, note=note)
+
+
+def closed_closure_round(connection, cycle_id, student_id):
+    cursor = connection.execute(
+        """SELECT a.id,a.sequence_no,a.cycle_type,c.result,c.source,c.note,c.closed_at
+             FROM application_cycles a
+             LEFT JOIN application_cycle_closures c ON c.application_cycle_id=a.id
+            WHERE a.id=? AND a.student_id=? AND a.status='closed'
+              AND a.cycle_type IN ('initial','transfer','progression')""",
+        (int(cycle_id), str(student_id)),
+    )
+    row = cursor.fetchone()
+    return dict(zip((column[0] for column in cursor.description), row)) if row else None

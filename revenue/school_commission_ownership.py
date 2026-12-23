@@ -23,6 +23,14 @@ def school_commission_round(connection, cycle_id, student_id):
     cycle = _record(connection, "SELECT * FROM application_cycles WHERE id=? AND student_id=?", (cycle_id, student_id))
     if not cycle:
         return None
+    from cycle_closure import available
+
+    if available(connection) and connection.execute(
+        """SELECT 1 FROM application_cycle_closures
+            WHERE application_cycle_id=? AND result='transfer_completed' AND source='staff'""",
+        (cycle_id,),
+    ).fetchone():
+        return "transfer"
     kind = cycle["cycle_type"]
     if cycle.get("education_stream") not in (None, "school_education") or kind in ("transfer", "progression"):
         return kind

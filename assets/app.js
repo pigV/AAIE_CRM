@@ -374,12 +374,6 @@
     const result = event.target.closest("[data-application-closure-form] select[name=result]");
     if (!result) return;
     const form = result.form;
-    const localFields = form.querySelector("[data-closure-local-admission]");
-    const isLocalAdmission = result.value === "admission_completed";
-    if (localFields) {
-      localFields.hidden = !isLocalAdmission;
-      localFields.disabled = !isLocalAdmission;
-    }
     form.elements.reason.required = result.value === "other_failure";
   });
   const closureToOpen = document.querySelector("dialog[data-open-closure-on-load]");

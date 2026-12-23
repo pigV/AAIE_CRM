@@ -56129,20 +56129,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 reason = form_text_value(self.form, "reason").strip()
                 if len(reason) > 1000:
                     raise ValueError("结案备注最多 1000 字。")
-                if action == "close" and form_text_value(self.form, "result") == "admission_completed":
-                    if not self._student_enrolment_write_allowed(student_id):
-                        raise PermissionError("没有确认本地生入学的权限。")
-                    school_id, school_name = self._student_enrolment_school()
-                    SchoolEnrolmentService(db.path).confirm_local_admission(
-                        student_id=str(student_id), school_id=school_id, school_name_snapshot=school_name,
-                        expected_cycle_id=cycle_id, actor_user_id=int(self.user["id"]),
-                        reason=reason or "已核实为本地生且学校已确认入学", closure_note=reason,
-                        start_date=form_text_value(self.form, "start_date"),
-                        school_confirmed=form_text_value(self.form, "school_confirmed") == "yes",
-                        course_name_snapshot=form_text_value(self.form, "course_name_snapshot") or None,
-                        year_level_snapshot=form_text_value(self.form, "year_level_snapshot") or None,
-                    )
-                    return self.flash_redirect(student_href, "本地生入学已确认，本轮业务已结案。")
+                if action == "supplement":
+                    self.save_closed_application_supplement(student, cycle_id)
+                    return self.flash_redirect(dialog_href, "补充文件已归入本轮。")
                 with db.transaction() as connection:
                     actor = current_staff(connection, self.user["id"])
                     current_student = connection.execute(
@@ -56150,7 +56139,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     ).fetchone()
                     if current_student is None or not can_manage_application_withdrawal(actor, current_student):
                         raise PermissionError("本轮操作权限已变化。")
-                    active_cycle_for_closure(connection, cycle_id, student_id)
+                    if action in {"visa_scope", "transfer_letter"}:
+                        active_cycle_for_closure(connection, cycle_id, student_id)
                     stamp = now_iso()
                     if action == "visa_scope":
                         if not can_access_module(actor, "visa") or not can_save_visa_record(actor):
@@ -56175,30 +56165,145 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         )
                         target, message = dialog_href, "正式转学确认信已审核。请核对获批、签发与生效日期。"
                     elif action == "close":
+                        if cycle_id == 0:
+                            from application_cycle import create_student_cycle
+
+                            if connection.execute(
+                                "SELECT 1 FROM application_cycles WHERE student_id=?",
+                                (student_id,),
+                            ).fetchone():
+                                raise ValueError("档案已有申请轮次，请刷新后选择。")
+                            education_stream = (
+                                "higher_education" if current_student["application_stream"] == "higher_education"
+                                else "school_education"
+                            )
+                            cycle_id = create_student_cycle(
+                                connection, student_id, "initial", stamp, actor["id"],
+                                education_stream=education_stream,
+                            ).id
+                            target = f"/students/{quote(student_id)}?application_cycle_id={cycle_id}&show_closure=1"
+                        else:
+                            target = dialog_href
                         staff_close_application(
                             connection, cycle_id, student_id, form_text_value(self.form, "result"), actor["id"], stamp,
-                            note=reason, visa_not_required=form_text_value(self.form, "visa_not_required") == "yes",
-                            local_transfer=form_text_value(self.form, "local_transfer") == "yes",
+                            note=reason,
                         )
-                        target, message = student_href, "本轮业务已结案。"
+                        message = "本轮业务已结案。"
                     else:
                         raise ValueError("请选择有效操作。")
-            except (SchoolEnrolmentConflictError, SchoolEnrolmentValidationError):
-                return self.flash_redirect(dialog_href, "入学未确认。请核对学校、开始日期和本轮申请。", "error")
+            except (OSError, NasSafetyError):
+                return self.flash_redirect(dialog_href, "本轮补件未保存，请稍后重试。", "error")
             except (ValueError, PermissionError, StudentLifecycleError, CycleConflictError) as error:
                 return self.flash_redirect(dialog_href, str(error), "error")
             return self.flash_redirect(target, message)
         return self.redirect(dialog_href)
 
+    def save_closed_application_supplement(self, student, cycle_id):
+        from business_changes.authorization import current_staff
+        from business_changes.files import persist_verified_file
+        from cycle_closure import CLOSURE_SUPPLEMENT_TYPES, closed_closure_round
+
+        student_id = str(student["student_id"])
+        category = "COE + OSHC"
+        if not can_review_module_action(self.user, category, "upload"):
+            raise PermissionError("当前账号没有上传补件的权限。")
+        kind = form_text_value(self.form, "supplement_type")
+        upload = next((item for item in self.files if item.field_name == "supplement_file" and item.filename), None)
+        if kind not in CLOSURE_SUPPLEMENT_TYPES or not upload or not upload.data:
+            raise ValueError("请选择补件类型和文件。")
+        if Path(upload.filename).suffix.lower() not in {".pdf", ".png", ".jpg", ".jpeg", ".doc", ".docx", ".txt"}:
+            raise ValueError("请上传 PDF、图片、Word 或文本文件。")
+        with db.read_snapshot() as connection:
+            if not closed_closure_round(connection, cycle_id, student_id):
+                raise ValueError("所选轮次未结案或不属于该学生。")
+        if student["nas_status"] != "ready":
+            student = ensure_student_storage(student)
+        folder = nas.category_folder(student, category)
+        filename = classified_filename(kind, upload.filename, f"Round{cycle_id}-{new_token(8)}")
+        destination = ensure_within(folder / filename, folder)
+
+        def save(path, _digest):
+            stamp = now_iso()
+            with db.transaction() as connection:
+                actor = current_staff(connection, self.user["id"])
+                current_student = connection.execute(
+                    "SELECT * FROM students WHERE student_id=? AND deleted_at IS NULL", (student_id,),
+                ).fetchone()
+                if (current_student is None or not can_manage_application_withdrawal(actor, current_student)
+                        or not can_review_module_action(actor, category, "upload")):
+                    raise PermissionError("当前账号没有操作本轮补件的权限。")
+                if not closed_closure_round(connection, cycle_id, student_id):
+                    raise ValueError("所选轮次未结案或不属于该学生。")
+                document_id = connection.execute(
+                    """INSERT INTO student_documents(student_id,folder_category,document_type,
+                           original_name,stored_name,file_path,version,file_size,uploaded_by,uploaded_at,is_active)
+                       VALUES(?,?,?,?,?,?,1,?,?,?,1)""",
+                    (student_id, category, kind, safe_filename(upload.filename), path.name,
+                     str(path), len(upload.data), actor["id"], stamp),
+                ).lastrowid
+                connection.execute(
+                    """INSERT INTO coe_oshc(student_id,document_kind,file_path,created_at,application_cycle_id)
+                       VALUES(?,?,?,?,?)""",
+                    (student_id, kind, str(path), stamp, cycle_id),
+                )
+                return document_id
+
+        persist_verified_file(destination, upload.data, save)
+
+    def closed_application_materials_html(self, connection, student_id, cycle, href, *, token):
+        from cycle_closure import CLOSURE_LABELS, CLOSURE_SUPPLEMENT_TYPES
+
+        can_view_materials = can_review_module_action(self.user, "COE + OSHC", "view")
+        files = connection.execute(
+            """SELECT DISTINCT d.id,d.original_name,d.document_type
+                 FROM coe_oshc e JOIN student_documents d
+                   ON d.student_id=e.student_id AND d.file_path=e.file_path
+                WHERE e.application_cycle_id=? AND d.student_id=? AND d.is_active=1
+                  AND d.document_status='active' AND d.voided_at IS NULL
+                ORDER BY d.id DESC""",
+            (cycle["id"], student_id),
+        ).fetchall() if can_view_materials else ()
+        reminder = ""
+        if can_view_materials and cycle["result"] == "transfer_completed":
+            kinds = {row[2] for row in files}
+            if not kinds.intersection({"COE", "COE_CAAW", "ConfirmationOfTransfer"}):
+                reminder = '<p role="status">如取得新的 CoE，可补传归档。公校转公校也可补传教育局正式转学确认信。</p>'
+        elif can_view_materials and cycle["result"] == "progression_completed" and not any(
+            row[2] in {"COE", "COE_CAAW"} for row in files
+        ):
+            reminder = '<p role="status">如取得本轮 CoE，可补传归档。</p>'
+        links = "".join(
+            f'<li>{esc(CLOSURE_SUPPLEMENT_TYPES.get(kind, kind))} · {esc(name)} '
+            f'<a href="/documents/{int(doc_id)}/preview" target="_blank" rel="noopener">预览</a> '
+            f'<a href="/documents/{int(doc_id)}/download">下载</a></li>'
+            for doc_id, name, kind in files
+        )
+        upload = ""
+        if can_review_module_action(self.user, "COE + OSHC", "upload"):
+            options = "".join(
+                f'<option value="{esc(kind)}">{esc(label)}</option>'
+                for kind, label in CLOSURE_SUPPLEMENT_TYPES.items()
+            )
+            upload = f"""<form class="stack-form" method="post" enctype="multipart/form-data" action="{href}">
+              {token}<input type="hidden" name="action" value="supplement">
+              <label>补件类型<select name="supplement_type">{options}</select></label>
+              <label>补充文件<input type="file" name="supplement_file" required></label>
+              <button class="secondary">上传补充文件</button></form>"""
+        label = CLOSURE_LABELS.get(cycle["result"], "本轮已结束")
+        return (
+            f'<section class="panel"><h3>第 {cycle["sequence_no"]} 轮 · {esc(label)}</h3>'
+            f'{reminder}<ul>{links}</ul>{upload}</section>'
+        )
+
     def student_application_closure_dialog(
-        self, student, cycle_id, *, final_school="", other_cycles=(),
+        self, student, cycle_id, *, final_school="", other_cycles=(), closed_cycles=(),
         unavailable_reason="", local_admission_href="",
     ):
         from business_changes.snapshots import read_scope
         from cycle_closure import (
-            active_cycle_business_rows, active_cycle_for_closure, closure_business_type,
-            is_confirmed_local_student, local_admission_block_reason, reviewed_transfer_letter,
-            visa_scope_cases, visa_scope_review,
+            STAFF_CLOSURE_OPTIONS, active_cycle_business_rows, active_cycle_for_closure,
+            closed_closure_round, closure_business_type, is_confirmed_local_student,
+            reviewed_transfer_letter, visa_scope_cases, visa_scope_review,
         )
 
         from prior_materials import engagement
@@ -56213,6 +56318,14 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 '<div class="dialog-head"><h2 id="application-closure-title">入学/结案</h2>'
                 '<button type="button" class="icon-button" aria-label="关闭" data-dialog-close>×</button></div>')
         identity = f'{esc(student_display_name(student))} · {esc(student_id)}'
+        token = f'<input type="hidden" name="csrf" value="{esc(self.csrf)}">'
+        message, kind = self.message() if opened else ("", "")
+        status_html = f'<p role="status" class="notice {esc(kind)}">{esc(message)}</p>' if message else ""
+        closed_links = "".join(
+            f'<a class="secondary button-link" href="{student_href}?application_cycle_id={int(row["id"])}&amp;show_closure=1">'
+            f'第 {row["sequence_no"]} 轮 · {"查看结案与补件" if row["result"] else "补录结案 / 补件"}</a>'
+            for row in closed_cycles if row["id"] != cycle_id
+        )
         if cycle_id is None:
             links = []
             if other_cycles:
@@ -56235,14 +56348,48 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             if local_admission_href and is_confirmed_local_student(student["visa_status"]):
                 links.append(f'<a class="secondary button-link" href="{esc(local_admission_href)}">确认入学（本地生）</a>')
             return (
-                f'{head}<p>{identity}</p><p role="status">{esc(unavailable_reason)}</p>'
-                f'<div class="row-actions">{"".join(links)}</div></dialog>'
+                f'{head}<p>{identity}</p><p role="status">{esc(unavailable_reason)}</p>{status_html}'
+                f'<div class="row-actions">{"".join(links)}{closed_links}</div></dialog>'
             )
         href = f"{student_href}/applications/{int(cycle_id)}/close"
+        success_options = "".join(
+            f'<option value="{key}">{esc(STAFF_CLOSURE_OPTIONS[key])}</option>'
+            for key in ("admission_completed", "transfer_completed", "progression_completed")
+        )
+        failure_options = "".join(
+            f'<option value="{key}">{esc(STAFF_CLOSURE_OPTIONS[key])}</option>'
+            for key in ("family_abandoned", "other_failure")
+        )
+        staff_form = f"""<section class="panel">
+          <form class="stack-form" method="post" data-application-closure-form action="{href}">
+            {token}<input type="hidden" name="action" value="close">
+            <label>结案结果<select name="result" required><option value="">请选择实际结果</option>
+              <optgroup label="成功结案">{success_options}</optgroup>
+              <optgroup label="失败结案">{failure_options}</optgroup>
+            </select></label>
+            <label>结案备注<textarea name="reason" maxlength="1000"></textarea></label>
+            <div class="row-actions"><button class="primary">确认结案</button>
+            <button type="button" class="secondary" data-dialog-close>取消</button></div>
+          </form></section>"""
+        if cycle_id == 0:
+            return f'{head}<p>{identity}</p><p>补录结案</p>{status_html}{staff_form}</dialog>'
         try:
             with read_scope(db) as connection:
+                closed = closed_closure_round(connection, cycle_id, student_id)
+                if closed:
+                    materials = self.closed_application_materials_html(
+                        connection, student_id, closed, href, token=token,
+                    )
+                    form = staff_form if not closed["result"] else ""
+                    return (
+                        f'{head}<p>{identity}</p>{status_html}{form}{materials}'
+                        f'<div class="row-actions">{closed_links}</div></dialog>'
+                    )
                 cycle = active_cycle_for_closure(connection, cycle_id, student_id)
-                business_type = closure_business_type(cycle)
+                try:
+                    business_type = closure_business_type(cycle)
+                except ValueError:
+                    business_type = None
                 first_engagement = engagement(connection, student_id)
                 if not final_school:
                     accepted_school = connection.execute(
@@ -56269,7 +56416,6 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 ).fetchall() if documents else ()
         except ValueError as error:
             return f'{head}<p>{identity}</p><p role="alert">{esc(str(error))}</p></dialog>'
-        token = f'<input type="hidden" name="csrf" value="{esc(self.csrf)}">'
         visa_fields = ""
         if cases and can_access_module(self.user, "visa") and can_save_visa_record(self.user):
             selected = set(review[0]) if review else set()
@@ -56306,45 +56452,15 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               <label>转学生效日期<input type="date" name="effective_date" required></label>
               <label><input type="checkbox" name="reviewed" value="yes" required>已核对教育局正式确认信和学校归属</label>
               <button class="secondary">确认转学获批</button></form></section>"""
-        success = {"transfer": ("transfer_completed", "转学成功"),
-                   "progression": ("progression_completed", "升学成功")}.get(business_type)
-        local_admission = (
-            business_type == "initial" and cycle["education_stream"] == "school_education"
-            and self._student_enrolment_write_allowed(student_id)
-            and not local_admission_block_reason(student["visa_status"], cases, review)
-        )
-        if local_admission:
-            success = ("admission_completed", "入学成功（本地生）")
-        success_options = (
-            f'<optgroup label="成功结案"><option value="{success[0]}">{success[1]}</option></optgroup>'
-            if success else ""
-        )
-        options = (
-            '<option value="">请选择实际结果</option>' + success_options
-            + '<optgroup label="失败结案"><option value="family_abandoned">家长放弃</option>'
-            '<option value="other_failure">其他（需填写具体原因）</option></optgroup>'
-        )
-        visa_check = (
-            '<label><input type="checkbox" name="visa_not_required" value="yes"> 本轮委托已完成且无需办理签证</label>'
-            if business_type in {"transfer", "progression"} else ""
-        )
-        local_check = '<label><input type="checkbox" name="local_transfer" value="yes"> 本地生转学，已确认转入学校</label>' if business_type == "transfer" else ""
-        admission_fields = ""
-        if local_admission:
-            school_options = "".join(
-                f'<option value="{row["id"]}">{esc(row["label"])}</option>'
-                for row in self.progression_case_school_choices()
+        local_admission_link = ""
+        if (business_type == "initial" and cycle["education_stream"] == "school_education"
+                and is_confirmed_local_student(student["visa_status"])
+                and self._student_enrolment_write_allowed(student_id)):
+            local_admission_link = (
+                f'<a class="secondary button-link" href="{student_href}/school-enrolments/current?local_admission=yes">'
+                '确认学校入学信息</a>'
             )
-            admission_fields = f"""<fieldset class="stack-form" data-closure-local-admission hidden disabled>
-              <legend>本地生首次入学</legend>
-              <label>学校目录<select name="school_id"><option value="">请选择学校</option>{school_options}</select></label>
-              <label>其他学校名称（目录留空时填写）<input name="school_name_snapshot"></label>
-              <label>课程<input name="course_name_snapshot"></label>
-              <label>年级<input name="year_level_snapshot"></label>
-              <label>开始日期<input type="date" name="start_date" required></label>
-              <label><input type="checkbox" name="school_confirmed" value="yes" required> 已核实为本地生且学校已确认入学</label>
-            </fieldset>"""
-        type_label = type_labels.get(business_type, "申请")
+        type_label = type_labels.get(business_type, "申请类型待核实")
         is_first_engagement = cycle["sequence_no"] == 1 or (
             first_engagement is not None and first_engagement.current_cycle_id == cycle_id
         )
@@ -56352,11 +56468,6 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if transfer_letter:
             final_school = transfer_letter["school_name"]
         school_summary = f'<div><dt>最终学校</dt><dd>{esc(final_school)}</dd></div>' if final_school else ""
-        status_html = ""
-        if opened:
-            message, kind = self.message()
-            if message:
-                status_html = f'<p role="status" class="notice {esc(kind)}">{esc(message)}</p>'
         body = f"""{head}
             <dl class="application-closure-summary">
               <div><dt>学生</dt><dd>{identity}</dd></div>
@@ -56365,15 +56476,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               <div><dt>申请轮次</dt><dd>第 {cycle["sequence_no"]} 轮</dd></div>
               {school_summary}
             </dl>{status_html}
-            {visa_fields}{letter_fields}<section class="panel">
-            <form class="stack-form" method="post" data-application-closure-form action="{href}">{token}<input type="hidden" name="action" value="close">
-              <label>结案结果<select name="result" required>{options}</select></label>
-              {visa_check}{local_check}{admission_fields}
-              <label>结案备注<textarea name="reason" maxlength="1000"></textarea></label>
-              <p>选择其他失败时须填写原因。沿用现有签证或 OSHC 但缺少记录时，请在备注中说明。</p>
-              <div class="row-actions"><button class="primary">确认结案</button>
-              <button type="button" class="secondary" data-dialog-close>取消</button></div>
-            </form></section></dialog>"""
+            {staff_form}{visa_fields}{letter_fields}
+            <div class="row-actions">{local_admission_link}{closed_links}</div></dialog>"""
         return body
 
     def student_application_withdraw(self, method, student_id, cycle_id):
@@ -62157,6 +62261,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         withdrawal_button = ""
         closure_cycle_id = None
         other_closure_cycles = ()
+        closed_closure_cycles = ()
         closure_unavailable_reason = "当前账号没有结案权限。请联系负责顾问、经理或管理员。"
         withdrawal_projection = (workflow_projection_map or {}).get(str(student_id))
         if (withdrawal_projection and withdrawal_projection.stage_key == "07_school_response"
@@ -62171,10 +62276,22 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                        AND cycle_type IN ('initial','progression','transfer') ORDER BY sequence_no,id""",
                     (student_id,),
                 ))
-                if requested_cycle in eligible_cycles:
+                closed_closure_cycles = db.all(
+                    """SELECT a.id,a.sequence_no,c.result FROM application_cycles a
+                         LEFT JOIN application_cycle_closures c ON c.application_cycle_id=a.id
+                        WHERE a.student_id=? AND a.status='closed'
+                          AND a.cycle_type IN ('initial','progression','transfer')
+                        ORDER BY a.sequence_no DESC,a.id DESC""",
+                    (student_id,),
+                )
+                if requested_cycle in eligible_cycles or any(row["id"] == requested_cycle for row in closed_closure_cycles):
                     closure_cycle_id = requested_cycle
                 elif requested_cycle is None and len(eligible_cycles) == 1:
                     closure_cycle_id = eligible_cycles[0]
+                elif not eligible_cycles and not closed_closure_cycles and requested_cycle in (None, 0) and not db.one(
+                    "SELECT 1 FROM application_cycles WHERE student_id=?", (student_id,)
+                ):
+                    closure_cycle_id = 0
                 else:
                     other_closure_cycles = eligible_cycles
                     if requested_cycle is not None:
@@ -62396,7 +62513,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             local_admission_href = f"/students/{quote(str(student_id))}/school-enrolments/current?local_admission=yes"
         closure_dialog = self.student_application_closure_dialog(
             student, closure_cycle_id, final_school=final_school, other_cycles=other_closure_cycles,
-            unavailable_reason=closure_unavailable_reason, local_admission_href=local_admission_href,
+            closed_cycles=closed_closure_cycles, unavailable_reason=closure_unavailable_reason, local_admission_href=local_admission_href,
         )
         business_operations = closure_button if visa_only else student_detail_business_operations_html(
             lifecycle_view, workflow_module_statuses_override,
