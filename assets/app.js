@@ -13,6 +13,20 @@
     "'": "&#39;",
   })[char]);
 
+  qa("form[data-parent-link-category-form]").forEach((form) => {
+    const category = form.elements.namedItem("student_category");
+    const intake = form.elements.namedItem("intake_type");
+    const sync = () => {
+      const local = category.value === "local";
+      if (local) intake.value = "";
+      intake.disabled = local;
+      intake.required = !local;
+    };
+    category.addEventListener("change", sync);
+    window.addEventListener("pageshow", sync);
+    sync();
+  });
+
   qa("form[data-unsaved-form]").forEach((form) => {
     let dirty = false;
     let submitted = false;

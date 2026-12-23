@@ -182,6 +182,10 @@ def _require_completed_fee(conn, contract_id, cycle_id):
         WHERE l.contract_id=? AND c.application_cycle_id=? AND f.status<>'cancelled'""",
         (contract_id, cycle_id)).fetchone()[0]
     if count != 1:
+        from student_category import category_for_student
+        student_id = conn.execute("SELECT student_id FROM contracts WHERE id=?", (contract_id,)).fetchone()[0]
+        if count == 0 and category_for_student(conn, student_id, cycle_id) == "review":
+            return
         raise ValueError('转学收费未生成或存在冲突，请核对收费规则后重试；合同签署已保留。')
 
 

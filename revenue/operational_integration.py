@@ -111,3 +111,43 @@ def process_revenue_higher_education_change(
         connection, actor_user_id, _actor_role(connection, actor_user_id),
         trusted_authoritative_event=True,
     ).higher_education_changed(application_id)
+
+
+def resume_student_category_revenue(connection, student_id, token, actor_user_id, occurred_at):
+    """Revisit authoritative events deferred while the advisor checked the category."""
+    if not _active_after_cutover(connection, occurred_at):
+        return
+    from revenue.parent_guardian_intake import record_parent_guardian_intake
+
+    # A fee may already have been created when a signed transfer established
+    # its current round. Replaying its authoritative event is idempotent.
+    cycle_scope = """
+        SELECT id FROM application_cycles
+        WHERE student_id=? AND (status='active' OR parent_form_token=?)
+          AND ifnull(outcome,'') NOT IN ('superseded_by_transfer','superseded_by_progression','withdrawn','cancelled')
+    """
+    for row in connection.execute(
+        f"""SELECT id,fully_executed_at FROM contracts
+            WHERE student_id=? AND application_cycle_id IN ({cycle_scope})
+              AND contract_status='FullyExecuted' AND fully_executed_at IS NOT NULL
+              AND deleted_at IS NULL AND voided_at IS NULL AND superseded_by_contract_id IS NULL""",
+        (student_id, student_id, token),
+    ).fetchall():
+        process_revenue_contract_completion(connection, row[0], actor_user_id, row[1])
+    for row in connection.execute(
+        f"""SELECT id FROM cycle_final_acceptances
+            WHERE student_id=? AND application_cycle_id IN ({cycle_scope}) AND acceptance_status='active'""",
+        (student_id, student_id, token),
+    ).fetchall():
+        process_revenue_final_acceptance(connection, row[0], actor_user_id, occurred_at)
+    for row in connection.execute(
+        f"""SELECT visa.id FROM visa_cases visa
+            WHERE visa.student_id=? AND visa.application_cycle_id IN ({cycle_scope})
+              AND visa.archived_at IS NULL AND EXISTS (
+                 SELECT 1 FROM revenue_idempotency_receipts receipt
+                 WHERE receipt.idempotency_key LIKE 'revenue-operational:visa:' || visa.id || ':%'
+              )""",
+        (student_id, student_id, token),
+    ).fetchall():
+        process_revenue_visa_change(connection, row[0], actor_user_id, occurred_at)
+    record_parent_guardian_intake(connection, student_id, token, actor_user_id=actor_user_id, occurred_at=occurred_at)

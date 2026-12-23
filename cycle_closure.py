@@ -5,6 +5,7 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from application_cycle import close_cycle
+from student_category import is_confirmed_local_student
 
 
 CLOSURE_LABELS = {
@@ -86,10 +87,6 @@ def visa_scope_review(connection, cycle_id):
            WHERE application_cycle_id=? ORDER BY id DESC LIMIT 1""", (cycle_id,)
     ).fetchone()
     return tuple(tuple(json.loads(value)) for value in row) if row else None
-
-
-def is_confirmed_local_student(visa_status):
-    return str(visa_status or "").strip() in {"澳洲PR", "澳洲公民"}
 
 
 def local_admission_block_reason(visa_status, cases, review):

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from revenue.access_policy import can_operate_revenue
+from revenue import local_student_fee
+import student_category
 
 from dataclasses import asdict
 
@@ -118,6 +120,9 @@ class RevenueOperationalOrchestrator:
             case = self.repository.require_by_uid(
                 "revenue_commercial_cases", event["commercial_case_uid"]
             )
+            category = student_category.category_for_student(self.connection, cycle.student_id, cycle.id)
+            if category == "review":
+                return {**event, "fee_status": "HELD", "reason": student_category.REVIEW_REASON, "fee_items": []}
             from revenue.historical_receipts import blocks_repricing
             if blocks_repricing(self.connection, cycle.id, "client_service"):
                 return {**event, "fee_status":"HISTORICAL_REVIEW", "reason":"historical_collection_review", "fee_items":[]}
@@ -193,8 +198,21 @@ class RevenueOperationalOrchestrator:
                     "fee_items": [],
                 }
             source_engagement_date = fact.contract_date or cycle.version[:10]
+            gst_cents = 0
             try:
-                if is_transfer and not legacy_transfer:
+                if category == "local":
+                    if not authoritative_contracts or authoritative_contracts[0]["id"] != fact.id:
+                        raise MissingFeeRule("请核对本地生当前有效的双方签妥合同。")
+                    if is_transfer and not legacy_transfer:
+                        from revenue.transfer_pricing import resolve_transfer_base_fee
+                        resolved = resolve_transfer_base_fee(
+                            self.connection, student_id=cycle.student_id, transfer_contract_id=fact.id,
+                            source_engagement_date=source_engagement_date,
+                        )
+                    else:
+                        resolved = local_student_fee.rule(source_engagement_date)
+                    gst_cents = local_student_fee.contract_gst(authoritative_contracts[0])
+                elif is_transfer and not legacy_transfer:
                     from revenue.transfer_pricing import resolve_transfer_base_fee
                     resolved = resolve_transfer_base_fee(
                         self.connection, student_id=cycle.student_id,
@@ -226,9 +244,9 @@ class RevenueOperationalOrchestrator:
             )
             item = {
                 "milestone_code": resolved.milestone_code,
-                "description": "Client service fee",
+                "description": "本地生申请服务费" if category == "local" else "Client service fee",
                 "net_cents": resolved.net_cents,
-                "gst_cents": 0,
+                "gst_cents": gst_cents,
                 **resolved.snapshot(),
                 "contract_id": fact.id,
                 "application_cycle_id": cycle.id,
@@ -256,15 +274,25 @@ class RevenueOperationalOrchestrator:
             }
 
         if is_transfer:
-            return self.repository.command(
-                idempotency_key=f"transfer-contract-fully-executed:{fact.id}",
-                command_type="transfer_contract_fully_executed",
-                aggregate_type="transfer_contract",
-                payload={"contract_id": fact.id, "application_cycle_id": fact.application_cycle_id},
-                actor_user_id=self.actor_user_id,
-                operation=operation,
-            )
-        return operation()
+            # A hold is a temporary state and must not become a replayed fee result.
+            with self.repository.fee_write_transaction():
+                if student_category.category_for_student(
+                    self.connection, fact.student_id, fact.application_cycle_id
+                ) == "review":
+                    return operation()
+                return self._transfer_contract_fee_command(fact, operation)
+        with self.repository.fee_write_transaction():
+            return operation()
+
+    def _transfer_contract_fee_command(self, fact, operation):
+        return self.repository.command(
+            idempotency_key=f"transfer-contract-fully-executed:{fact.id}",
+            command_type="transfer_contract_fully_executed",
+            aggregate_type="transfer_contract",
+            payload={"contract_id": fact.id, "application_cycle_id": fact.application_cycle_id},
+            actor_user_id=self.actor_user_id,
+            operation=operation,
+        )
 
     def visa_case_changed(self, visa_case_id: int):
         self._require_admin()
@@ -282,6 +310,11 @@ class RevenueOperationalOrchestrator:
         case = self.repository.require_by_uid(
             "revenue_commercial_cases", event["commercial_case_uid"]
         )
+        category = student_category.category_for_student(self.connection, cycle.student_id, cycle.id)
+        if category in {"review", "local"}:
+            return {**event, "fee_status": "HELD" if category == "review" else "NOT_APPLICABLE",
+                    "reason": student_category.REVIEW_REASON if category == "review" else "local_student",
+                    "visa_fee_cents": None, "fee_items": []}
         from revenue.historical_receipts import blocks_repricing
         from revenue.visa_fee_policy import visa_subclass
         service_kind = {"500": "student_visa", "590": "guardian_590", "600": "visitor_600"}.get(visa_subclass(dict(visa)))
@@ -446,6 +479,9 @@ class RevenueOperationalOrchestrator:
                 self.actor_user_id, f"revenue-component:acceptance:{fact.id}",
                 final_acceptance_id=fact.id,
             )
+        category_result = self._category_commission_result(fact.student_id, fact.application_cycle_id)
+        if category_result:
+            return {**event, "component": component, **category_result}
         prior = self._existing_school_projection(component)
         if prior:
             return {**event, "component": component, **prior}
@@ -517,6 +553,14 @@ class RevenueOperationalOrchestrator:
             "commission_status": "PROJECTED", "reason": None,
             "commission_line": line,
         }
+
+    def _category_commission_result(self, student_id, cycle_id):
+        category = student_category.category_for_student(self.connection, student_id, cycle_id)
+        if category == "review":
+            return {"commission_status": "HELD", "reason": student_category.REVIEW_REASON}
+        if category == "local":
+            return {"commission_status": "PROJECTED_ZERO", "reason": student_category.LOCAL_COMMISSION_REASON}
+        return None
 
     def _school_projection_is_transfer(self, cycle_id, student_id, component):
         kind = school_commission_round(self.connection, cycle_id, student_id)
@@ -684,6 +728,9 @@ class RevenueOperationalOrchestrator:
             "SELECT * FROM revenue_commercial_cases WHERE id=?",
             (component["commercial_case_id"],),
         ).fetchone()
+        category_result = self._category_commission_result(case["student_id"], case["application_cycle_id"])
+        if category_result:
+            return category_result
         prior = self._existing_school_projection(component)
         if prior:
             return prior
@@ -725,6 +772,9 @@ class RevenueOperationalOrchestrator:
             "SELECT * FROM revenue_commercial_cases WHERE id=?",
             (component["commercial_case_id"],),
         ).fetchone()
+        category_result = self._category_commission_result(case["student_id"], case["application_cycle_id"])
+        if category_result:
+            return category_result
         entity, rule = self._higher_education_entity_and_rule(provider_id)
         if not entity or not rule:
             return {"commission_status": "NEEDS_ATTENTION", "reason": "missing_commission_rule"}
@@ -761,6 +811,9 @@ class RevenueOperationalOrchestrator:
             f"revenue-he-component:{fact.id}",
             higher_education_application_id=fact.id,
         )
+        category_result = self._category_commission_result(case["student_id"], fact.application_cycle_id)
+        if category_result:
+            return {**event, "component": component, **category_result}
         entity, rule = self._higher_education_entity_and_rule(fact.provider_id)
         context = {
             "application_id": fact.id,

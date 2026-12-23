@@ -9,7 +9,7 @@ import mimetypes
 from pathlib import Path
 
 from revenue.rules import CommissionRuleEvaluator
-from revenue.school_commission_ownership import school_commission_claim_block
+from revenue.school_commission_ownership import category_commission_block, school_commission_claim_block
 
 
 DOCUMENT_TYPE_ALIASES = {
@@ -91,13 +91,17 @@ class ClaimEligibilityResolver:
         if not line:
             raise ValueError("revenue_commission_lines record not found")
 
-        if line["component_kind"] == "school" and line["component_source_kind"] == "final_acceptance":
-            block = school_commission_claim_block(self.connection, line["application_cycle_id"], line["student_id"])
-            if block:
-                return ClaimEligibilityDecision(False, {}, ({
-                    "code": "school_commission_round_not_claimable",
-                    "message": block,
-                },), ())
+        claim_block = (
+            school_commission_claim_block
+            if line["component_kind"] == "school" and line["component_source_kind"] == "final_acceptance"
+            else category_commission_block
+        )
+        block = claim_block(self.connection, line["application_cycle_id"], line["student_id"])
+        if block:
+            return ClaimEligibilityDecision(False, {}, ({
+                "code": "school_commission_round_not_claimable",
+                "message": block,
+            },), ())
 
         commencement = self.connection.execute(
             """SELECT * FROM revenue_commencement_facts

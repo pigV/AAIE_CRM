@@ -151,6 +151,9 @@ def confirm_guardian_fee_on_profile_save(connection, student_id, actor_user_id, 
 
 
 def _record_submission(connection, student_id, token, occurred_at, actor_user_id):
+    from student_category import category_for_student
+    if category_for_student(connection, student_id) in {"review", "local"}:
+        return
     intent = _intent(connection, student_id, token)
     if not intent:
         return
@@ -232,6 +235,9 @@ def _complete_deferred(connection, student_id, cycle_id, token, occurred_at):
 
 
 def _ensure_fee(connection, student_id, cycle, intent, occurred_at):
+    from student_category import category_for_student
+    if category_for_student(connection, student_id, cycle) in {"review", "local"}:
+        return
     repo = RevenueRepository(connection, now=lambda: occurred_at)
     key = _fee_key(cycle)
 

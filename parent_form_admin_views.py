@@ -153,3 +153,58 @@ def render_parent_form_access_history(
         f"{timeline}</section>"
         "</div>"
     )
+
+
+def render_parent_link_category_fields(intake_type=None):
+    from student_category import CATEGORY_LABELS
+
+    category_options = "".join(
+        f'<option value="{value}">{label}</option>' for value, label in CATEGORY_LABELS.items()
+    )
+    intake_options = "".join(
+        f'<option value="{value}"{" selected" if value == intake_type else ""}>{label}</option>'
+        for value, label in (
+            ("ordinary_new_application", "普通新申请"),
+            ("new_student_transfer", "新学生转学"),
+            ("new_student_progression", "升学申请"),
+        )
+    )
+    return f"""<div class="parent-link-category-fields">
+        <label>学生类别<select name="student_category" required>
+          <option value="">请选择</option>{category_options}
+        </select></label>
+        <label>申请类型<select name="intake_type" required>
+          <option value="">请选择</option>{intake_options}
+        </select></label>
+    </div>"""
+
+
+def render_student_category_review(record, student_id, csrf, *, can_confirm):
+    from urllib.parse import quote
+
+    from student_category import CATEGORY_LABELS, REVIEW_MESSAGE, effective_category
+
+    category = effective_category(record)
+    if not category:
+        return ""
+    if category != "review":
+        return f'<p>学生类别 <strong>{esc(CATEGORY_LABELS[category])}</strong></p>'
+    selected = CATEGORY_LABELS[record["selected_category"]]
+    reported = record["reported_visa_status"] or "未填写"
+    form = ""
+    if can_confirm:
+        options = "".join(f'<option value="{value}">{label}</option>' for value, label in CATEGORY_LABELS.items())
+        href = f'/students/{quote(str(student_id), safe="")}/student-category'
+        form = f"""<form method="post" action="{esc(href)}">
+          <input type="hidden" name="csrf" value="{esc(csrf)}">
+          <input type="hidden" name="token" value="{esc(record["token"])}">
+          <label>核实后的学生类别<select name="student_category" required>
+            <option value="">请选择</option>{options}
+          </select></label>
+          <button class="secondary" type="submit">确认学生类别</button>
+        </form>"""
+    return f"""<section class="notice" aria-label="核对学生类别">
+        <p>{REVIEW_MESSAGE}</p>
+        <p>顾问生成链接时选择「{esc(selected)}」，家长填写的身份是「{esc(reported)}」。</p>
+        {form}
+    </section>"""

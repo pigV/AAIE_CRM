@@ -36,9 +36,15 @@ def commercials(connection, student_id, contract_id, *, payment_method, discount
             'discount':format(reduction,'.2f'), 'gst':format(gst,'.2f'),
             'final_fee':format(net+gst,'.2f')}
 
-def trusted_binding(authority):
-    return {**{key:authority[key] for key in ('transfer_contract_id','student_id','source_classification','rule_version')},
-            'authority_id':authority['id']}
+def trusted_binding(authority, *, fee_policy=None):
+    from student_category import LOCAL_FEE_POLICY
+
+    binding = {**{key: authority[key] for key in (
+        'transfer_contract_id', 'student_id', 'source_classification', 'rule_version',
+    )}, 'authority_id': authority['id']}
+    if fee_policy == LOCAL_FEE_POLICY:
+        binding['student_category'] = 'local'
+    return binding
 
 def require_signable(connection, contract, snapshot):
     contract = dict(contract)

@@ -39,6 +39,14 @@ class DraftRecord:
     last_saved_at: str
 
 
+def _store_student_category(connection, token, student_category):
+    if student_category is not None:
+        connection.execute(
+            "INSERT INTO parent_form_student_categories(token,selected_category) VALUES(?,?)",
+            (token, student_category),
+        )
+
+
 class ParentFormRepository:
     def __init__(self, database):
         self.database = database
@@ -66,6 +74,7 @@ class ParentFormRepository:
         created_at,
         student_id=None,
         intake_type=None,
+        student_category=None,
     ):
         with self.database.transaction() as conn:
             if self._has_intake_type(conn):
@@ -100,6 +109,7 @@ class ParentFormRepository:
                         created_at,
                     ),
                 )
+            _store_student_category(conn, token, student_category)
             if is_workflow_v2_active(conn):
                 record_application_lifecycle_event(
                     conn,
@@ -136,7 +146,10 @@ class ParentFormRepository:
         created_by,
         stamp,
         intake_type=None,
+        student_category=None,
     ):
+        from student_category import available
+
         with self.database.transaction() as conn:
             old_link = conn.execute(
                 "SELECT * FROM parent_form_tokens WHERE token=?",
@@ -146,6 +159,13 @@ class ParentFormRepository:
                 raise LinkRegenerationConflict("missing")
             if old_link["submitted_at"]:
                 raise LinkRegenerationConflict("submitted")
+            previous_category = conn.execute(
+                "SELECT selected_category FROM parent_form_student_categories WHERE token=?",
+                (old_token,),
+            ).fetchone() if available(conn) else None
+            if previous_category:
+                student_category = previous_category[0]
+                intake_type = old_link["intake_type"]
             if not old_link["invalidated_at"]:
                 cursor = conn.execute(
                     """UPDATE parent_form_tokens
@@ -189,6 +209,7 @@ class ParentFormRepository:
                         stamp,
                     ),
                 )
+            _store_student_category(conn, new_token, student_category)
             if is_workflow_v2_active(conn):
                 conn.execute(
                     """UPDATE application_cycles SET parent_form_token=?, updated_at=?, updated_by_user_id=?
@@ -219,7 +240,15 @@ class ParentFormRepository:
         changed_by,
         changed_at,
     ):
+        from student_category import available
+
         with self.database.transaction() as conn:
+            if available(conn) and conn.execute(
+                """SELECT 1 FROM parent_form_student_categories WHERE token=?
+                   AND coalesce(confirmed_category, selected_category)='local'""",
+                (token,),
+            ).fetchone():
+                raise sqlite3.IntegrityError("Local students use the ordinary intake path")
             conn.execute(
                 """INSERT INTO parent_form_intake_type_change_events(
                      parent_form_token,previous_intake_type,new_intake_type,

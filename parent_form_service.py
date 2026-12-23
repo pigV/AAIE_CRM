@@ -9,6 +9,7 @@ import sqlite3
 from typing import Any, Mapping
 
 from fields import FIELD_MAP
+from student_category import CATEGORY_LABELS
 from parent_form_repository import BindingIdentityConflict, LinkRegenerationConflict
 
 
@@ -47,6 +48,10 @@ class ParentFormIdentityMismatch(ParentFormError):
 
 
 class ParentFormIntakeTypeInvalid(ParentFormError):
+    pass
+
+
+class ParentFormStudentCategoryInvalid(ParentFormError):
     pass
 
 
@@ -117,8 +122,9 @@ class ParentFormService:
         *,
         student_id=None,
         intake_type=None,
+        student_category=None,
     ):
-        intake_type = self._validated_intake_type(intake_type)
+        intake_type = self._link_intake_type(intake_type, student_category)
         now = self.clock()
         expires_at = (now + timedelta(days=PARENT_FORM_LINK_DAYS)).isoformat(
             timespec="seconds"
@@ -131,23 +137,35 @@ class ParentFormService:
             created_by,
             now.isoformat(timespec="seconds"),
         )
-        row = (
-            self.repository.create_link(
-                *args, student_id=student_id, intake_type=intake_type
-            )
-            if student_id is not None
-            else self.repository.create_link(*args, intake_type=intake_type)
-        )
+        options = {"intake_type": intake_type}
+        if student_id is not None:
+            options["student_id"] = student_id
+        if student_category is not None:
+            options["student_category"] = student_category
+        row = self.repository.create_link(*args, **options)
         return self._link_record(row)
 
-    def regenerate_link(self, old_token, created_by, *, intake_type=None):
+    def _link_intake_type(self, intake_type, student_category):
+        if student_category is not None and (
+            not isinstance(student_category, str) or student_category not in CATEGORY_LABELS
+        ):
+            raise ParentFormStudentCategoryInvalid("student category must be selected explicitly")
+        if student_category == "local":
+            # The ordinary filing path creates the initial round and binds the contract.
+            return "ordinary_new_application"
+        return self._validated_intake_type(intake_type)
+
+    def regenerate_link(self, old_token, created_by, *, intake_type=None, student_category=None):
         old_link = self.repository.get_link(old_token)
         if not old_link:
             raise ParentFormNotFound("parent form link not found")
         old_type = old_link["intake_type"] if "intake_type" in old_link.keys() else None
-        selected_type = self._validated_intake_type(
-            intake_type if intake_type is not None else old_type
+        selected_type = self._link_intake_type(
+            intake_type if intake_type is not None else old_type, student_category
         )
+        options = {"intake_type": selected_type}
+        if student_category is not None:
+            options["student_category"] = student_category
         now = self.clock()
         expires_at = (now + timedelta(days=PARENT_FORM_LINK_DAYS)).isoformat(
             timespec="seconds"
@@ -159,7 +177,7 @@ class ParentFormService:
                 expires_at,
                 created_by,
                 now.isoformat(timespec="seconds"),
-                intake_type=selected_type,
+                **options,
             )
         except LinkRegenerationConflict as exc:
             if exc.reason == "missing":

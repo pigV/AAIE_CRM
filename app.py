@@ -295,6 +295,8 @@ from higher_education_admin_views import (
 from parent_form_admin_views import (
     render_parent_form_access_history,
     render_parent_form_access_summary,
+    render_parent_link_category_fields,
+    render_student_category_review,
 )
 from parent_form_service import (
     ParentFormAuthenticationRequired,
@@ -305,10 +307,12 @@ from parent_form_service import (
     ParentFormNotFound,
     ParentFormRevoked,
     ParentFormService,
+    ParentFormStudentCategoryInvalid,
     ParentFormSubmitted,
     parent_form_cookie_name,
     parent_form_cookie_value,
 )
+import student_category
 from security import expiry_iso, is_expired, new_token, now_iso, password_hash, password_verify, safe_compare
 from safe_production import (
     CLASS_TWO_TASKS,
@@ -4261,6 +4265,7 @@ def submit_parent_reapplication(data, token_row, draft_revision):
             "UPDATE parent_form_tokens SET submitted_at=? WHERE token=?",
             (stamp, token),
         )
+        student_category.record_parent_submission(conn, token, data.get("visa_status"))
         ParentFormRepository(db).delete_draft(conn, token)
         from business_changes.student_records import publish_student_submission
         publish_student_submission(conn, student_id=student_id, parent_form_token=token,
@@ -4394,6 +4399,7 @@ def create_student_from_form(data, token_row=None, consultant_id=None, source_to
             )
             if cursor.rowcount != 1:
                 raise ParentFormSubmitted("parent form has already been submitted or revoked")
+            student_category.record_parent_submission(conn, token_row["token"], data.get("visa_status"))
             ParentFormRepository(db).delete_draft(conn, token_row["token"])
         if is_workflow_v2_active(conn):
             record_application_lifecycle_event(
@@ -28307,6 +28313,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/file-manager/download$", self.file_manager_download),
                 (r"^/file-manager/mark$", self.file_manager_mark),
                 (r"^/file-manager/markers/(\d+)/(cancel|processed)$", self.file_manager_marker_status),
+                (r"^/students/([^/]+)/student-category$", self.student_category_confirm),
                 (r"^/parent-links$", self.parent_links),
                 (r"^/parent-links/([^/]+)/access-history$", self.parent_link_access_history),
                 (r"^/parent-links/([^/]+)/revoke$", self.parent_link_revoke),
@@ -62588,12 +62595,18 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             "unavailable": "暂不可用",
             "error": "需要检查",
         }.get(str(student["nas_status"] or "").strip().lower(), "待确认")
+        with db.read_snapshot() as connection:
+            category_record = student_category.student_category_record(connection, student_id)
+        category_html = render_student_category_review(
+            category_record, student_id, self.csrf,
+            can_confirm=can_edit_student_profile(self.user),
+        )
         summary_html = f"""
         <section class="student-summary-card panel">
           <div class="student-summary-main">
             <a class="back-link" href="/students">← 学生列表</a>
             <div class="student-title"><div class="avatar">{esc(student["passport_first_name"][:1])}</div><div><h2>{esc(student["passport_first_name"])} {esc(student["passport_last_name"])} {student_type_badge_html(student)} <span data-student-transfer-name>{transfer_name_badge}</span></h2><p>{esc(student_id)} · {status_text_html}</p></div></div>
-            <div class="alerts">{alert_html}</div><div class="student-actions" id="workflow-progress">{school_plan_button}{primary_action_grid}{edit_profile_button}{withdrawal_button}{business_operations}{delete_student_button}</div>
+            <div class="alerts">{alert_html}</div>{category_html}<div class="student-actions" id="workflow-progress">{school_plan_button}{primary_action_grid}{edit_profile_button}{withdrawal_button}{business_operations}{delete_student_button}</div>
           </div>
           <div class="student-summary-facts">
             {transfer_summary_fact_html}
@@ -80901,7 +80914,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     student_hint=self.form.get("student_hint", ""),
                     created_by=self.user["id"],
                     intake_type=self.form.get("intake_type"),
+                    student_category=self.form.get("student_category", ""),
                 )
+            except ParentFormStudentCategoryInvalid:
+                return self.flash_redirect("/parent-links", "请选择学生类别后再生成家长链接。", "error")
             except ParentFormIntakeTypeInvalid:
                 return self.flash_redirect(
                     "/parent-links", "请选择申请类型后再生成家长链接。", "error"
@@ -80932,12 +80948,28 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         access_summaries = repository.access_event_summaries(
             [item["token"] for item in links]
         )
+        categories = {}
+        if links and db.one("SELECT 1 FROM sqlite_master WHERE name='parent_form_student_categories' AND type='table'"):
+            placeholders = ",".join("?" for _ in links)
+            categories = {row["token"]: row for row in db.all(
+                f"SELECT * FROM parent_form_student_categories WHERE token IN ({placeholders})",
+                tuple(item["token"] for item in links),
+            )}
         rows = []
         mobile_items = []
         for item in links:
             item_intake_type = (
                 item["intake_type"] if "intake_type" in item.keys() else None
             )
+            category_record = categories.get(item["token"])
+            category = student_category.effective_category(category_record) if item["submitted_at"] else (
+                category_record["selected_category"] if category_record else None
+            )
+            category_badge = ""
+            if category == "review":
+                category_badge = '<span class="status warn">学生类别待核对</span>'
+            elif category:
+                category_badge = f'<span class="status neutral">{esc(student_category.CATEGORY_LABELS[category])}</span>'
             status = parent_token_status(item)
             if status_filter and status != status_filter:
                 continue
@@ -80957,17 +80989,17 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 draft_cell = '<span class="status">尚未填写</span>'
             actions = f'<button class="copy-button" type="button" data-copy="{esc(url)}">复制链接</button>'
             if status in ("Pending", "Expired", "Revoked"):
+                regenerate_attributes = "" if category_record else " data-parent-link-category-form"
                 regenerate_type_control = (
-                    '<label>申请类型<select name="intake_type" required>'
-                    '<option value="">请选择</option>'
-                    '<option value="ordinary_new_application">普通新申请</option>'
-                    '<option value="new_student_transfer">新学生转学</option><option value="new_student_progression">升学申请</option>'
-                    '</select></label>'
-                    if item_intake_type is None
-                    else f'<input type="hidden" name="intake_type" value="{esc(item_intake_type)}">'
+                    f'<input type="hidden" name="intake_type" value="{esc(item_intake_type or "")}">'
+                    if category_record else render_parent_link_category_fields(intake_type=item_intake_type)
                 )
-                actions += f'<form method="post" action="/parent-links/{esc(item["token"])}/regenerate"><input type="hidden" name="csrf" value="{esc(self.csrf)}">{regenerate_type_control}<button class="secondary">重新生成</button></form>'
-            if item_intake_type is not None:
+                actions += (
+                    f'<form method="post" action="/parent-links/{esc(item["token"])}/regenerate"{regenerate_attributes}>'
+                    f'<input type="hidden" name="csrf" value="{esc(self.csrf)}">{regenerate_type_control}'
+                    '<button class="secondary">重新生成</button></form>'
+                )
+            if item_intake_type is not None and category not in {"local", "review"}:
                 correction_options = "".join(
                     f'<option value="{esc(value)}" {"selected" if item_intake_type == value else ""}>{esc(label)}</option>'
                     for value, label in (
@@ -80990,7 +81022,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 "expires_at": item["expires_at"][:10],
                 "status": status,
                 "wechat_html": wechat_cell,
-                "draft_html": draft_cell,
+                "draft_html": draft_cell + category_badge,
                 "consultant_name": item["consultant_name"],
                 "created_at": item["created_at"][:16].replace("T", " "),
                 "student_html": student_cell,
@@ -80999,7 +81031,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             rows.append(
                 f'<tr><td><code>{esc(item["token"])}</code><small>{esc(item["student_hint"] or "未命名")}</small></td>'
                 f'<td>{esc(item["expires_at"][:10])}</td><td><span class="status link-status-{status.lower()} {parent_token_status_class(status)}">{esc(status)}</span></td>'
-                f'<td>{wechat_cell}</td><td>{draft_cell}</td><td>{esc(item["consultant_name"])}</td><td>{esc(item["created_at"][:16].replace("T"," "))}</td><td>{student_cell}</td>'
+                f'<td>{wechat_cell}</td><td>{draft_cell}{category_badge}</td><td>{esc(item["consultant_name"])}</td><td>{esc(item["created_at"][:16].replace("T"," "))}</td><td>{student_cell}</td>'
                 f'<td class="row-actions">{actions}</td></tr>'
             )
         status_tabs = "".join(
@@ -81035,11 +81067,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         {parent_link_auto_copy_notice}
         <section class="panel parent-link-create-panel">
           <div class="panel-head"><div><h2>生成一次性链接</h2><p>填写学生提示和负责顾问后生成家长表单链接；有效期固定 7 天。</p></div><span class="status info">Parent Form</span></div>
-          <form method="post" action="/parent-links" class="parent-link-create-form">
+          <form method="post" action="/parent-links" class="parent-link-create-form" data-parent-link-category-form>
             <input type="hidden" name="csrf" value="{esc(self.csrf)}">
             <label>学生姓名提示<input name="student_hint" placeholder="例如 Jesse Zhang"></label>
             <label>负责顾问<select name="consultant_id">{options}</select></label>
-            <label>申请类型<select name="intake_type" required><option value="">请选择</option><option value="ordinary_new_application">普通新申请</option><option value="new_student_transfer">新学生转学</option><option value="new_student_progression">升学申请</option></select></label>
+            {render_parent_link_category_fields()}
             <label>有效期<input value="固定 7 天" readonly aria-readonly="true"></label>
             <button class="primary">生成链接</button>
           </form>
@@ -81048,6 +81080,30 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         <section class="panel parent-links-recent-panel"><div class="panel-head"><div><h2>最近链接</h2><p>提交后自动失效；工作台只统计“待提交且未过期”的链接。</p></div></div><div class="link-status-tabs">{status_tabs}</div>{recent_links_content}</section></div>"""
         message, kind = self.message()
         self.send_html(page("家长表单链接", body, self.user, self.csrf, "links", nas.status(), message, kind))
+
+    def student_category_confirm(self, method, student_id):
+        if method != "POST" or not self.require("students.view"):
+            return
+        if not can_edit_student_profile(self.user):
+            return self.error_page("你没有核对学生类别的权限。", HTTPStatus.FORBIDDEN)
+        if not self.student_detail_row(student_id):
+            return self.error_page("学生不存在", HTTPStatus.NOT_FOUND)
+        from revenue.operational_integration import resume_student_category_revenue
+
+        category = self.form.get("student_category")
+        token = self.form.get("token")
+        stamp = now_iso()
+        href = f"/students/{quote(str(student_id))}"
+        try:
+            with db.transaction() as connection:
+                changed = student_category.confirm_category(
+                    connection, student_id, token, category, self.user["id"], stamp,
+                )
+                if changed:
+                    resume_student_category_revenue(connection, student_id, token, self.user["id"], stamp)
+        except ValueError as error:
+            return self.flash_redirect(href, str(error), "error")
+        return self.flash_redirect(href, "学生类别已确认。")
 
     def parent_link_access_history(self, method, token):
         if method != "GET":
@@ -81104,11 +81160,16 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 token,
                 self.user["id"],
                 intake_type=self.form.get("intake_type"),
+                student_category=self.form.get("student_category") if db.one(
+                    "SELECT 1 FROM sqlite_master WHERE name='parent_form_student_categories' AND type='table'"
+                ) and db.one(
+                    "SELECT 1 FROM parent_form_student_categories WHERE token=?", (token,)
+                ) else self.form.get("student_category", ""),
             )
+        except ParentFormStudentCategoryInvalid:
+            return self.flash_redirect("/parent-links", "请选择学生类别后再重新生成。", "error")
         except ParentFormIntakeTypeInvalid:
-            return self.flash_redirect(
-                "/parent-links", "历史链接必须明确选择申请类型后才能重新生成。", "error"
-            )
+            return self.flash_redirect("/parent-links", "请选择申请类型后再重新生成。", "error")
         except ParentFormSubmitted:
             return self.flash_redirect("/parent-links", "已提交的链接不能重新生成", "error")
         new_form_token = regenerated.token
@@ -86868,7 +86929,9 @@ sqlite3 database/aaie_crm.db 'PRAGMA quick_check;'"""
                 package,
                 contract_uid,
                 trusted_transfer_source=(
-                    transfer_contract_authority.trusted_binding(authority)
+                    transfer_contract_authority.trusted_binding(
+                        authority, fee_policy=commercial["fee_rule"]["policy_code"],
+                    )
                 ),
             )
             frozen_base = str(

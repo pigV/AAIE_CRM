@@ -2,6 +2,8 @@
 
 import json
 
+from student_category import category_for_student, LOCAL_COMMISSION_MESSAGE, REVIEW_MESSAGE as CATEGORY_REVIEW_MESSAGE
+
 REVIEW_REQUIRED = "school_commission_round_review_required"
 REVIEW_MESSAGE = "申请轮次的业务归属不明确或存在冲突，请人工核对后再处理新增学校佣金。"
 INTAKE_BUSINESS_TYPES = {
@@ -72,7 +74,19 @@ def school_commission_round(connection, cycle_id, student_id):
     return manual_intent
 
 
+def category_commission_block(connection, cycle_id, student_id):
+    category = category_for_student(connection, student_id, cycle_id)
+    if category == "review":
+        return CATEGORY_REVIEW_MESSAGE
+    if category == "local":
+        return LOCAL_COMMISSION_MESSAGE
+    return ""
+
+
 def school_commission_claim_block(connection, cycle_id, student_id):
+    category_block = category_commission_block(connection, cycle_id, student_id)
+    if category_block:
+        return category_block
     kind = school_commission_round(connection, cycle_id, student_id)
     if kind == "transfer":
         return TRANSFER_MESSAGE

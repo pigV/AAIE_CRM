@@ -394,9 +394,17 @@ def _transfer_fee_provenance(source, student_id):
         or result["source_classification"] not in fees
     ):
         raise PublishedTemplateIntegrityError("Transfer来源缺失或冲突；暂停收费。")
+    from student_category import LOCAL_FEE_CENTS, LOCAL_FEE_POLICY
+
+    local_student = source.get("student_category") == "local"
+    if local_student:
+        result["student_category"] = "local"
     result.update(
-        fee_rule_version=TRANSFER_FEE_RULE_VERSION,
-        standard_service_fee_ex_gst=fees[result["source_classification"]],
+        fee_rule_version=LOCAL_FEE_POLICY if local_student else TRANSFER_FEE_RULE_VERSION,
+        standard_service_fee_ex_gst=(
+            _money_text(Decimal(LOCAL_FEE_CENTS) / 100) if local_student
+            else fees[result["source_classification"]]
+        ),
     )
     return result
 

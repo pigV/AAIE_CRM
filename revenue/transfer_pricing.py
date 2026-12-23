@@ -20,6 +20,10 @@ def resolve_transfer_base_fee(
     expected = {'aaie_existing': 120000, 'new_transfer': 240000}
     if classification not in expected:
         raise SourceAuthorityError('Transfer classification is unresolved; HOLD')
+    from student_category import category_for_student
+    if category_for_student(connection, student_id, source.get("application_cycle_id")) == "local":
+        from revenue.local_student_fee import rule
+        return rule(source_engagement_date)
     facts = ClientFeeRuleFacts(
         service_kind='base', education_stream='school_education',
         cycle_type='transfer', existing_aaie_k12=classification == 'aaie_existing',
@@ -70,8 +74,14 @@ def validate_transfer_fee_items(connection, case, items, source_rule_uid):
             raise SourceAuthorityError('Transfer fee contract does not match source; HOLD')
         rule = resolve_transfer_base_fee(connection,student_id=case['student_id'],
             transfer_contract_id=authority['transfer_contract_id'],source_engagement_date=date)
+    gst_cents = 0
+    from student_category import LOCAL_FEE_POLICY
+    if rule.policy_code == LOCAL_FEE_POLICY:
+        from revenue.local_student_fee import contract_gst
+        row = connection.execute("SELECT * FROM contracts WHERE id=?", (contract.id,)).fetchone()
+        gst_cents = contract_gst(row)
     if (rule.net_cents is None or item.get('net_cents') != rule.net_cents
-            or item.get('gst_cents') != 0 or source_rule_uid != rule.rule_uid
+            or item.get('gst_cents') != gst_cents or source_rule_uid != rule.rule_uid
             or item.get('milestone_code') != rule.milestone_code):
         raise SourceAuthorityError('Transfer fee amount or rule conflicts with authoritative source pricing; HOLD')
 

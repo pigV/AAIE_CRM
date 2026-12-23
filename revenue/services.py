@@ -556,6 +556,9 @@ class RevenueService:
         def operation():
             case = self.repository.require_by_uid("revenue_commercial_cases", commercial_case_uid)
             account = self.repository.require_by_uid("revenue_billing_accounts", billing_account_uid)
+            from student_category import category_for_student, REVIEW_MESSAGE
+            if category_for_student(self.connection, case["student_id"], case["application_cycle_id"]) == "review":
+                raise ValueError(REVIEW_MESSAGE)
             from revenue.historical_receipts import blocks_repricing, fee_kind
             if any(blocks_repricing(self.connection, case["application_cycle_id"],
                                     fee_kind(item.get("milestone_code")), item.get("visa_case_id"))
@@ -1677,6 +1680,10 @@ class RevenueService:
             component = self.repository.require_by_uid("revenue_enrolment_components", component_uid)
             entity = self.repository.require_by_uid("revenue_entities", revenue_entity_uid)
             rule = self.repository.require_by_uid("revenue_commission_rule_versions", commission_rule_uid)
+            from revenue.school_commission_ownership import category_commission_block
+            block = category_commission_block(self.connection, case["application_cycle_id"], case["student_id"])
+            if block:
+                raise ValueError(block)
             if rule["status"] != "active":
                 raise ValueError("commission rule is not active")
             snapshot = self.connection.execute(

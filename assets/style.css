@@ -7921,7 +7921,7 @@ input[type="file"] {
 
 .parent-link-create-form {
   display: grid;
-  grid-template-columns: minmax(220px, 1.2fr) minmax(180px, .8fr) minmax(120px, .45fr) auto;
+  grid-template-columns: minmax(160px, 1.2fr) minmax(140px, .9fr) minmax(144px, .8fr) minmax(96px, .45fr) max-content;
   gap: 12px;
   align-items: end;
 }
@@ -12344,4 +12344,16 @@ body.backup-running .backup-control-card.is-backup-running .backup-control-panel
 @media (max-width: 520px) {
   .material-upload-row { gap: 6px; padding: 8px; }
   .material-upload-row > input[type="file"]::file-selector-button { margin-right: 4px; padding: 0 4px; }
+}
+
+.parent-link-category-fields {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.parent-link-category-fields select:disabled {
+  color: var(--muted);
+  background: var(--surface-2, #eef1f4);
+  cursor: not-allowed;
 }
