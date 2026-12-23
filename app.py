@@ -4871,6 +4871,12 @@ def can_manage_application_withdrawal(user, student):
     )
 
 
+def can_manually_close_application(user, student):
+    if user and user.get("role_name") == "Consultant":
+        return allowed(user, "students.view") and can_access_module(user, "students")
+    return can_manage_application_withdrawal(user, student)
+
+
 def can_delete_student_record(user):
     return bool(user and user.get("role_name") in {"Admin", "Manager"} and can_access_module(user, "students"))
 
@@ -56116,8 +56122,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if method not in {"GET", "POST"}:
             return self.error_page("不支持此请求方式。", HTTPStatus.METHOD_NOT_ALLOWED)
         cycle_id = int(cycle_id)
+        action = form_text_value(self.form, "action") if method == "POST" else "close"
+        can_operate = can_manually_close_application if action == "close" else can_manage_application_withdrawal
         student = db.one("SELECT * FROM students WHERE student_id=? AND deleted_at IS NULL", (student_id,))
-        if student is None or not can_manage_application_withdrawal(self.user, student):
+        if student is None or not can_operate(self.user, student):
             return self.error_page("没有操作本轮申请的权限。", HTTPStatus.FORBIDDEN)
         if not available(db):
             return self.error_page("统一结案尚未启用。", HTTPStatus.CONFLICT)
@@ -56125,7 +56133,6 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         dialog_href = f"{student_href}&show_closure=1"
         if method == "POST":
             try:
-                action = form_text_value(self.form, "action")
                 reason = form_text_value(self.form, "reason").strip()
                 if len(reason) > 1000:
                     raise ValueError("结案备注最多 1000 字。")
@@ -56137,7 +56144,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     current_student = connection.execute(
                         "SELECT * FROM students WHERE student_id=? AND deleted_at IS NULL", (student_id,)
                     ).fetchone()
-                    if current_student is None or not can_manage_application_withdrawal(actor, current_student):
+                    if current_student is None or not can_operate(actor, current_student):
                         raise PermissionError("本轮操作权限已变化。")
                     if action in {"visa_scope", "transfer_letter"}:
                         active_cycle_for_closure(connection, cycle_id, student_id)
@@ -56250,10 +56257,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
 
         persist_verified_file(destination, upload.data, save)
 
-    def closed_application_materials_html(self, connection, student_id, cycle, href, *, token):
+    def closed_application_materials_html(self, connection, student_id, cycle, href, *, token, can_manage_related):
         from cycle_closure import CLOSURE_LABELS, CLOSURE_SUPPLEMENT_TYPES
 
-        can_view_materials = can_review_module_action(self.user, "COE + OSHC", "view")
+        can_view_materials = can_manage_related and can_review_module_action(self.user, "COE + OSHC", "view")
         files = connection.execute(
             """SELECT DISTINCT d.id,d.original_name,d.document_type
                  FROM coe_oshc e JOIN student_documents d
@@ -56279,7 +56286,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             for doc_id, name, kind in files
         )
         upload = ""
-        if can_review_module_action(self.user, "COE + OSHC", "upload"):
+        if can_manage_related and can_review_module_action(self.user, "COE + OSHC", "upload"):
             options = "".join(
                 f'<option value="{esc(kind)}">{esc(label)}</option>'
                 for kind, label in CLOSURE_SUPPLEMENT_TYPES.items()
@@ -56310,6 +56317,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
 
         student_id = str(student["student_id"])
         student_href = f"/students/{quote(student_id)}"
+        can_manage_related = can_manage_application_withdrawal(self.user, student)
         type_labels = {"initial": "首次申请", "transfer": "转学", "progression": "升学"}
         opened = (getattr(self, "query", {}).get("show_closure") or [""])[0] == "1"
         open_attribute = ' data-open-closure-on-load' if opened else ""
@@ -56378,7 +56386,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 closed = closed_closure_round(connection, cycle_id, student_id)
                 if closed:
                     materials = self.closed_application_materials_html(
-                        connection, student_id, closed, href, token=token,
+                        connection, student_id, closed, href, token=token, can_manage_related=can_manage_related,
                     )
                     form = staff_form if not closed["result"] else ""
                     return (
@@ -56399,9 +56407,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     ).fetchone()
                     final_school = accepted_school[0] if accepted_school else ""
                 cases = [case for case in visa_scope_cases(connection, cycle_id, student_id)
-                         if not case["archived_at"]]
-                review = visa_scope_review(connection, cycle_id)
-                transfer_letter = reviewed_transfer_letter(connection, cycle_id) if business_type == "transfer" else None
+                         if not case["archived_at"]] if can_manage_related else []
+                review = visa_scope_review(connection, cycle_id) if cases else None
+                can_review_transfer = can_manage_related and business_type == "transfer"
+                transfer_letter = reviewed_transfer_letter(connection, cycle_id) if can_review_transfer else None
                 documents = connection.execute(
                     """SELECT document.id,document.original_name FROM student_documents document
                          JOIN coe_oshc record ON record.student_id=document.student_id AND record.file_path=document.file_path
@@ -56409,7 +56418,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                           AND document.document_type='ConfirmationOfTransfer' AND document.is_active=1
                           AND document.document_status='active' AND document.voided_at IS NULL""",
                     (cycle_id, student_id),
-                ).fetchall() if business_type == "transfer" else ()
+                ).fetchall() if can_review_transfer else ()
                 schools = connection.execute(
                     """SELECT id,school_name FROM schools WHERE lower(sector_key)='public'
                        AND coalesce(deleted_at,'')='' ORDER BY school_name"""
@@ -62262,14 +62271,14 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         closure_cycle_id = None
         other_closure_cycles = ()
         closed_closure_cycles = ()
-        closure_unavailable_reason = "当前账号没有结案权限。请联系负责顾问、经理或管理员。"
+        closure_unavailable_reason = "当前账号没有结案权限。请联系顾问、经理或管理员。"
         withdrawal_projection = (workflow_projection_map or {}).get(str(student_id))
         if (withdrawal_projection and withdrawal_projection.stage_key == "07_school_response"
                 and withdrawal_projection.diagnostic):
             current_status_text = withdrawal_projection.diagnostic
         can_manage_withdrawal = can_manage_application_withdrawal(self.user, student)
         from cycle_closure import CLOSURE_LABELS, available as cycle_closure_available
-        if can_manage_withdrawal:
+        if can_manually_close_application(self.user, student):
             if cycle_closure_available(db):
                 eligible_cycles = tuple(row["id"] for row in db.all(
                     """SELECT id FROM application_cycles WHERE student_id=? AND status='active'
@@ -62305,7 +62314,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             else:
                 closure_unavailable_reason = "统一结案尚未启用。"
                 if (
-                    withdrawal_projection is not None and withdrawal_projection.state == "active"
+                    can_manage_withdrawal and withdrawal_projection is not None and withdrawal_projection.state == "active"
                     and withdrawal_projection.cycle_type in {"initial", "progression", "transfer"}
                     and withdrawal_projection.cycle_id is not None
                 ):
