@@ -4873,7 +4873,7 @@ def can_manage_application_withdrawal(user, student):
 
 
 def can_manually_close_application(user, student):
-    if user and user.get("role_name") == "Consultant":
+    if user and user.get("role_name") in {"Consultant", "Consultant + Student Cases"}:
         return allowed(user, "students.view") and can_access_module(user, "students")
     return can_manage_application_withdrawal(user, student)
 
