@@ -61997,6 +61997,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           </details>"""
 
     def student_detail(self, method, student_id, *, fragment_only=False):
+        from business_changes.snapshots import read_scope
+
         if not self.require("students.view"):
             return
         route_start = time.perf_counter()
@@ -62404,7 +62406,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             )
             from student_lifecycle.transfer_state import load_student_transfer_state_map
 
-            with db.read_snapshot() as connection:
+            with read_scope(db) as connection:
                 transfer_intake = load_student_transfer_state_map(connection, (str(student_id),)).get(str(student_id))
                 if transfer_intake and transfer_intake.contract_id:
                     try:
@@ -62595,7 +62597,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             "unavailable": "暂不可用",
             "error": "需要检查",
         }.get(str(student["nas_status"] or "").strip().lower(), "待确认")
-        with db.read_snapshot() as connection:
+        with read_scope(db) as connection:
             category_record = student_category.student_category_record(connection, student_id)
         category_html = render_student_category_review(
             category_record, student_id, self.csrf,
