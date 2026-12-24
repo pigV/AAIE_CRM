@@ -8085,7 +8085,7 @@
   min-width: 0;
 }
 
-.ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="contracts"] input,
+.ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="contracts"] input:not(.material-upload-row > input),
 .ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="contracts"] select,
 .ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="contracts"] textarea {
   background: rgba(255, 255, 255, .94);
@@ -8169,7 +8169,7 @@
   padding-top: 14px;
 }
 
-.ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="contracts"] button,
+.ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="contracts"] button:not(.material-upload-row > button),
 .ui-premium-v2 .main:has(.student-summary-card):has(.tabs[data-tabs]) .tab-panel[data-panel="contracts"] .button-link {
   border-radius: 12px;
   font-weight: 850;

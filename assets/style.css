@@ -12274,7 +12274,8 @@ body.backup-running .backup-control-card.is-backup-running .backup-control-panel
 }
 .material-upload-form:last-child { margin-bottom: 0; }
 .material-upload-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) 108px;
   align-items: center;
   box-sizing: border-box;
   width: 100%;
@@ -12286,7 +12287,6 @@ body.backup-running .backup-control-card.is-backup-running .backup-control-panel
   background: var(--card-subtle);
 }
 .material-upload-row > .icon {
-  flex: 0 0 18px;
   width: 18px;
   height: 18px;
   color: var(--muted);
@@ -12297,9 +12297,9 @@ body.backup-running .backup-control-card.is-backup-running .backup-control-panel
 }
 .material-upload-row > input[type="file"] {
   box-sizing: border-box;
-  flex: 1 1 0;
-  width: 0;
+  width: 100%;
   min-width: 0;
+  max-width: none;
   height: 40px;
   min-height: 40px;
   padding: 3px;
@@ -12324,11 +12324,12 @@ body.backup-running .backup-control-card.is-backup-running .backup-control-panel
   cursor: pointer;
 }
 .material-upload-row > button.primary {
-  flex: 0 0 108px;
-  width: 108px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
   height: 40px;
   min-height: 40px;
-  margin-left: auto;
+  margin: 0;
   padding: 0 8px;
   border-radius: 8px;
   font-size: 14px;
@@ -12337,7 +12338,8 @@ body.backup-running .backup-control-card.is-backup-running .backup-control-panel
 .material-upload-row > :is(input, button):focus-visible { outline-offset: 2px; }
 .material-upload-with-dialog { margin: 12px 0; }
 .material-upload-with-dialog + .dialog-actions { padding-top: 0; }
-.payments-panel td:has(> form[action$="/append-proof"]) { min-width: 260px; }
+.payments-panel td:has(> form[action$="/append-proof"]),
+.contract-history-table td:has(.material-upload-row) { min-width: 260px; }
 .material-cycle-group { display: grid; min-width: 0; gap: 14px; margin-top: 14px; }
 .material-cycle-group > h3, .material-cycle-group > h4 { margin: 0; }
 

@@ -19,6 +19,7 @@ import record_picker_and_uploader
 import student_case_permissions
 import student_capabilities
 import transfer_case_views
+from ui import material_upload_row
 from contract_domain import LOCAL_STUDENT_APPLICATION_CONTRACT
 from student_lifecycle.contract_selector import (
     ContractSelectorSchemaUnavailable,
@@ -415,8 +416,7 @@ def _document_dialog(
         <input type="hidden" name="csrf" value="{_e(csrf)}">
         {_upload_fields(case_id, role, application_id, return_section=return_section)}
         {upload_hidden}
-        <label><span>上传新{_e(label)}</span><input type="file" name="{_e(file_field)}" required></label>
-        <button class="secondary" type="submit">上传到 Application 并核对</button>
+        {material_upload_row(f'<input type="file" name="{_e(file_field)}" aria-label="选择新{_e(label)}" required>', '上传并核对')}
       </form>'''
     return dialog_id, _dialog(
         dialog_id,
@@ -707,7 +707,7 @@ def render_progression_case_detail(
           <form method="post" enctype="multipart/form-data" action="/students/{_e(student_id)}/applications/upload" class="compact-form">
             <input type="hidden" name="csrf" value="{_e(csrf)}">
             {_upload_fields(case_id, "latest_transcript")}
-            <label>上传最新成绩单<input type="file" name="files" required></label><button class="primary">上传到 CRM 并核对</button>
+            {material_upload_row('<input type="file" name="files" aria-label="选择最新成绩单" required>', '上传并核对')}
           </form>
           <form method="post" action="/students/{_e(student_id)}/progression-cases/{case_id}/documents" class="compact-form"><input type="hidden" name="csrf" value="{_e(csrf)}"><input type="hidden" name="document_role" value="latest_transcript"><label>选择已有成绩单<select name="student_document_id" required>{existing_options}</select></label><button>关联并确认</button></form>
         </div>'''
@@ -748,7 +748,7 @@ def render_progression_case_detail(
                 "沿用现有签证时，请在 Student Profile 进度板选择 Existing，"
                 "填写原因及历史 Visa 记录 ID。"
             )
-            dialog_content = f'''<div class="progression-upload-grid progression-dialog-grid"><form method="post" enctype="multipart/form-data" action="/students/{_e(student_id)}/{action}" class="compact-form"><input type="hidden" name="csrf" value="{_e(csrf)}">{context_fields}{extra}<label>上传新{_e(label)}<input type="file" name="{file_field}" required></label><button>上传并核对</button></form><div class="notice info"><strong>Existing 与 N/A 分开管理</strong><p>{_e(existing_hint)}</p><a class="secondary button-link compact" href="/students/{_e(student_id)}#workflow-progress">前往 Lifecycle 进度板</a></div></div>'''
+            dialog_content = f'''<div class="progression-upload-grid progression-dialog-grid"><form method="post" enctype="multipart/form-data" action="/students/{_e(student_id)}/{action}" class="compact-form"><input type="hidden" name="csrf" value="{_e(csrf)}">{context_fields}{extra}{material_upload_row(f'<input type="file" name="{file_field}" aria-label="选择新{_e(label)}" required>', '上传并核对')}</form><div class="notice info"><strong>Existing 与 N/A 分开管理</strong><p>{_e(existing_hint)}</p><a class="secondary button-link compact" href="/students/{_e(student_id)}#workflow-progress">前往 Lifecycle 进度板</a></div></div>'''
             upload = (
                 f'<button type="button" class="secondary compact" '
                 f'data-dialog-open="{dialog_id}">管理 {_e(label)}</button>'

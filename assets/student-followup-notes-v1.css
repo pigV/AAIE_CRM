@@ -15,9 +15,15 @@
   background: color-mix(in srgb, var(--card) 92%, var(--primary) 8%);
 }
 
+[data-student-followup-notes] .student-followup-content {
+  display: grid;
+  min-width: 0;
+}
+
 [data-student-followup-notes] .student-followup-content textarea {
+  box-sizing: border-box;
   width: 100%;
-  min-height: 126px;
+  min-height: 189px;
   resize: vertical;
 }
 
@@ -28,7 +34,12 @@
   align-items: end;
 }
 
-[data-student-followup-notes] .student-followup-schedule :is(input, select) {
+[data-student-followup-notes] .student-followup-schedule > label {
+  min-width: 0;
+}
+
+[data-student-followup-notes] .student-followup-schedule :is(input, select, button) {
+  box-sizing: border-box;
   width: 100%;
   min-width: 0;
 }

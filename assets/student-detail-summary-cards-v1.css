@@ -119,7 +119,7 @@
 }
 
 [data-student-detail-followup-card] .student-detail-quick-add textarea {
-  min-height: 58px;
+  min-height: 88px;
   resize: vertical;
 }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import record_picker_and_uploader
+from ui import material_upload_row
 from contextlib import nullcontext
 
 from html import escape
@@ -1448,8 +1449,8 @@ def _application_section(
                 )
                 + '<input type="hidden" name="document_type" value="Offer">'
                 f'<input type="hidden" name="school_name" value="{_esc(application.school_name_snapshot)}">'
-                '<label><span>上传新Offer</span><input type="file" name="file" required></label>'
-                '<button class="secondary" type="submit">进入上传审核</button></form>'
+                + material_upload_row('<input type="file" name="file" aria-label="选择新 Offer" required>', '上传并识别')
+                + "</form>"
             )
             dialogs.append(
                 _dialog(offer_dialog_id, f"{application.school_name_snapshot} · Offer", offer_form)
@@ -1473,8 +1474,8 @@ def _application_section(
                 )
                 + '<input type="hidden" name="document_kind" value="COE">'
                 f'<input type="hidden" name="coe_provider" value="{_esc(application.school_name_snapshot)}">'
-                '<label><span>上传新COE</span><input type="file" name="file" required></label>'
-                '<button class="secondary" type="submit">进入上传审核</button></form>'
+                + material_upload_row('<input type="file" name="file" aria-label="选择新 CoE" required>', '上传并审核')
+                + "</form>"
             )
             dialogs.append(
                 _dialog(coe_dialog_id, f"{application.school_name_snapshot} · COE", coe_form)
@@ -2128,8 +2129,8 @@ def _admission_section(
             )
             + '<input type="hidden" name="document_type" value="Offer">'
             f'<input type="hidden" name="school_name" value="{_esc(application.school_name_snapshot)}">'
-            '<label><span>上传新Offer</span><input type="file" name="file" required></label>'
-            '<button class="secondary" type="submit">上传新文件</button></form>'
+            + material_upload_row('<input type="file" name="file" aria-label="选择新 Offer" required>', '上传并识别')
+            + "</form>"
         )
         dialogs.append(_dialog("transfer-offer-select", "选择或更换Offer", offer_form))
         requirement_form = (
@@ -2191,8 +2192,8 @@ def _admission_section(
                 )
                 + '<input type="hidden" name="document_kind" value="COE">'
                 f'<input type="hidden" name="coe_provider" value="{_esc(application.school_name_snapshot)}">'
-                '<label><span>上传新COE</span><input type="file" name="file" required></label>'
-                '<button class="secondary" type="submit">上传新文件</button></form>'
+                + material_upload_row('<input type="file" name="file" aria-label="选择新 CoE" required>', '上传并审核')
+                + "</form>"
             )
             dialogs.append(
                 _dialog(
@@ -2306,8 +2307,8 @@ def _admission_section(
                     payment_requirement_id=requirement.requirement_id,
                 )
                 + '<input type="hidden" name="payment_category" value="OfferDepositReceipt">'
-                '<label><span>上传新付款证明</span><input type="file" name="files" required></label>'
-                '<button class="secondary" type="submit">上传新文件</button></form>'
+                + material_upload_row('<input type="file" name="files" aria-label="选择新付款证明" required>', '上传并审核')
+                + "</form>"
             )
             dialogs.append(_dialog(proof_dialog_id, "选择或更换付款证明", proof_form))
             status_form = (
@@ -2682,10 +2683,11 @@ def _record_arrangement_card(
                         case.case_id, arrangement_type
                     )
                     + upload_type_fields
-                    + f'<label><span>上传新{_esc(label)}</span>'
-                    '<input type="file" name="file" required></label>'
-                    '<button class="primary" type="submit">上传新文件</button>'
-                    '</form>'
+                    + material_upload_row(
+                        f'<input type="file" name="file" aria-label="选择新{_esc(label)}" required>',
+                        '上传并审核',
+                    )
+                    + '</form>'
                 ),
             )
         )

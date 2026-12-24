@@ -22433,27 +22433,37 @@ def inactive_material_paths(connection, student_id):
 
 
 def group_student_materials(records, contexts):
-    """Group previously sorted records by their recorded cycle, never by document date."""
-    current = []
-    history = {}
+    """Keep input order within each confirmed cycle and set unassigned records aside."""
+    by_cycle = {}
+    active_cycles = set()
+    unassigned = []
     for record in records:
         context = contexts.get(int(record["id"]))
-        if context and context.record_context == "CURRENT":
-            current.append(record)
-        else:
-            key = (context.cycle_sequence or 0, context.cycle_id or 0) if context else (0, 0)
-            history.setdefault(key, []).append(record)
-    return current, [(sequence, cycle_id, history[sequence, cycle_id])
-                     for sequence, cycle_id in sorted(history, reverse=True)]
+        if not context or not context.cycle_id or not context.cycle_sequence:
+            unassigned.append(record)
+            continue
+        key = (context.cycle_sequence, context.cycle_id)
+        by_cycle.setdefault(key, []).append(record)
+        if context.record_context == "CURRENT":
+            active_cycles.add(key)
+    latest = max(by_cycle, default=None)
+    current = by_cycle.pop(latest) if latest in active_cycles else []
+    history = [(sequence, cycle_id, by_cycle[sequence, cycle_id])
+               for sequence, cycle_id in sorted(by_cycle, reverse=True)]
+    return current, history, unassigned
 
 
-def student_material_history_html(groups, render_records):
-    sections = []
-    for sequence, cycle_id, records in groups:
-        heading = f"第 {sequence} 轮 · 历史材料" if sequence else "申请轮次待核对的材料"
+def student_material_history_html(groups, render_records, *, archive="", unassigned=()):
+    sections = [
+        f'<section class="material-cycle-group" data-material-history-cycle="{cycle_id}">'
+        f'<h3>第 {sequence} 轮 · 历史材料</h3>{render_records(records)}</section>'
+        for sequence, cycle_id, records in groups
+    ]
+    sections.append(archive)
+    if unassigned:
         sections.append(
-            f'<section class="material-cycle-group" data-material-history-cycle="{cycle_id}">'
-            f'<h3>{heading}</h3>{render_records(records)}</section>'
+            '<section class="material-cycle-group" data-material-history-cycle="0">'
+            f'<h3>申请轮次待核对</h3>{render_records(unassigned)}</section>'
         )
     return "".join(sections)
 
@@ -56352,8 +56362,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             upload = f"""<form class="stack-form" method="post" enctype="multipart/form-data" action="{href}">
               {token}<input type="hidden" name="action" value="supplement">
               <label>补件类型<select name="supplement_type">{options}</select></label>
-              <label>补充文件<input type="file" name="supplement_file" required></label>
-              <button class="secondary">上传补充文件</button></form>"""
+              {material_upload_row('<input type="file" name="supplement_file" aria-label="选择补充文件" required>', '上传补件')}
+              </form>"""
         label = CLOSURE_LABELS.get(cycle["result"], "本轮已结束")
         return (
             f'<section class="panel"><h3>第 {cycle["sequence_no"]} 轮 · {esc(label)}</h3>'
@@ -62635,8 +62645,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if fragment_only:
             return summary_html
         body = f"""
-        <link rel="stylesheet" href="/assets/student-followup-notes-v1.css?v=1">
-        <link rel="stylesheet" href="/assets/student-detail-summary-cards-v1.css?v=3">
+        <link rel="stylesheet" href="/assets/student-followup-notes-v1.css?v=3">
+        <link rel="stylesheet" href="/assets/student-detail-summary-cards-v1.css?v=4">
         <link rel="stylesheet" href="/assets/student-lifecycle-phase6.css?v=3">
         <script defer src="/assets/student-lifecycle-phase6.js?v=3"></script>
         {summary_html}
@@ -63231,7 +63241,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 create_form = f"""
                 <form method="post" action="/students/{esc(student_id)}/followup-notes" class="student-followup-create-form">
                   <input type="hidden" name="csrf" value="{esc(self.csrf)}">
-                  <label class="student-followup-content">留言内容<textarea name="content" rows="4" required placeholder="记录需要跟进的信息"></textarea></label>
+                  <label class="student-followup-content">留言内容<textarea name="content" rows="6" required placeholder="记录需要跟进的信息"></textarea></label>
                   <div class="student-followup-schedule">
                     <label>提醒日期<input type="date" name="reminder_date" required></label>
                     <label>提醒时间<input type="time" name="reminder_time" required></label>
@@ -63312,7 +63322,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             )
             student_perf_log("tab_prepare", student_id, tab=tab, elapsed_ms=perf_ms(step_start), count=len(followup_notes) + len(student_reminders))
             return f"""
-        <link rel="stylesheet" href="/assets/student-followup-notes-v1.css?v=2">
+        <link rel="stylesheet" href="/assets/student-followup-notes-v1.css?v=3">
         <section class="detail-section student-followup-notes" data-student-followup-notes><div class="panel-head"><div><h2>留言与提醒</h2><p>记录跟进信息，并在指定日期和时间提醒一位同事。</p></div><a class="secondary button-link" href="/reminders">打开提醒中心</a></div>
           {create_form}
           <div class="student-followup-list">{''.join(note_cards) or '<div class="empty">暂无留言，添加第一条跟进记录吧。</div>'}</div>
@@ -63903,14 +63913,18 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             offer_record_value(offer, "uploaded_at") or offer_record_value(offer, "created_at") or "",
             int(offer["id"]),
         ), reverse=True)
-        current_offers, prior_cycles = group_student_materials(offers, lifecycle_contexts)
+        current_offers, prior_cycles, unassigned = group_student_materials(offers, lifecycle_contexts)
 
         def offer_file_list(records, empty_message=""):
             cards = "".join(rows[int(record["id"])] for record in records) or empty_message
             return f'<div class="student-file-list offer-file-list">{cards}</div>'
 
         offer_cards = offer_file_list(current_offers, '<div class="empty">本轮暂无 Offer</div>')
-        offer_history = student_material_history_html(prior_cycles, offer_file_list)
+        offer_history = student_material_history_html(
+            prior_cycles, offer_file_list,
+            archive=self.prior_material_panel(student_id, "offer") or self.prior_material_panel(student_id, "offer", history=True),
+            unassigned=unassigned,
+        )
         document_type_options = "".join(
             f'<option value="{esc(kind)}">{esc(module_document_type_label("Offer", kind))}</option>'
             for kind in module_document_types("Offer")
@@ -63929,7 +63943,6 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           {self.student_intake_tuition_panel(student_id)}
           {offer_cards}
           {offer_history}
-          {self.prior_material_panel(student_id, "offer") or self.prior_material_panel(student_id, "offer", history=True)}
           <div class="offer-acceptance-live" data-offer-acceptance-live aria-live="polite"></div>
           <p class="offer-coe-warning-copy" hidden>已有 COE：更换已接受 Offer 可能影响现有 COE，请确认风险后继续。</p>
         </section>
@@ -64330,7 +64343,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             (record["created_at"] or "") if "created_at" in record.keys() else "",
             int(record["id"]),
         ), reverse=True)
-        current_records, prior_cycles = group_student_materials(records, lifecycle_contexts)
+        current_records, prior_cycles, unassigned = group_student_materials(records, lifecycle_contexts)
         transfer_branch_field = self.transfer_v2_business_branch_select_html(
             student_id, require_acceptance=True, require_confirmed_payment=True
         )
@@ -64351,8 +64364,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           {self.coe_enrolment_controls(student_id)}
           {self.student_course_tuition_panel(student_id)}
           {coe_file_sections(current_records, show_empty=True)}
-          {student_material_history_html(prior_cycles, coe_file_sections)}
-          {self.prior_material_panel(student_id, "coe") or self.prior_material_panel(student_id, "coe", history=True)}
+          {student_material_history_html(
+              prior_cycles, coe_file_sections,
+              archive=self.prior_material_panel(student_id, "coe") or self.prior_material_panel(student_id, "coe", history=True),
+              unassigned=unassigned,
+          )}
         </section>
         <dialog id="coe-dialog"><form method="post" enctype="multipart/form-data" action="/students/{student_id}/coe"><input type="hidden" name="csrf" value="{esc(self.csrf)}">{getattr(self,"business_change_record_hidden_fields",lambda *args:"")("COE + OSHC",student_id)}<div class="dialog-head"><h2>手动新增 COE / CAAW / OSHC / Letter of Confirmation</h2><button type="button" class="icon-button" data-dialog-close>×</button></div>
           <div class="dialog-grid">
@@ -64687,7 +64703,6 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         return f"""<section class="panel"><div class="panel-head"><div><h2>VISA 管理</h2><p>递交、S56、结果文件会同步到 VISA Management。</p></div><div class="row-actions"><button class="secondary" type="button" data-dialog-open="visa-dialog">新增本轮签证记录</button></div></div>
         <div class="student-file-list">{rows}</div>
         {f'<div class="row-actions material-upload-with-dialog">{existing_action}</div>' if existing_action else ''}
-        {self.prior_material_panel(student_id, "visa") or self.prior_material_panel(student_id, "visa", history=True)}
         </section>
         <dialog id="visa-dialog"><form method="post" enctype="multipart/form-data" action="/students/{student_id}/visa"><input type="hidden" name="csrf" value="{esc(self.csrf)}">{getattr(self,"business_change_record_hidden_fields",lambda *args:"")("Visa",student_id)}<input type="hidden" name="visa_record_purpose" value="current_application"><div class="dialog-head"><h2>新增本轮 VISA 管理</h2><button type="button" class="icon-button" data-dialog-close>×</button></div><div class="dialog-grid">{"".join(controls)}</div>
           <div class="material-upload-with-dialog">{material_upload_row('<input type="file" name="file" aria-label="选择签证文件（可选）" accept=".pdf,.docx,.txt,.jpg,.jpeg,.png">', '保存记录')}</div>
@@ -64779,16 +64794,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         def visa_cards(records):
             return "".join(rows[int(record["id"])] for record in records)
 
-        existing = [visa for visa in visas if int(visa["id"]) in existing_record_ids]
-        current, history = group_student_materials(
-            (visa for visa in visas if int(visa["id"]) not in existing_record_ids), lifecycle_contexts,
+        current, history, unassigned = group_student_materials(visas, lifecycle_contexts)
+        archive = self.prior_material_panel(student_id, "visa") or self.prior_material_panel(student_id, "visa", history=True)
+        files = visa_cards(current) + student_material_history_html(
+            history, visa_cards, archive=archive, unassigned=unassigned,
         )
-        existing_cards = (
-            f'<section class="material-cycle-group"><h3>已有签证证明</h3>{visa_cards(existing)}</section>'
-            if existing else ""
-        )
-        return (visa_cards(current) + student_material_history_html(history, visa_cards) + existing_cards
-                or '<div class="empty">暂无记录</div>'), "".join(dialogs)
+        return files or '<div class="empty">暂无记录</div>', "".join(dialogs)
 
     def business_panel(self, title, route, student_id, rows, fields, headers, extra_html="", as_cards=False):
         controls = []
@@ -73272,7 +73283,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             management_upload = ""
             status_form = ""
             if transfer_management_allowed:
-                management_upload = f'<form class="row-actions" method="post" enctype="multipart/form-data" action="/students/{student_id}/contracts/upload"><input type="hidden" name="csrf" value="{esc(self.csrf)}"><input type="hidden" name="contract_id" value="{contract["id"]}"><input type="file" name="files" accept=".pdf,.docx,.jpg,.jpeg,.png" required><button class="secondary">上传并进入 Review</button></form>'
+                contract_file_input = '<input type="file" name="files" aria-label="选择合同文件" accept=".pdf,.docx,.jpg,.jpeg,.png" required>'
+                management_upload = f'<form class="material-upload-form" method="post" enctype="multipart/form-data" action="/students/{student_id}/contracts/upload"><input type="hidden" name="csrf" value="{esc(self.csrf)}"><input type="hidden" name="contract_id" value="{contract["id"]}">{material_upload_row(contract_file_input, "上传并审核")}</form>'
                 status_form = f'<form method="post" action="/students/{student_id}/contracts/{contract["id"]}/status"><input type="hidden" name="csrf" value="{esc(self.csrf)}">{self.business_change_record_hidden_fields("Contracts",student_id,int(contract["id"]))}<select name="contract_status">{status_options}</select><button class="ghost">更新状态</button></form>'
             signing_block = f'<div class="row-actions">{signing_actions}</div>{signing_summary}'
             contract_rows.append(
@@ -73385,10 +73397,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
               <section class="contract-section"><h3>其他服务范围</h3><label>other_service_scope_text<textarea name="other_service_scope_text" rows="3"></textarea></label></section>
               <div class="dialog-actions"><button class="primary" type="submit" aria-label="Generate 留学合同"{disabled}>生成合同</button></div>
             </form>
-            <form class="upload-box" method="post" enctype="multipart/form-data" action="/students/{student_id}/contracts/upload">
+            <form class="material-upload-form" method="post" enctype="multipart/form-data" action="/students/{student_id}/contracts/upload">
               <input type="hidden" name="csrf" value="{esc(self.csrf)}">
-              <input type="file" name="files" accept=".pdf,.docx,.jpg,.jpeg,.png" multiple required>
-              <button class="primary" type="submit">上传合同文件并进入 Review</button>
+              {material_upload_row('<input type="file" name="files" aria-label="选择合同文件" accept=".pdf,.docx,.jpg,.jpeg,.png" multiple required>', '上传并审核')}
             </form>
             """
         return f"""
