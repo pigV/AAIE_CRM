@@ -243,11 +243,12 @@ def evaluate_module_policy(
     source_record_type: str | None = None,
     source_record_id: int | None = None,
 ) -> ModuleDispositionPolicy:
-    cycle = connection.execute(
+    from snapshot_read_cache import memoized_read
+    cycle = memoized_read(connection, ("lifecycle_policy_cycle", application_cycle_id), lambda: connection.execute(
         """SELECT student_id,cycle_type,status
            FROM application_cycles WHERE id=?""",
         (application_cycle_id,),
-    ).fetchone()
+    ).fetchone())
     if cycle is None:
         return ModuleDispositionPolicy(False, "cycle_not_found")
     student_id = str(cycle[0])

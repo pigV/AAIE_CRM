@@ -2422,7 +2422,7 @@
 }
 
 /* Premium V2 Dashboard Visual Map */
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) {
   --dashboard-premium-surface: #ffffff;
   --dashboard-premium-surface-soft: #f7fbff;
   --dashboard-premium-border: #dbe7f5;
@@ -2441,7 +2441,7 @@
   color: var(--dashboard-premium-text);
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-hero {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-hero {
   position: relative;
   overflow: hidden;
   background:
@@ -2453,7 +2453,7 @@
   color: var(--dashboard-premium-text);
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-hero::before {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-hero::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -2462,55 +2462,55 @@
   height: 4px;
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-hero > * {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-hero > * {
   position: relative;
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-hero h2 {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-hero h2 {
   color: var(--dashboard-premium-text);
   font-size: 28px;
   font-weight: 850;
   letter-spacing: 0;
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-hero p {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-hero p {
   color: var(--dashboard-premium-muted);
   font-size: 15px;
   line-height: 1.7;
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-actions {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-actions {
   align-items: center;
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-actions a {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-actions a {
   border-radius: 14px;
   font-weight: 800;
   letter-spacing: 0;
   transition: transform 180ms ease, box-shadow 180ms ease, border-color 180ms ease, background 180ms ease, color 180ms ease;
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-actions a:hover {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-actions a:hover {
   transform: translateY(-2px);
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-actions .primary {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-actions .primary {
   background: linear-gradient(135deg, #2563eb, #0f766e);
   box-shadow: 0 14px 28px rgba(37, 99, 235, .20);
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-actions .primary:hover {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-actions .primary:hover {
   box-shadow: 0 18px 36px rgba(37, 99, 235, .26);
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-actions .parent-link-action {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-actions .parent-link-action {
   background: #ffffff;
   border: 1px solid var(--dashboard-premium-border-strong);
   color: var(--dashboard-premium-blue);
   box-shadow: 0 12px 26px rgba(15, 35, 64, .07);
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-actions .parent-link-action:hover {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-actions .parent-link-action:hover {
   background: var(--dashboard-premium-blue-soft);
   border-color: rgba(37, 99, 235, .26);
   box-shadow: 0 16px 32px rgba(37, 99, 235, .13);
@@ -9302,7 +9302,7 @@
 }
 
 /* Phase 11 Premium V2 Dashboard Stable Baseline Polish */
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) {
   --dashboard-v2-ink: #17233a;
   --dashboard-v2-muted: #66758d;
   --dashboard-v2-line: rgba(88, 111, 149, .16);
@@ -9314,7 +9314,7 @@
   --dashboard-v2-shadow-soft: 0 10px 24px rgba(35, 56, 92, .08);
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-hero {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-hero {
   background:
     radial-gradient(circle at 8% 0%, rgba(49, 91, 239, .12), transparent 34%),
     linear-gradient(135deg, rgba(255, 255, 255, .98), rgba(245, 249, 255, .94));
@@ -9323,22 +9323,22 @@
   box-shadow: var(--dashboard-v2-shadow);
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-hero .eyebrow {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-hero .eyebrow {
   color: var(--dashboard-v2-blue);
   letter-spacing: .04em;
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-hero h2 {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-hero h2 {
   color: var(--dashboard-v2-ink);
   font-size: 27px;
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-hero p {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-hero p {
   color: var(--dashboard-v2-muted);
   max-width: 620px;
 }
 
-.ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-actions a {
+.ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-actions a {
   min-width: 0;
   min-height: 38px;
   padding-inline: 14px;
@@ -9633,7 +9633,7 @@
 }
 
 @media (max-width: 960px) {
-  .ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-actions,
+  .ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-actions,
   .ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .metric-links {
     align-items: stretch;
   }
@@ -9659,18 +9659,18 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-actions > *,
+  .ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-actions > *,
   .ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .metric-links > * {
     flex: 1 1 160px;
   }
 }
 
 @media (max-width: 760px) {
-  .ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-hero {
+  .ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-hero {
     border-radius: 16px;
   }
 
-  .ui-premium-v2 .main:has(.dashboard-recent-table):has(#dashboard-workflow-distribution-chart) .dashboard-actions a {
+  .ui-premium-v2 .main:has(> [data-dashboard-hero]) .dashboard-actions a {
     justify-content: center;
   }
 

@@ -164,7 +164,21 @@ def _nav_items(active, user):
     return "".join(html)
 
 
-def page(title, body, user=None, csrf="", active="", nas=None, message=None, message_kind="success", asset_version=""):
+def nas_status_presentation(nas):
+    if not nas:
+        return "NAS 未连接", ""
+    if nas.get("pending"):
+        return "NAS 检查中", ""
+    if nas.get("ready"):
+        return "NAS 已连接", ""
+    error_code = nas.get("access_error_code") or nas.get("error_code")
+    if error_code in {"read_denied", "write_denied"}:
+        return "NAS 访问待恢复", "NAS 已挂载，但当前服务需要恢复访问。文件操作已锁定。"
+    return "NAS 未连接", "学生文件存储未连接或当前模式未启用。文件操作已锁定。"
+
+
+def page(title, body, user=None, csrf="", active="", nas=None, message=None, message_kind="success", asset_version="",
+         *, preload_dashboard_style=False):
     asset_version = asset_version or ASSET_VERSION
     if user:
         mode = (nas or {}).get("mode", "unknown").upper()
@@ -172,21 +186,10 @@ def page(title, body, user=None, csrf="", active="", nas=None, message=None, mes
                       "STAGING": "预发布模式", "PREPROD": "预发布模式",
                       "UNKNOWN": "运行状态待确认"}.get(mode, f"{mode} MODE")
         nas_ready = bool((nas or {}).get("ready"))
-        nas_error_code = str(
-            (nas or {}).get("access_error_code")
-            or (nas or {}).get("error_code")
-            or ""
-        )
-        nas_access_recovery_required = (
-            not nas_ready and nas_error_code in {"read_denied", "write_denied"}
-        )
-        if nas_ready:
-            nas_label = "NAS 已连接"
-        elif nas_access_recovery_required:
-            nas_label = "NAS 访问待恢复"
-        else:
-            nas_label = "NAS 未连接"
-        nas_class = "ok" if nas_ready else "warn"
+        nas_pending = bool((nas or {}).get("pending"))
+        nas_label, nas_warning = nas_status_presentation(nas)
+        nas_class = "ok" if nas_ready else "" if nas_pending else "warn"
+        nas_pending_attribute = " data-dashboard-nas-pending" if nas_pending else ""
         nav = f"""
         <aside class="sidebar" id="app-sidebar">
           <div class="brand"><span class="brand-mark">A</span><div class="brand-copy"><strong>AAIE CRM</strong><small>学生事务管理</small></div></div>
@@ -200,11 +203,10 @@ def page(title, body, user=None, csrf="", active="", nas=None, message=None, mes
           </div>
         </aside>"""
         nas_banner = ""
-        if nas and not nas.get("ready"):
-            if nas_access_recovery_required:
-                nas_banner = '<div class="nas-warning">NAS 已挂载，但当前服务需要恢复访问。文件操作已锁定。</div>'
-            else:
-                nas_banner = '<div class="nas-warning">学生文件存储未连接或当前模式未启用。文件操作已锁定。</div>'
+        if nas_pending:
+            nas_banner = '<div class="nas-warning" data-dashboard-nas-warning hidden></div>'
+        elif nas_warning:
+            nas_banner = f'<div class="nas-warning">{esc(nas_warning)}</div>'
         live_status = """
         <div class="top-live-status" data-topbar-status>
           <div class="top-health-badge" data-topbar-health>
@@ -215,10 +217,15 @@ def page(title, body, user=None, csrf="", active="", nas=None, message=None, mes
           </div>
         </div>"""
         mobile_menu = f'<button type="button" class="ghost mobile-menu-button" data-sidebar-toggle aria-controls="app-sidebar" aria-expanded="false">{icon("settings")}<span>菜单</span></button>'
-        shell = f'<div class="app-shell"><div class="sidebar-backdrop" data-sidebar-close></div>{nav}<main class="main">{nas_banner}<header class="topbar">{mobile_menu}<div class="topbar-title"><span>AAIE 学生管理 CRM</span><h1>{esc(title)}</h1></div><div class="top-actions"><span class="top-user"><strong>{esc(user["display_name"])}</strong><small>{esc(role_display_label(user["role_name"]))}</small></span><a class="ghost desktop-mobile-switch" href="/view-mode/mobile?return_to=%2F">移动版</a><a class="ghost top-account-link" href="/account/password">{icon("key")}<span>修改密码</span></a><div class="mode-badge">{esc(mode_label)}</div>{live_status}<div class="nas-badge {nas_class}">{esc(nas_label)}</div><form method="post" action="/logout"><input type="hidden" name="csrf" value="{esc(csrf)}"><button class="ghost top-logout">{icon("logout")}<span>退出</span></button></form></div></header>{notice(message_kind, message)}{body}</main></div>'
+        shell = f'<div class="app-shell"><div class="sidebar-backdrop" data-sidebar-close></div>{nav}<main class="main">{nas_banner}<header class="topbar">{mobile_menu}<div class="topbar-title"><span>AAIE 学生管理 CRM</span><h1>{esc(title)}</h1></div><div class="top-actions"><span class="top-user"><strong>{esc(user["display_name"])}</strong><small>{esc(role_display_label(user["role_name"]))}</small></span><a class="ghost desktop-mobile-switch" href="/view-mode/mobile?return_to=%2F">移动版</a><a class="ghost top-account-link" href="/account/password">{icon("key")}<span>修改密码</span></a><div class="mode-badge">{esc(mode_label)}</div>{live_status}<div class="nas-badge {nas_class}"{nas_pending_attribute}>{esc(nas_label)}</div><form method="post" action="/logout"><input type="hidden" name="csrf" value="{esc(csrf)}"><button class="ghost top-logout">{icon("logout")}<span>退出</span></button></form></div></header>{notice(message_kind, message)}{body}</main></div>'
     else:
         shell = f'<main class="public-shell">{notice(message_kind, message)}{body}</main>'
-    premium_css = f'<link rel="stylesheet" href="/assets/ui-premium-v2.css?v={esc(asset_version)}">' if user else ""
+    premium_url = f"/assets/ui-premium-v2.css?v={esc(asset_version)}"
+    premium_css = ""
+    if user:
+        premium_css = f'<link rel="stylesheet" href="{premium_url}">'
+    elif preload_dashboard_style:
+        premium_css = f'<link rel="preload" as="style" href="{premium_url}">'
     body_class = ' class="ui-premium-v2"' if user else ""
     parent_form_css = (
         f'<link rel="stylesheet" href="/assets/parent-form.css?v={esc(asset_version)}">'

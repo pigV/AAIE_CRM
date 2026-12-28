@@ -34,6 +34,16 @@ class MobileHomeSyncTests(unittest.TestCase):
         self.assertEqual(0,changed['data']['counts'].get('visa_result_needs_review',0))
         self.assertNotEqual(first['etag'],changed['etag'])
 
+    def test_mobile_version_probe_uses_the_full_snapshots_authorization_context(self):
+        status, snapshot = self.snapshot()
+        self.assertEqual(200, status)
+        status, hint = self.h.business_change_versions("GET")
+        self.assertEqual(200, status)
+        self.assertEqual(snapshot["versions"], hint["versions"])
+        self.assertEqual(snapshot["authorization_context"], hint["authorization_context"])
+        with patch.object(app, "can_access_module", return_value=False):
+            self.assertEqual(403, self.h.business_change_versions("GET")[0])
+
     def test_mobile_snapshot_requires_dashboard_access(self):
         with patch.object(app,'can_access_module',return_value=False):
             status,packet=self.snapshot()

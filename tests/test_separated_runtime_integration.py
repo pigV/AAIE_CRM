@@ -58,7 +58,25 @@ class SeparatedRuntimeIntegrationTests(unittest.TestCase):
         self.assertFalse((self.data/"template_dir").exists(),"Managed startup created runtime structure")
 
     def test_managed_server_never_initializes_database_or_templates(self):
-        calls=[]
+        from contextlib import contextmanager
+
+        calls = []
+        active_read = False
+
+        @contextmanager
+        def startup_snapshot():
+            nonlocal active_read
+            active_read = True
+            try:
+                yield
+            finally:
+                active_read = False
+
+        def startup_value(value, name):
+            self.assertTrue(active_read)
+            calls.append(name)
+            return value
+
         class Config:
             def require_ready(self):return {"ready":True}
         class Server:
@@ -68,17 +86,23 @@ class SeparatedRuntimeIntegrationTests(unittest.TestCase):
         ns=dict(SAFE_PRODUCTION_ACTIVE=False,STAGING=SimpleNamespace(runtime_configuration=Config()),
                 APP_WRITE_GATE=None,startup_readonly=lambda g:False,
                 ensure_dirs=lambda:None,
-                db=SimpleNamespace(initialize=lambda:calls.append("initialize")),
+                db=SimpleNamespace(
+                    initialize=lambda:calls.append("initialize"),
+                    read_snapshot=startup_snapshot,
+                    runtime_wal_reader=SimpleNamespace(start=lambda:None, stop=lambda:None),
+                ),
+                warm_dashboard_reads=lambda:None,
                 ensure_template_management_seed=lambda:calls.append("template_seed"),
                 CLASS_TWO_TASKS=(),append_service_log=lambda *a,**k:None,
-                wechat_oauth_startup_messages=lambda:[],
+                wechat_oauth_startup_messages=lambda:startup_value([], "wechat"),
                 ReusableThreadingHTTPServer=Server,CRMHandler=object,VERSION="synthetic",
-                crm_admin_lan_url=lambda:"http://127.0.0.1:29880",
+                crm_admin_lan_url=lambda:startup_value("http://127.0.0.1:29880", "admin_lan"),
                 start_optional_startup_task=lambda *a,**k:None,
                 startup_backup=lambda:None,os=__import__("os"))
         exec(compile(function("run_server"),"<run-server>","exec"),ns)
         ns["run_server"]("127.0.0.1",29880,"admin")
-        self.assertEqual(calls,[],"Managed startup ran implicit schema/seed initialization")
+        self.assertEqual(calls, ["wechat", "admin_lan"])
+        self.assertFalse(active_read)
 
     def test_perf_logs_follow_active_data_root(self):
         ns=dict(STAGING=SimpleNamespace(root=self.data),Path=Path,__file__=str(self.code/"database.py"),

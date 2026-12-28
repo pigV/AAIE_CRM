@@ -13,6 +13,21 @@
     "'": "&#39;",
   })[char]);
 
+  let dashboardEntryPending = Boolean(q("[data-dashboard-loading]"));
+  const dashboardEntryReady = dashboardEntryPending ? new Promise(resolve => {
+    const release = () => {
+      dashboardEntryPending = false;
+      clearTimeout(deadline);
+      document.removeEventListener("aaie:business-fragment-rendered", onDashboard);
+      resolve();
+    };
+    const onDashboard = event => {
+      if (event.detail?.root?.dataset.businessSyncFragment === "dashboard-overview") release();
+    };
+    const deadline = setTimeout(release, 2500);
+    document.addEventListener("aaie:business-fragment-rendered", onDashboard);
+  }) : Promise.resolve();
+
   qa("form[data-parent-link-category-form]").forEach((form) => {
     const category = form.elements.namedItem("student_category");
     const intake = form.elements.namedItem("intake_type");
@@ -93,9 +108,13 @@
     const healthText = q("[data-topbar-health-text]", topbarStatus);
     const onlineCount = q("[data-topbar-online-count]", topbarStatus);
     const onlineNames = q("[data-topbar-online-names]", topbarStatus);
+    let refreshingTopbarStatus = false;
     const refreshTopbarStatus = async () => {
+      if (dashboardEntryPending || document.hidden || refreshingTopbarStatus) return;
+      refreshingTopbarStatus = true;
+      const pendingNas = q("[data-dashboard-nas-pending]");
       try {
-        const response = await fetch("/api/topbar-status", {
+        const response = await fetch(pendingNas ? "/api/topbar-status?dashboard_nas=1" : "/api/topbar-status", {
           credentials: "same-origin",
           headers: { "Accept": "application/json" },
           cache: "no-store",
@@ -109,9 +128,24 @@
         if (healthText) healthText.textContent = health.headline || "状态未知";
         if (onlineCount) onlineCount.textContent = String(activeUsers.count ?? 0);
         if (onlineNames) onlineNames.textContent = activeUsers.names_text || "暂无在线用户";
-      } catch (_) {}
+        if (pendingNas && data.nas) {
+          pendingNas.textContent = data.nas.label;
+          pendingNas.classList.toggle("ok", data.nas.ready);
+          pendingNas.classList.toggle("warn", !data.nas.ready);
+          pendingNas.removeAttribute("data-dashboard-nas-pending");
+          const warning = q("[data-dashboard-nas-warning]");
+          if (warning) {
+            warning.textContent = data.nas.warning;
+            warning.hidden = !data.nas.warning;
+          }
+        }
+      } catch (_) {
+        // The next active-tab poll retries transient status failures.
+      } finally {
+        refreshingTopbarStatus = false;
+      }
     };
-    refreshTopbarStatus();
+    dashboardEntryReady.then(refreshTopbarStatus);
     setInterval(refreshTopbarStatus, 30000);
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) refreshTopbarStatus();
@@ -1168,6 +1202,7 @@
   };
 
   const syncReminderToast = (force = false) => {
+    if (!force && dashboardEntryPending) return Promise.resolve(null);
     if (suppressQuietReminderToast()) return Promise.resolve(null);
     if (!force && reminderToastSyncing) return reminderToastSyncing;
     const generation = ++reminderToastSyncGeneration;
@@ -1197,7 +1232,7 @@
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) syncReminderToast();
     });
-    syncReminderToast();
+    dashboardEntryReady.then(() => syncReminderToast());
   }
 
   document.addEventListener("submit", async (event) => {
@@ -1619,7 +1654,7 @@
     };
 
     const poll = async () => {
-      if (polling || document.hidden) return;
+      if (dashboardEntryPending || polling || document.hidden) return;
       polling = true;
       try {
         const url = cursor ? `/api/parent-activity-notifications?since=${encodeURIComponent(cursor)}` : "/api/parent-activity-notifications";
@@ -1645,7 +1680,7 @@
       }
     };
 
-    poll();
+    dashboardEntryReady.then(poll);
     setInterval(() => {
       if (!document.hidden) poll();
     }, 10000);

@@ -6,6 +6,7 @@ outcomes. A display label alone cannot establish formal lodgement.
 import json
 from datetime import date,datetime
 from dashboard_visa_metrics import is_student_visa_case
+from visa_document_lifecycle import current_result_row, tables
 
 
 def formal_lodgement(case):
@@ -25,12 +26,12 @@ def _dict(cursor):
 
 def audited_legacy_manual_grant(conn,case):
     """Read the exact current staff event; never infer one from a status label."""
-    present={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    present=tables(conn)
     if not case.get('student_id') or not case.get('application_cycle_id') or 'application_cycles' not in present:return None
     if not conn.execute('SELECT 1 FROM application_cycles WHERE id=? AND student_id=?',
                         (case['application_cycle_id'],case['student_id'])).fetchone():return None
     if not {'visa_result_status_current','visa_result_status_events','users'}<=present:return None
-    current=_dict(conn.execute('SELECT * FROM visa_result_status_current WHERE visa_case_id=?',(case['id'],)))
+    current=current_result_row(conn, case['id'])
     if (not current or current.get('effective_result')!='Granted' or current.get('authority')!='manual'
             or not current.get('manual_override') or current.get('auto_detected_result')
             or current.get('conflict') or not current.get('source_event_id')):return None
@@ -66,7 +67,7 @@ def legacy_manual_source_matches(conn,case,source_id,*,manual=None):
             return bool(source_time.utcoffset() is not None and decision_time.utcoffset() is not None
                         and source_time<decision_time)
         if not existed(source.get('uploaded_at')):return False
-        present={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        present=tables(conn)
         if {'visa_case_documents','visa_document_audit'}<=present:
             for row in conn.execute('''SELECT audit.before_json,audit.after_json,audit.occurred_at
                 FROM visa_document_audit audit JOIN visa_case_documents document ON document.id=audit.document_id
@@ -132,7 +133,7 @@ def _independent_legacy_manual_grant(conn,case,present):
 
 def confirmed_legacy_outcome(conn,case):
     """An independent staff-confirmed record, never a deleted material's shadow."""
-    present={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    present=tables(conn)
     if not ({'visa_decision_events','visas','application_cycles'}<=present and case.get('student_id') and case.get('application_cycle_id')):
         return None
     if not conn.execute('SELECT 1 FROM application_cycles WHERE id=? AND student_id=?',
@@ -171,10 +172,10 @@ def resolve_case_state(conn,case):
 
 def _resolve_case_state(conn,case):
     from visa_document_lifecycle import case_projection
-    present={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    present=tables(conn)
     projection=case_projection(conn,case['id'],read_text=lambda document:'')
     result=projection['result_status']
-    current=_dict(conn.execute('SELECT * FROM visa_result_status_current WHERE visa_case_id=?',(case['id'],))) if 'visa_result_status_current' in present else None
+    current=current_result_row(conn, case['id']) if 'visa_result_status_current' in present else None
     status={'Granted':'granted','Refused':'refused','Withdrawn':'withdrawn'}.get(result)
     lodged=formal_lodgement(case)
     if not status and lodged:status='lodged'
@@ -187,7 +188,7 @@ def _resolve_case_state(conn,case):
 def has_confirmed_current_grant(conn,case,documents):
     """Match staff confirmation to the exact currently valid Grant source."""
     from visa_documents_candidate import _retired_extraction_ids
-    present={row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    present=tables(conn)
     active={doc['id'] for doc in documents if doc.get('id')}
     retained=None
     if {'visa_case_confirmed_decisions','visa_letter_extractions'}<=present:
@@ -236,7 +237,7 @@ def retained_grant_needs_review(conn,case,result):
 def grant_review_issue_code(conn,case,result):
     """Preserve historical/manual facts without claiming an unsupported grant."""
     if result!='Pending' or not case.get('student_id') or not case.get('application_cycle_id') or not is_student_visa_case(case):return None
-    present={row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    present=tables(conn)
     if 'application_cycles' not in present:return None
     columns={row[1] for row in conn.execute('PRAGMA table_info(application_cycles)')}
     if not {'status','outcome'}<=columns:return None
@@ -272,7 +273,7 @@ def grant_review_issue_code(conn,case,result):
 
 def visa_consistency_issues(conn,*,student_id=None,case_id=None,student_ids=None):
     """Bound candidate query, then the SAME live authority as every Visa view."""
-    present={row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    present=tables(conn)
     if not {'students','visa_cases','application_cycles'}<=present:return ()
     if not {'status','outcome'}<={row[1] for row in conn.execute('PRAGMA table_info(application_cycles)')}:return ()
     candidates=["lower(coalesce(visa.status,''))='granted'","lower(coalesce(visa.result_status,''))='granted'"]

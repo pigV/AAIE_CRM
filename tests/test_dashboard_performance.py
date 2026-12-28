@@ -59,6 +59,41 @@ class TransferWithdrawalReadTests(unittest.TestCase):
         self.assertEqual(0,self.c.execute(check).fetchone()[0])
 
 
+class VisaResultSnapshotReadTests(unittest.TestCase):
+    def test_current_results_are_batched_and_refresh_in_the_next_snapshot(self):
+        from dashboard_read_context import DashboardProjectionContext
+        from visa_document_lifecycle import current_result_row
+
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.executescript("""
+            CREATE TABLE visa_result_status_current (
+                visa_case_id INTEGER PRIMARY KEY, effective_result TEXT
+            );
+            INSERT INTO visa_result_status_current VALUES (1, 'Granted'), (2, 'Pending');
+        """)
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        trace = []
+        connection.set_trace_callback(trace.append)
+        with read_cache_scope(connection):
+            DashboardProjectionContext(connection)
+            current_result_row(connection, 1)["effective_result"] = "Refused"
+            self.assertEqual("Granted", current_result_row(connection, 1)["effective_result"])
+            self.assertEqual("Pending", current_result_row(connection, 2)["effective_result"])
+            self.assertIsNone(current_result_row(connection, 3))
+        self.assertEqual(1, sum("FROM visa_result_status_current" in sql for sql in trace))
+        connection.rollback()
+        connection.execute("PRAGMA query_only=OFF")
+        connection.execute("UPDATE visa_result_status_current SET effective_result='Refused' WHERE visa_case_id=1")
+        connection.commit()
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        with read_cache_scope(connection):
+            DashboardProjectionContext(connection)
+            self.assertEqual("Refused", current_result_row(connection, 1)["effective_result"])
+
+
 class RenderedSnapshotHintTests(unittest.TestCase):
     def test_homepage_authorization_fingerprint_changes_when_module_permission_is_revoked(self):
         c=sqlite3.connect(':memory:');self.addCleanup(c.close)

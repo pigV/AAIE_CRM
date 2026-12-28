@@ -4,7 +4,7 @@ import re
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from staging_environment import ACTIVE as STAGING
 
@@ -2608,11 +2608,70 @@ ROLE_MODULE_PRESETS = {
 }
 
 
+class RuntimeWalReader:
+    """Keep WAL sidecars open without owning a read transaction or write lease."""
+
+    def __init__(self, database_path):
+        self.database_path = database_path
+        self._lock = threading.RLock()
+        self._thread = None
+        self._stop = None
+
+    def start(self):
+        with self._lock:
+            if self._thread is not None:
+                return
+            stop = threading.Event()
+            ready = threading.Event()
+
+            def hold_open():
+                try:
+                    with closing(sqlite3.connect(self.database_path.as_uri() + "?mode=ro", uri=True)) as connection:
+                        if connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                            connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+                            ready.set()
+                            stop.wait()
+                except (sqlite3.Error, OSError, RuntimeError) as exc:
+                    _db_perf_log("runtime_wal_reader_failed", error=type(exc).__name__)
+                finally:
+                    ready.set()
+
+            self._stop = stop
+            self._thread = threading.Thread(target=hold_open, name="crm-idle-wal-reader", daemon=True)
+            self._thread.start()
+            ready.wait(timeout=15)
+
+    def stop(self):
+        with self._lock:
+            if self._thread is None:
+                return
+            self._stop.set()
+            self._thread.join(timeout=35)
+            if self._thread.is_alive():
+                raise RuntimeError("Idle WAL reader did not close")
+            self._thread = None
+            self._stop = None
+
+    @contextmanager
+    def paused(self):
+        # The backup restore can replace the active database in place.
+        with self._lock:
+            running = self._thread is not None
+            if running:
+                self.stop()
+            try:
+                yield
+            finally:
+                if running:
+                    self.start()
+
+
 class Database:
     def __init__(self, path):
         self.path = STAGING.check(Path(path)) if STAGING else Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._request_local = threading.local()
+        self.runtime_wal_reader = RuntimeWalReader(self.path.absolute())
 
     def _open_connection(self):
         if STAGING:
@@ -5328,10 +5387,12 @@ class Database:
 
     def audit(self, user, action, module, record_id=None, file_path=None, old_value=None,
               new_value=None, ip=None, device=None, status="success", error_message=None,
-              student_id=None, contract_id=None):
+              student_id=None, contract_id=None, *, connection=None):
         # Only optional read telemetry is omitted during the bounded release window.
         # Authentication events remain authoritative and are preserved on rollback.
-        conn = self.connect()
+        if connection is not None and not connection.in_transaction:
+            raise ValueError("Audit connection must own an active transaction")
+        conn = connection if connection is not None else self.connect()
         try:
             gate = getattr(conn, "write_gate", None)
             if gate is not None and gate.status()["state"] != "OPEN":
@@ -5343,8 +5404,10 @@ class Database:
                         from business_write_gate import MaintenanceError
                         raise MaintenanceError("auth_audit_scope_invalid")
         finally:
-            self._release_connection(conn)
-        self.execute(
+            if connection is None:
+                self._release_connection(conn)
+        execute = connection.execute if connection is not None else self.execute
+        execute(
             """INSERT INTO audit_logs(user_id,username,action_type,module_name,module_key,record_id,file_path,
                old_value,new_value,student_id,contract_id,ip_address,user_agent,device_info,status,error_message,created_at)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",

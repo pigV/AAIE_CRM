@@ -10454,7 +10454,7 @@ def dashboard_application_stage_destination(student):
     return f"{student_path}?{urlencode(params)}" if params else student_path
 
 
-def dashboard_workflow_distribution_chart_html(stage_students, *, canonical=None, initial_snapshot=None):
+def dashboard_workflow_distribution_chart_html(stage_students, *, canonical=None, initial_snapshot=None, part_of_overview=False):
     stage_students = tuple(stage_students)
     active_counts = active_cycle_type_counts(stage_students)
     if canonical is None:
@@ -10521,10 +10521,14 @@ def dashboard_workflow_distribution_chart_html(stage_students, *, canonical=None
         ' data-business-sync-initial-snapshot="' + esc(json.dumps(initial_snapshot)) + '"'
         if initial_snapshot is not None else ''
     )
+    sync_attributes = (
+        ' data-business-sync-fragment="dashboard-workflow" '
+        'data-business-sync-endpoint="/api/business-changes/snapshot?surface=dashboard_workflow&amp;view=chart" '
+        'data-business-sync-local-refresh' + initial_snapshot_attribute
+        if not part_of_overview else ""
+    )
     return f"""
-      <link rel="stylesheet" href="/assets/student-lifecycle-phase6.css?v=4">
-      <script defer src="/assets/student-lifecycle-phase6.js?v=2"></script>
-      <section id="dashboard-workflow-distribution-chart" class="dashboard-workflow-distribution-chart" aria-label="学生申请阶段分布横向条形图" data-lifecycle-stage-distribution data-business-sync-fragment="dashboard-workflow" data-business-sync-endpoint="/api/business-changes/snapshot?surface=dashboard_workflow&amp;view=chart" data-business-sync-local-refresh{initial_snapshot_attribute}>
+      <section id="dashboard-workflow-distribution-chart" class="dashboard-workflow-distribution-chart" aria-label="学生申请阶段分布横向条形图" data-lifecycle-stage-distribution{sync_attributes}>
         <header class="dashboard-workflow-distribution-chart__header"><div><h2>学生申请阶段分布</h2><p>共 {total_count} 个在办周期 · 点击阶段查看对应流程和待办原因。</p></div>
           <div hidden data-business-sync-controls><button type="button" class="secondary compact" data-business-sync-refresh>刷新</button> <small role="status" data-business-sync-status></small></div>
           <div class="lifecycle-stage-filters" role="group" aria-label="Lifecycle Type filter" hidden>{''.join(f'<button type="button" class="secondary compact{" active" if key == "all" else ""}" data-lifecycle-stage-filter="{key}" aria-pressed="{"true" if key == "all" else "false"}">{label}</button>' for key, label in (("all", "ALL"), ("initial", "INITIAL"), ("transfer", "TRANSFER"), ("progression", "PROGRESSION")))}</div>
@@ -26015,6 +26019,11 @@ def format_bytes(size):
 
 
 def restore_system_backup(file_name, user):
+    with db.runtime_wal_reader.paused():
+        return _restore_system_backup(file_name, user)
+
+
+def _restore_system_backup(file_name, user):
     path = backup_path_from_name(file_name)
     manifest = validate_backup_zip(path)
     pre_restore, pre_manifest = create_system_backup(
@@ -27771,13 +27780,35 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
 
 
     def log_message(self, fmt, *args):
+        message = f"{now_iso()} {self.address_string()} {redact_contract_download_grants(fmt % args)}\n"
+        buffered = getattr(self, "_entry_access_log", None)
+        path = getattr(getattr(self, "parsed", None), "path", "")
+        dashboard_snapshot = (path == "/api/business-changes/snapshot"
+                              and self.query.get("surface") == ["dashboard_overview"])
+        if buffered is not None and (path in {"/", "/login", "/favicon.ico"}
+                                     or path.startswith("/assets/") or dashboard_snapshot):
+            buffered.append(message)
+        else:
+            self._append_access_log(message)
+
+    def _append_access_log(self, message):
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         with (LOG_DIR / "access.log").open("a", encoding="utf-8") as fh:
-            fh.write(f"{now_iso()} {self.address_string()} {redact_contract_download_grants(fmt % args)}\n")
+            fh.write(message)
+
+    def _dispatch_with_entry_access_log(self, method):
+        self._entry_access_log = []
+        try:
+            with db.request_scope():
+                self.dispatch(method)
+        finally:
+            buffered = self._entry_access_log
+            self._entry_access_log = None
+            if buffered:
+                self._append_access_log("".join(buffered))
 
     def do_GET(self):
-        with db.request_scope():
-            self.dispatch("GET")
+        self._dispatch_with_entry_access_log("GET")
 
     def do_HEAD(self):
         original_wfile = self.wfile
@@ -27796,8 +27827,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             self.wfile = _HeadBodySink(original_wfile)
 
     def do_POST(self):
-        with db.request_scope():
-            self.dispatch("POST")
+        self._dispatch_with_entry_access_log("POST")
 
     def dispatch(self, method):
         self.parsed = urlparse(self.path)
@@ -27807,6 +27837,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         try:
             if self.parsed.path.startswith("/assets/"):
                 return self.serve_asset()
+            if self.parsed.path == "/favicon.ico":
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                return
             if re.fullmatch(r"/MP_verify[A-Za-z0-9_-]+\.txt", self.parsed.path):
                 return self.serve_wechat_verify_file()
             if self.parsed.path in {f"/{name}" for name in WECHAT_RECOVERY_VERIFY_FILENAMES}:
@@ -28692,16 +28727,17 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         </aside>"""
 
     def send_html(
-        self, content, status=200, headers=None, *, presentation_surface=None
+        self, content, status=200, headers=None, *, presentation_surface=None, defer_reminder_popup=False
     ):
         if self.user and '<div class="app-shell">' in content and "</body>" in content:
             reminder_sync = ""
             if can_access_module(self.user, "reminders"):
                 cookie_name = esc(self.reminder_popup_quiet_cookie_name())
                 reminder_sync = f'<span hidden data-reminder-sync-enabled="{cookie_name}"></span>'
+            reminder_popup = "" if defer_reminder_popup else self.global_reminder_popup_html()
             content = content.replace(
                 "</body>",
-                reminder_sync + self.global_reminder_popup_html() + self.assistant_widget_html() + "</body>",
+                reminder_sync + reminder_popup + self.assistant_widget_html() + "</body>",
                 1,
             )
         content = self.prepare_html_content(
@@ -28764,6 +28800,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
     def redirect(self, location, cookie=None):
         self.send_response(303)
         self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
         if cookie:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
@@ -28875,7 +28912,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 <label>密码<input type="password" name="password" autocomplete="current-password" required></label>
                 <button class="primary full" type="submit">登录</button>
               </form></div>"""
-            return self.send_html(page("登录", body))
+            return self.send_html(page("登录", body, preload_dashboard_style=True))
         form, _ = parse_request_body(self)
         username = str(form.get("username", "")).strip().lower()
         user = db.one(
@@ -28894,12 +28931,17 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             db.audit(user, "login_failed", "auth", record_id=username, ip=self.client_address[0], device=self.headers.get("User-Agent"), status="failed", error_message=failure_reason)
             return self.send_html(page("登录", '<div class="error-page"><h1>登录失败</h1><p>用户名或密码不正确。</p><a class="primary button-link" href="/login">重新登录</a></div>'), 401)
         token, csrf = new_token(), new_token(20)
-        db.execute(
-            "INSERT INTO sessions(token,user_id,csrf_token,expires_at,created_at,last_seen_at) VALUES(?,?,?,?,?,?)",
-            (token, user["id"], csrf, expiry_iso(1), now_iso(), now_iso()),
-        )
-        db.execute("UPDATE users SET last_login_at=?,last_login_ip=? WHERE id=?", (now_iso(), self.client_address[0], user["id"]))
-        db.audit(user, "login_success", "auth", ip=self.client_address[0], device=self.headers.get("User-Agent"), status="success")
+        signed_in_at = now_iso()
+        ip = self.client_address[0]
+        with db.transaction() as connection:
+            connection.execute(
+                "INSERT INTO sessions(token,user_id,csrf_token,expires_at,created_at,last_seen_at) VALUES(?,?,?,?,?,?)",
+                (token, user["id"], csrf, expiry_iso(1), signed_in_at, signed_in_at),
+            )
+            connection.execute("UPDATE users SET last_login_at=?,last_login_ip=? WHERE id=?",
+                               (signed_in_at, ip, user["id"]))
+            db.audit(user, "login_success", "auth", ip=ip, device=self.headers.get("User-Agent"),
+                     status="success", connection=connection)
         return self.redirect("/", f"aaie_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400")
 
     def logout(self, method):
@@ -32174,6 +32216,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return self.redirect("/", view_mode_cookie("desktop"))
         if self.request_view_mode() == MOBILE_MODE:
             return self.mobile_dashboard(method)
+        if (method == "GET" and self.query.get("view") != ["complete"]
+                and self.business_changes_enabled()):
+            return self.dashboard_page(self.dashboard_loading_html(), deferred=True)
         from dashboard_read_context import DashboardReadContext
 
         with DashboardReadContext(db) as read_context:
@@ -32365,6 +32410,37 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         """
         return self.send_html(page(f"{period_label}{title}明细", body, self.user, self.csrf, "dashboard", nas.status()))
 
+    def dashboard_page(self, overview_html, *, deferred=False):
+        status = {"mode": getattr(STAGING, "mode", "unknown"), "pending": True} if deferred else nas.status()
+        sync_script = BUSINESS_CHANGE_REFRESH_SCRIPT if deferred else ""
+        body = f"""
+        <link rel="stylesheet" href="/assets/dashboard-workflow-distribution-chart-v1.css?v=12">
+        <link rel="stylesheet" href="/assets/dashboard-signed-institution-structure-chart-v1.css?v=5">
+        <link rel="stylesheet" href="/assets/student-lifecycle-phase6.css?v=4">
+        <script defer src="/assets/student-lifecycle-phase6.js?v=2"></script>
+        <section class="dashboard-hero panel" data-dashboard-hero>
+          <div><span class="eyebrow">AAIE Operations</span><h2>工作台</h2><p>集中查看学生建档、材料审核、家长表单和签证提醒。</p></div>
+          <div class="dashboard-actions"><a class="primary button-link" href="/students/new">新建学生</a><a class="parent-link-action button-link" href="/parent-links">生成家长表单</a></div>
+        </section>
+        {overview_html}{sync_script}"""
+        message, kind = self.message()
+        return self.send_html(page("工作概览", body, self.user, self.csrf, "dashboard", status, message, kind),
+                              headers=[("Cache-Control", "private, no-store")],
+                              defer_reminder_popup=deferred)
+
+    def dashboard_loading_html(self):
+        return """
+        <section class="panel" data-dashboard-loading data-business-sync-fragment="dashboard-overview"
+                 data-business-sync-endpoint="/api/business-changes/snapshot?surface=dashboard_overview"
+                 aria-label="首页统计">
+          <p role="status" data-business-sync-status>正在加载首页统计…</p>
+          <div data-business-sync-controls hidden>
+            <button type="button" class="secondary compact" data-business-sync-refresh>重试</button>
+            <a href="/?view=complete">打开完整首页</a>
+          </div>
+          <noscript><a href="/?view=complete">打开完整首页</a></noscript>
+        </section>"""
+
     def _dashboard_read_snapshot(self, method, read_context, *, fragment_only=False, stage_students=None):
         melbourne_today = datetime.now(ZoneInfo("Australia/Melbourne")).date()
         final_workflow_stage = WORKFLOW_STAGES[-1][0]
@@ -32451,37 +32527,23 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 ) + "</p>"
         signed_institution_structure = dashboard_signed_institution_structure_data()
         signed_institution_structure_html = dashboard_signed_institution_structure_chart_html(signed_institution_structure)
-        dashboard_workflow_chart_css = '<link rel="stylesheet" href="/assets/dashboard-workflow-distribution-chart-v1.css?v=12">'
-        dashboard_signed_institution_css = '<link rel="stylesheet" href="/assets/dashboard-signed-institution-structure-chart-v1.css?v=5">'
         initial_snapshot_attribute = ""
-        stage_chart_snapshot = None
         if not fragment_only:
             from business_changes.runtime import enabled
             if enabled(read_context.connection):
-                from business_changes.contracts import Subject
+                from business_change_sync import DASHBOARD_OVERVIEW_SUBJECTS
                 from business_changes.snapshots import rendered_snapshot_hint, read_authorization_context
                 initial_snapshot = rendered_snapshot_hint(
-                    read_context.connection, (Subject('dashboard', 'overview'),),
-                    can_read=lambda subject: can_access_module(self.user, 'dashboard'),
+                    read_context.connection, DASHBOARD_OVERVIEW_SUBJECTS,
+                    can_read=lambda subject: can_access_module(self.user, "dashboard"),
                     authorization_context=read_authorization_context(read_context.connection, self.user),
                 )
                 initial_snapshot_attribute = ' data-business-sync-initial-snapshot="' + esc(json.dumps(initial_snapshot)) + '"'
-                stage_chart_snapshot = rendered_snapshot_hint(
-                    read_context.connection, (Subject('dashboard', 'workflow'),),
-                    can_read=lambda subject: can_access_module(self.user, 'dashboard'),
-                )
         stage_chart_html = dashboard_workflow_distribution_chart_html(
-            application_stage_students, canonical=is_workflow_v2_active(db),
-            initial_snapshot=stage_chart_snapshot,
+            application_stage_students, canonical=is_workflow_v2_active(db), part_of_overview=True,
         )
         body = f"""
         <div style="display:contents" data-business-sync-fragment="dashboard-overview" data-business-sync-endpoint="/api/business-changes/snapshot?surface=dashboard_overview"{initial_snapshot_attribute}>
-        {dashboard_workflow_chart_css}
-        {dashboard_signed_institution_css}
-        <section class="dashboard-hero panel">
-          <div><span class="eyebrow">AAIE Operations</span><h2>工作台</h2><p>集中查看学生建档、材料审核、家长表单和签证提醒。</p></div>
-          <div class="dashboard-actions"><a class="primary button-link" href="/students/new">新建学生</a><a class="parent-link-action button-link" href="/parent-links">生成家长表单</a></div>
-        </section>
         {kpi_cards_html}
         {signed_institution_structure_html}
         <div class="dashboard-chart-grid">
@@ -32491,8 +32553,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         </div></div>"""
         if fragment_only:
             return body
-        message, kind = self.message()
-        self.send_html(page("工作概览", body, self.user, self.csrf, "dashboard", nas.status(), message, kind))
+        return self.dashboard_page(body)
 
     def api_topbar_status(self, method):
         if method != "GET":
@@ -32501,7 +32562,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         active = active_users_snapshot()
         overall_ok = bool(health.get("overall_ok"))
         data_mode = health.get("data_mode") or {}
-        return self.json_response({
+        response = {
             "health": {
                 "headline": health["headline"],
                 "overall_ok": overall_ok,
@@ -32514,7 +32575,13 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 "symbol": health.get("symbol", "OK" if overall_ok else "!"),
             },
             "active_users": active,
-        })
+        }
+        if self.query.get("dashboard_nas") == ["1"]:
+            from ui import nas_status_presentation
+            status = nas.status()
+            label, warning = nas_status_presentation(status)
+            response["nas"] = {"label": label, "warning": warning, "ready": bool(status.get("ready"))}
+        return self.json_response(response)
 
     def parent_activity_latest_cursor(self):
         row = db.one(
@@ -87013,7 +87080,7 @@ from visa_evidence_candidate import VisaEvidenceCandidateMixin
 from visa_workspace_candidate import VisaWorkspaceCandidateMixin
 
 
-from business_change_sync import BusinessChangeSyncMixin
+from business_change_sync import BUSINESS_CHANGE_REFRESH_SCRIPT, BusinessChangeSyncMixin
 
 
 class CRMHandler(BusinessChangeSyncMixin, VisaWorkspaceCandidateMixin, VisaFormsCandidateMixin, VisaEvidenceCandidateMixin, CRMLegacyHandler):
@@ -87607,6 +87674,44 @@ def start_application_status_reconciliation():
     return stop
 
 
+def warm_dashboard_reads():
+    """Prime SQLite and filesystem pages before the managed Admin becomes ready."""
+    from dashboard_read_context import DashboardReadContext
+    from business_changes.runtime import enabled
+
+    started = time.perf_counter()
+    try:
+        with DashboardReadContext(db) as context:
+            connection = context.connection
+            if enabled(connection):
+                load_application_stage_distribution(connection, read_context=context, cycles_only=True)
+            # Walk the same pages auth needs to read or modify before its first durable commit.
+            connection.execute("SELECT id, role_id FROM users NOT INDEXED").fetchall()
+            connection.execute("SELECT id, name FROM roles NOT INDEXED").fetchall()
+            connection.execute("SELECT 1 FROM sessions ORDER BY rowid DESC LIMIT 1").fetchone()
+            connection.execute("SELECT 1 FROM sessions ORDER BY token LIMIT 4096").fetchall()
+            connection.execute("SELECT 1 FROM audit_logs ORDER BY rowid DESC LIMIT 1").fetchone()
+            audit_indexes = {row["name"] for row in connection.execute("PRAGMA index_list(audit_logs)")}
+            if "idx_audit_created" in audit_indexes:
+                connection.execute(
+                    "SELECT 1 FROM audit_logs INDEXED BY idx_audit_created ORDER BY created_at DESC LIMIT 1"
+                ).fetchone()
+            if "idx_audit_action_contract" in audit_indexes:
+                connection.execute(
+                    "SELECT 1 FROM audit_logs INDEXED BY idx_audit_action_contract "
+                    "WHERE action_type='login_success' AND contract_id='' ORDER BY rowid DESC LIMIT 1"
+                ).fetchone()
+            if "idx_audit_module_action" in audit_indexes:
+                connection.execute(
+                    "SELECT 1 FROM audit_logs INDEXED BY idx_audit_module_action "
+                    "WHERE module_name='auth' AND action_type='login_success' ORDER BY rowid DESC LIMIT 1"
+                ).fetchone()
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        append_service_log("admin", "dashboard_read_warmup_failed", type(exc).__name__)
+    else:
+        append_service_log("admin", "dashboard_read_warmup", elapsed_ms=round((time.perf_counter() - started) * 1000, 1))
+
+
 def run_server(
     host,
     port,
@@ -87615,8 +87720,11 @@ def run_server(
     safe_production=False,
     startup_preflight_done=False,
 ):
+    from contextlib import nullcontext
+
     global SAFE_PRODUCTION_ACTIVE
     previous_safe_production = SAFE_PRODUCTION_ACTIVE
+    wal_reader = None
     SAFE_PRODUCTION_ACTIVE = bool(safe_production)
     try:
         managed = getattr(STAGING, "runtime_configuration", None)
@@ -87655,18 +87763,29 @@ def run_server(
             except Exception as exc:
                 append_service_log(service, "reminder_engine_startup_error", repr(exc))
         append_service_log(service, "startup_requested", host=host, port=port, version=VERSION, pid=os.getpid())
+        startup_notices = []
+        admin_lan_url = None
         if service in {"admin", "parent"}:
-            for notice in wechat_oauth_startup_messages():
+            # Startup reads must not checkpoint the retained WAL as a last writer closes.
+            startup_snapshot = db.read_snapshot() if managed is not None else nullcontext()
+            with startup_snapshot:
+                startup_notices = wechat_oauth_startup_messages()
+                if service == "admin":
+                    admin_lan_url = crm_admin_lan_url()
+            for notice in startup_notices:
                 append_service_log(service, "wechat_oauth_startup_notice", notice)
+        if managed is not None and service == "admin":
+            wal_reader = db.runtime_wal_reader
+            wal_reader.start()
+            warm_dashboard_reads()
         server = ReusableThreadingHTTPServer((host, port), CRMHandler)
         server.service_mode = service
         print(f"AAIE CRM {VERSION} ({service})")
         print(f"Open http://{host}:{server.server_port}/")
-        if service in {"admin", "parent"}:
-            for notice in wechat_oauth_startup_messages():
-                print(f"WeChat OAuth: {notice}")
+        for notice in startup_notices:
+            print(f"WeChat OAuth: {notice}")
         if service == "admin":
-            print(f"CRM Admin LAN URL: {crm_admin_lan_url()}")
+            print(f"CRM Admin LAN URL: {admin_lan_url}")
             print("Cloudflare must not point to CRM Admin 8780.")
         if service == "parent":
             print("Parent Form Portal should remain on 127.0.0.1:8781 for Cloudflare.")
@@ -87691,7 +87810,11 @@ def run_server(
             server.server_close()
             append_service_log(service, "server_closed", pid=os.getpid())
     finally:
-        SAFE_PRODUCTION_ACTIVE = previous_safe_production
+        try:
+            if wal_reader is not None:
+                wal_reader.stop()
+        finally:
+            SAFE_PRODUCTION_ACTIVE = previous_safe_production
 
 
 def main():

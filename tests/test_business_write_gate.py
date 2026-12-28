@@ -1,4 +1,5 @@
 """Isolated real SQLite and flock gate tests; no app import or Production paths."""
+from contextlib import closing
 import json
 import multiprocessing
 import os
@@ -60,6 +61,65 @@ class GateTests(unittest.TestCase):
             with self.subTest(sql=sql),self.gate.operation('auth'),sqlite3.connect(self.db) as c:
                 with self.assertRaises(module.MaintenanceError):c.execute(sql)
         with self.gate.operation('auth'),sqlite3.connect(self.db) as c:c.execute('DELETE FROM sessions WHERE token=?',('s',))
+    def test_idle_wal_reader_releases_before_restore_and_does_not_hold_the_gate(self):
+        from database import Database
+
+        with closing(sqlite3.connect(self.db)) as connection:
+            self.assertEqual("wal", connection.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+        reader = Database(self.db).runtime_wal_reader
+        reader.start()
+        try:
+            self.assertTrue(reader._thread.is_alive())
+            first = reader._thread
+            closed = self.gate.enable(timeout=.5)
+            self.assertEqual("CLOSED", closed["state"])
+            with reader.paused():
+                self.assertFalse(first.is_alive())
+                self.assertIsNone(reader._thread)
+            self.assertTrue(reader._thread.is_alive())
+            self.assertIsNot(reader._thread, first)
+            self.gate.disable(expected_generation=closed["generation"], release_verified=True)
+            with sqlite3.connect(self.db) as connection:
+                connection.execute("UPDATE business SET value='current'")
+                self.assertEqual("current", connection.execute("SELECT value FROM business").fetchone()[0])
+        finally:
+            reader.stop()
+        self.assertIsNone(reader._thread)
+
+    def test_login_audit_shares_commit_and_rollback_under_auth_gate(self):
+        from database import Database
+
+        columns = (
+            "user_id", "username", "module_name", "module_key", "record_id", "file_path", "old_value",
+            "new_value", "student_id", "contract_id", "ip_address", "user_agent", "device_info",
+            "status", "error_message", "created_at",
+        )
+        with sqlite3.connect(self.db) as connection:
+            for column in columns:
+                connection.execute(f"ALTER TABLE audit_logs ADD COLUMN {column} TEXT")
+        self.gate.enable()
+        database = Database(self.db)
+        user = {"id": 1, "username": "fixture"}
+
+        def record_login(connection):
+            connection.execute("INSERT INTO sessions VALUES(?,?,?)", ("test-token", "now", 1))
+            connection.execute("UPDATE users SET last_login_at='now' WHERE id=1")
+            database.audit(user, "login_success", "auth", connection=connection)
+
+        with self.gate.operation("auth"), database.request_scope():
+            with self.assertRaisesRegex(RuntimeError, "abort login"):
+                with database.transaction() as connection:
+                    record_login(connection)
+                    raise RuntimeError("abort login")
+            self.assertEqual(0, database.one("SELECT count(*) FROM sessions")[0])
+            self.assertEqual("old", database.one("SELECT last_login_at FROM users WHERE id=1")[0])
+            self.assertEqual(0, database.one("SELECT count(*) FROM audit_logs")[0])
+            with database.transaction() as connection:
+                record_login(connection)
+            self.assertEqual(1, database.one("SELECT count(*) FROM sessions")[0])
+            self.assertEqual("now", database.one("SELECT last_login_at FROM users WHERE id=1")[0])
+            self.assertEqual("login_success", database.one("SELECT action_type FROM audit_logs")[0])
+
     def test_cached_cursor_and_script_cannot_cross_enable(self):
         c=sqlite3.connect(self.db,isolation_level=None);cursor=c.cursor()
         cursor.execute('UPDATE business SET value=?',('first',))

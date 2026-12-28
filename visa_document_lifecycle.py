@@ -5,7 +5,7 @@ from pathlib import Path
 from visa_documents_candidate import _row, _rows, propose_letter
 from visa_document_metadata import LEGACY
 from visa_processing_dates import parse_processing_dates, processing_summary, _field, _metrics
-from snapshot_read_cache import memoized_read
+from snapshot_read_cache import dashboard_snapshot_cache, memoized_read
 
 SINGLE_ACTIVE = {'grant_letter', 'immi_acknowledgment'}
 KIND_CATEGORY = {'bridging_visa':'bridging_visa', 'grant':'grant_letter', 'refusal':'refusal_letter', 'lodgement_receipt':'immi_acknowledgment', 'medical':'health_examination'}
@@ -44,6 +44,19 @@ def _columns(conn, table):
         row[1] for row in conn.execute(f'PRAGMA table_info({table})')))
 
 
+def current_result_row(conn, case_id):
+    """Read the current result live or from the owning dashboard transaction."""
+    cache = dashboard_snapshot_cache(conn)
+    if cache is None or type(case_id) is not int:
+        return _row(conn, "SELECT * FROM visa_result_status_current WHERE visa_case_id=?", (case_id,))
+    if "visa_current_results" not in cache:
+        cache["visa_current_results"] = {
+            row["visa_case_id"]: row for row in _rows(conn, "SELECT * FROM visa_result_status_current")
+        }
+    row = cache["visa_current_results"].get(case_id)
+    return dict(row) if row is not None else None
+
+
 def _batches(values):
     values = tuple(dict.fromkeys(values))
     for offset in range(0, len(values), 400):
@@ -60,7 +73,8 @@ def active_documents(conn, case_id):
 
 
 def _active_documents(conn, case_id):
-    case = _row(conn, 'SELECT * FROM visa_cases WHERE id=?', (case_id,))
+    case = memoized_read(conn, ('visa_case_record', case_id),
+                         lambda: _row(conn, 'SELECT * FROM visa_cases WHERE id=?', (case_id,)))
     if not case or case.get('archived_at'):
         return []
     present = tables(conn)
@@ -201,7 +215,8 @@ def _latest_letter_extraction(conn, case_id, document_id):
 
 
 def case_projection(conn, case_id, *, read_text=None, grant_date_only=False):
-    case = _row(conn, 'SELECT * FROM visa_cases WHERE id=?', (case_id,))
+    case = memoized_read(conn, ('visa_case_record', case_id),
+                         lambda: _row(conn, 'SELECT * FROM visa_cases WHERE id=?', (case_id,)))
     docs = active_documents(conn, case_id)
     present = tables(conn)
     processing = processing_summary(conn,case_id) if 'visa_processing_date_revisions' in present else {'fields':{k:_field() for k in ('acknowledge_sent_on','health_exam_date','grant_sent_on','medical_completed_date')}}
@@ -315,7 +330,7 @@ def case_projection(conn, case_id, *, read_text=None, grant_date_only=False):
     # legacy case.status is not an override, and a Granted override still
     # requires current confirmed Grant evidence after a source is withdrawn.
     if 'visa_result_status_current' in present:
-        current = _row(conn, 'SELECT * FROM visa_result_status_current WHERE visa_case_id=?', (case_id,))
+        current = current_result_row(conn, case_id)
         if current and current.get('manual_override'):
             manual_result = current.get('effective_result')
             if manual_result in {'Pending', 'Refused', 'Withdrawn'}:

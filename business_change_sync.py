@@ -4,8 +4,10 @@ No app imports or database effects at import time. Existing authentication,
 CSRF and module authorization remain the owning handler's responsibility.
 """
 from collections import Counter
+from datetime import datetime
 import re
 import uuid
+from zoneinfo import ZoneInfo
 
 from business_changes.contracts import Subject
 from business_changes.registry import Registry
@@ -13,7 +15,10 @@ from business_changes.runtime import enabled
 from business_changes.schema import SchemaUnavailable
 from business_changes.snapshots import read_snapshot,MinimumVersionUnavailable
 from business_changes.versions import version_of
-from business_changes.read_admission import limit_snapshot_reads
+from business_changes.read_admission import SnapshotBusy, limit_snapshot_reads, read_dashboard_entry, snapshot_busy
+
+BUSINESS_CHANGE_REFRESH_SCRIPT = '<script defer src="/assets/business-change-refresh.js?v=14"></script>'
+DASHBOARD_OVERVIEW_SUBJECTS = (Subject("dashboard", "overview"), Subject("dashboard", "workflow"))
 
 
 class BusinessChangeSyncMixin:
@@ -532,7 +537,7 @@ class BusinessChangeSyncMixin:
         if (getattr(self,'user',None) and owned_shell and '</body>' in content
                 and not re.search(r'''<script\b[^>]*\bsrc=["']/assets/business-change-refresh\.js(?:\?[^"']*)?["']''',content)
                 and self.business_changes_enabled()):
-            content=content.replace('</body>','<script defer src="/assets/business-change-refresh.js?v=9"></script></body>',1)
+            content=content.replace('</body>', BUSINESS_CHANGE_REFRESH_SCRIPT + '</body>', 1)
         return super().send_html(content,status,headers,**kwargs)
 
     def business_change_versions(self,method):
@@ -579,26 +584,38 @@ class BusinessChangeSyncMixin:
                 row=connection.execute('SELECT student_id FROM visa_cases WHERE id=? AND archived_at IS NULL',(int(scope.identifier),)).fetchone()
                 if row is None or surface=='student_visa_case' and str(row[0] or '')!=str((self.query.get('student_id') or [''])[0]):
                     raise LookupError('case_not_found')
-            if surface=='dashboard_overview':
+            if surface in {'dashboard_overview', 'mobile_dashboard_overview'}:
                 from business_changes.snapshots import read_authorization_context
                 return {'authorization_context':read_authorization_context(connection,self.user)}
             return {}
         try:
             if not self.business_changes_enabled():return self.json_response({'ok':False,'code':'sync_not_enabled'},503)
-            result=read_snapshot(g['db'],(scope,),can_read=lambda item:item==scope,
+            subjects = DASHBOARD_OVERVIEW_SUBJECTS if surface == 'dashboard_overview' else (scope,)
+            result=read_snapshot(g['db'],subjects,can_read=lambda item:item in subjects,
                 load=load,minimum_versions={scope:minimum})
         except LookupError:return self.json_response({'ok':False,'code':'subject_not_found'},404)
         except MinimumVersionUnavailable:return self.json_response({'ok':False,'code':'revision_not_visible'},409)
         except SchemaUnavailable:return self.json_response({'ok':False,'code':'sync_schema_unavailable'},503)
         packet={'versions':result['versions'],'as_of':result['as_of']}
-        if surface=='dashboard_overview':packet['authorization_context']=result['data']['authorization_context']
+        if surface in {'dashboard_overview', 'mobile_dashboard_overview'}:packet['authorization_context']=result['data']['authorization_context']
         return self.json_response(packet)
 
+    def business_change_snapshot(self, method):
+        initial_dashboard = (
+            method == "GET" and self.user and self.user.get("_session_token")
+            and self.query.get("surface") == ["dashboard_overview"]
+            and self.query.get("dashboard_wait") == ["1"]
+            and self.query.get("dashboard_entry") == ["1"]
+        )
+        if initial_dashboard:
+            return self._business_change_snapshot(method, dashboard_entry=True)
+        return self._limited_business_change_snapshot(method)
+
     @limit_snapshot_reads
-    def business_change_snapshot(self,method):
+    def _limited_business_change_snapshot(self, method):
         return self._business_change_snapshot(method)
 
-    def _business_change_snapshot(self,method):
+    def _business_change_snapshot(self, method, *, dashboard_entry=False):
         if method!='GET':return self.json_response({'ok':False,'code':'method_not_allowed'},405)
         if not self.user:return self.json_response({'ok':False,'code':'login_required'},401)
         g=self.business_change_runtime()
@@ -648,13 +665,27 @@ class BusinessChangeSyncMixin:
                     fragments={'dashboard-workflow':html}
                 data={'total':len(rows),'counts':counts,'fragments':fragments}
                 if not chart_only:
-                    data['review_issues']=self.business_change_visa_consistency_issues()
+                    data['review_issues']=self.business_change_visa_consistency_issues(connection=conn)
                 if surface=='dashboard_overview':
                     from business_changes.snapshots import read_authorization_context
                     data['authorization_context']=read_authorization_context(conn,self.user)
                 return data
-            result=read_snapshot(g['db'],(scope,),can_read=lambda subject:subject==scope and g['can_access_module'](self.user,module),
-                                 load=load,minimum_versions={scope:minimum})
+            subjects = DASHBOARD_OVERVIEW_SUBJECTS if surface == 'dashboard_overview' else (scope,)
+            def read():
+                return read_snapshot(g['db'], subjects,
+                                     can_read=lambda subject:subject in subjects and g['can_access_module'](self.user,module),
+                                     load=load, minimum_versions={scope:minimum})
+            if dashboard_entry:
+                from business_changes.snapshots import read_authorization_context
+                with g['db'].read_snapshot() as connection:
+                    revisions = tuple(version_of(connection, subject) for subject in subjects)
+                    authorization = read_authorization_context(connection, self.user)
+                key = (self.user["_session_token"], authorization, revisions, minimum,
+                       datetime.now(ZoneInfo("Australia/Melbourne")).date())
+                result = read_dashboard_entry(self, key, read)
+            else:
+                result = read()
+        except SnapshotBusy:return snapshot_busy(self)
         except MinimumVersionUnavailable:return self.json_response({'ok':False,'code':'revision_not_visible'},409)
         except SchemaUnavailable:return self.json_response({'ok':False,'code':'sync_schema_unavailable'},503)
         if surface=='dashboard_overview':result['authorization_context']=result['data']['authorization_context']
@@ -673,9 +704,13 @@ class BusinessChangeSyncMixin:
                 '<button type="button" class="secondary" data-business-sync-refresh>刷新数据</button> '
                 '<span role="status" data-business-sync-status></span></div>'+body+'</div>')
             counts={stage.key:stage.count for stage in data.stages}
-            return {'counts':counts,'total':sum(counts.values()),'fragments':{'mobile-dashboard-overview':html}}
-        return read_snapshot(g['db'],(scope,),can_read=lambda subject:subject==scope
+            from business_changes.snapshots import read_authorization_context
+            return {'counts':counts,'total':sum(counts.values()),'fragments':{'mobile-dashboard-overview':html},
+                    'authorization_context':read_authorization_context(connection,self.user)}
+        packet = read_snapshot(g['db'],(scope,),can_read=lambda subject:subject==scope
             and g['can_access_module'](self.user,'dashboard'),load=load,minimum_versions={scope:minimum})
+        packet['authorization_context'] = packet['data']['authorization_context']
+        return packet
 
     def business_change_mobile_snapshot(self):
         g=self.business_change_runtime()
@@ -696,7 +731,7 @@ class BusinessChangeSyncMixin:
         g=self.business_change_runtime()
         if not g['can_access_module'](self.user,'dashboard'):return self.deny_module_access('dashboard')
         packet=self.business_change_mobile_packet()
-        initial=g['esc'](json.dumps({key:packet[key] for key in ('etag','versions','as_of')},separators=(',',':')))
+        initial=g['esc'](json.dumps({key:packet[key] for key in ('etag','versions','as_of','authorization_context')},separators=(',',':')))
         body=packet['data']['fragments']['mobile-dashboard-overview'].replace('data-business-sync-fragment=',
             f'data-business-sync-initial-snapshot="{initial}" data-business-sync-fragment=',1)
         return self.send_html(self.mobile_shell('首页',body,'home'),headers=[('Cache-Control','no-store')])
@@ -816,11 +851,13 @@ class BusinessChangeSyncMixin:
             '<p>上传尚未审核生效，工作流不会因此自动完成。</p>'
             f'<ul>{"".join(links)}</ul>{limit}</div>')
 
-    def business_change_visa_consistency_issues(self,*,student_id=None,case_id=None):
+    def business_change_visa_consistency_issues(self,*,student_id=None,case_id=None,connection=None):
         g=self.business_change_runtime()
         if (not self.business_changes_enabled() or not g['can_access_module'](self.user,'visa')
                 or not g['allowed'](self.user,'students.view')):return ()
         from visa_business_state import visa_consistency_issues
+        if connection is not None:
+            return visa_consistency_issues(connection,student_id=student_id,case_id=case_id)
         from business_changes.snapshots import read_scope
         with read_scope(g['db']) as conn:
             return visa_consistency_issues(conn,student_id=student_id,case_id=case_id)

@@ -98,9 +98,10 @@ def load_transfer_v2_module_progress(projection) -> tuple[LifecycleModuleProgres
 
 
 def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
-    return connection.execute(
+    from snapshot_read_cache import memoized_read
+    return memoized_read(connection, ("lifecycle_module_table", table), lambda: connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
-    ).fetchone() is not None
+    ).fetchone() is not None)
 
 
 def _exists(
@@ -355,9 +356,12 @@ def _cycle_owned_facts(
         if facts.visa_decision:
             result["visa"].add("visa")
 
-    if _table_exists(connection, "coe_oshc") and "application_cycle_id" in {
-        str(row[1]) for row in connection.execute("PRAGMA table_info('coe_oshc')")
-    }:
+    from snapshot_read_cache import memoized_read
+    if _table_exists(connection, "coe_oshc") and "application_cycle_id" in memoized_read(
+        connection, ("lifecycle_coe_columns",), lambda: frozenset(
+            str(row[1]) for row in connection.execute("PRAGMA table_info('coe_oshc')")
+        ),
+    ):
         if _exists(
             connection,
             "coe_oshc",

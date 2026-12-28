@@ -211,6 +211,8 @@
       if (endpoint.origin !== win.location.origin) continue;
       const initialSnapshot = (() => { try { return JSON.parse(initial.dataset.businessSyncInitialSnapshot || 'null'); } catch (_) { return null; } })();
       const localRefresh = initial.dataset.businessSyncLocalRefresh !== undefined;
+      const dashboard = name === 'dashboard-overview';
+      const trackManualRefresh = localRefresh || dashboard;
       let refreshing = false;
       let latestStatus = {state: '', lastAppliedAsOf: initialSnapshot && initialSnapshot.as_of};
       const showStatus = () => {
@@ -224,20 +226,36 @@
         for (const node of ownedNodes(current, '[data-business-sync-status]')) {
           node.textContent = (refreshing ? '刷新中…' : (labels[state] || '')) + (stamp ? ' · 上次同步 ' + stamp : '');
         }
-        if (localRefresh) {
+        if (trackManualRefresh) {
           for (const button of ownedNodes(current, '[data-business-sync-refresh]')) {
             button.disabled = refreshing;
-            button.textContent = refreshing ? '刷新中…' : '刷新';
+            button.textContent = refreshing ? '刷新中…' : (current.dataset.dashboardLoading === undefined ? '刷新' : '重试');
           }
         }
       };
       const versionEndpoint = new URL(endpoint.href);
       versionEndpoint.pathname = '/api/business-changes/versions';
       const fetchPacket = (url, request) => fetchSnapshotPacket(win.fetch.bind(win), url, request);
+      const readSnapshot = request => {
+        const locks = dashboard && win.navigator && win.navigator.locks;
+        // Origin-local scheduling only. Each tab still fetches its own authorized snapshot.
+        if (locks) {
+          return locks.request('aaie-dashboard-overview', {signal: request.signal}, () => fetchPacket(endpoint.href, request));
+        }
+        if (dashboard) {
+          const queued = new URL(endpoint.href);
+          queued.searchParams.set('dashboard_wait', '1');
+          if (find(name)?.dataset.dashboardLoading !== undefined) {
+            queued.searchParams.set('dashboard_entry', '1');
+          }
+          return fetchPacket(queued.href, request);
+        }
+        return fetchPacket(endpoint.href, request);
+      };
       const controller = createRefreshController({
         initialSnapshot,
         channel:pageChannel,
-        lightweightVisibility:localRefresh || name === 'dashboard-overview',
+        lightweightVisibility:localRefresh || dashboard || name === 'mobile-dashboard-overview',
         intervalMs:5000,
         isVisible: () => {
           const current = find(name), panel = current && current.closest('[data-panel]');
@@ -245,7 +263,7 @@
         },
         readSnapshot:createVersionedReader({initialSnapshot,
           readVersions:request=>fetchPacket(versionEndpoint.href,request),
-          readSnapshot:request=>fetchPacket(endpoint.href,request)}),
+          readSnapshot}),
         canApply: () => {
           const current = find(name);
           return Boolean(current && (localRefresh ||
@@ -304,7 +322,7 @@
         }
       });
       controllers.set(name, {...controller, refreshFromButton() {
-        if (!localRefresh) return controller.refresh('manual');
+        if (!trackManualRefresh) return controller.refresh('manual');
         if (refreshing) return;
         refreshing = true;
         showStatus();
