@@ -111,6 +111,8 @@ def summary(r):
         return '已取消核对'
     if r['status'] == 'draft':
         return '已确认收款 · 资料待补（待核实）' if r['claimed_received'] else '收款待核实'
+    if r.get('currency_code') == 'CNY' and r['settled_aud_cents'] is None:
+        return '已收款（原币已核对）'
     if r['agreed_aud_cents'] is None or r['settled_aud_cents'] is None:
         return '已收款 · AUD 待核对'
     return '历史已收清' if r['settled_aud_cents'] >= r['agreed_aud_cents'] else '历史部分收款'
@@ -235,6 +237,13 @@ class HistoricalReceiptService:
     def save(self, data, key):
         self._authorize()
         payload = self._validate(data)
+        if 'service_subject' in data:
+            if payload['service_kind'] != 'other_application':
+                raise ValueError('仅其他申请服务费可编辑收费名称')
+            subject = str(data.get('service_subject') or '').strip()
+            if len(subject) > 160:
+                raise ValueError('收费名称不得超过160字')
+            payload['service_subject'] = subject or None
         try:
             expected = int(data.get('expected_revision', 0))
         except (TypeError, ValueError):

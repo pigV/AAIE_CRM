@@ -88,6 +88,16 @@ def directory_cases(connection, active_filter, query):
     if active_filter not in ('all', 'open', 'closed') or not available(connection):
         return []
     pattern = '%' + query.replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
+    from revenue.historical_receipts import available as historical_available
+    approved_duplicate = ""
+    if historical_available(connection):
+        approved_duplicate = """ AND NOT EXISTS (
+            SELECT 1 FROM revenue_independent_visa_allocations allocation
+            JOIN revenue_historical_receipts h ON h.payment_id=allocation.payment_id AND h.status='confirmed'
+            JOIN revenue_idempotency_receipts audit ON audit.aggregate_uid=h.uid
+                 AND audit.command_type='historical_collection_linked_to_independent_receipt'
+            WHERE allocation.fee_id=f.id AND h.service_kind='student_visa' AND h.visa_case_id IS NOT NULL
+        )"""
     return [row[0] for row in connection.execute("""
         SELECT v.id FROM visa_cases v JOIN visa_applicants a ON a.id=v.applicant_id
         LEFT JOIN revenue_independent_visa_fees f ON f.visa_case_id=v.id AND f.applicant_id=a.id
@@ -95,7 +105,7 @@ def directory_cases(connection, active_filter, query):
           AND (v.archived_at IS NULL OR f.id IS NOT NULL)
           AND (?='all' OR ?=CASE WHEN v.archived_at IS NULL THEN 'open' ELSE 'closed' END)
           AND (a.name LIKE ? ESCAPE '!' OR 'Visa Case #'||v.id LIKE ? ESCAPE '!')
-        ORDER BY v.id DESC""", (active_filter, active_filter, pattern, pattern))]
+        """ + approved_duplicate + " ORDER BY v.id DESC", (active_filter, active_filter, pattern, pattern))]
 
 
 def directory_rows(connection, ids):

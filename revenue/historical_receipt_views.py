@@ -97,7 +97,13 @@ def _editor(data, csrf, token, record=None, *, new_label="新增历史收款核�
 
     cycles = [(str(c['id']), f"周期 #{c['id']} · " + {'initial':'首次申请','transfer':'转学','progression':'升学','future':'未来申请'}.get(c['cycle_type'], c['cycle_type']) + (' · 已关闭' if c['status']=='closed' else ' · 进行中')) for c in data['cycles'] if editing or slots[str(c['id'])]]
     identity = select('application_cycle_id', '原申请周期', cycles, locked=editing)
-    identity += select('service_kind', '核对费用类别', list(kinds.items()), 'client_service', editing)
+    category = select('service_kind', '费用类别' if compact else '核对费用类别', list(kinds.items()), 'client_service', editing)
+    if 'other_application' in kinds:
+        subject_hidden = '' if record.get('service_kind') == 'other_application' else ' hidden'
+        subject_disabled = '' if not subject_hidden else ' disabled'
+        category += f'<label data-hcr-subject{subject_hidden}>收费名称<input name="service_subject" maxlength="160" value="{value("service_subject")}"{subject_disabled}></label>'
+    if not compact:
+        identity += category
     identity += select('contract_state', '历史合同情况', [('historical_missing','历史未生成 / 未找到'),('documented','原合同已记录'),('not_required','本项无需服务合同')], 'historical_missing')
     identity += f'<label data-hcr-visa>独立学生签证案件编号（签证项必填）<input name="visa_case_id" type="number" min="1" value="{value("visa_case_id")}"><small>仅关联本学生、本周期的500学生签证。</small></label>'
     receipt_confirmation = select('claimed_received', '收款确认', [('0','是否收款尚待核实'),('1','用户已确认收过款')], 0)
@@ -111,11 +117,12 @@ def _editor(data, csrf, token, record=None, *, new_label="新增历史收款核�
         else:
             payment += field
     payment += f'<label>实际收款日期<input name="received_date" type="date" value="{value("received_date")}"></label>'
-    payment += select('method_code','付款方式',[('', '待核实'),('au_personal_account','澳洲私人账号'),('au_company_account','澳洲公司账号'),('alipay','支付宝'),('wechat','微信'),('cn_personal_account','国内私人账户')])
+    payment += select('method_code', '付款方式',
+                      [('', '待核实'), *((code, method[1]) for code, method in CLIENT_PAYMENT_METHODS.items())])
     payment += '<p class="hcr-field-note" data-hcr-cny-note hidden>人民币按原币保存；AUD结算待单独核实，本轮不换算。</p>'
     source = f'<fieldset><legend>核对来源</legend><label>核对来源说明<textarea name="source_note" minlength="10" maxlength="2000" required rows="3">{value("source_note")}</textarea></label></fieldset>'
     if compact:
-        fields = f'''<fieldset><legend>收款资料</legend><div class="hcr-fields">{payment}</div></fieldset>
+        fields = f'''<fieldset><legend>收款资料</legend><div class="hcr-fields">{category}{payment}</div></fieldset>
         <details class="hcr-advanced"><summary>高级核对：收款确认、合同、周期与结算</summary>
         <fieldset><legend>归属与合同</legend><div class="hcr-fields">{identity}</div></fieldset>
         <fieldset><legend>收款事实与历史金额</legend><div class="hcr-fields">{receipt_confirmation}{historical_amounts}</div></fieldset>{source}</details>'''
@@ -130,7 +137,7 @@ def _editor(data, csrf, token, record=None, *, new_label="新增历史收款核�
         <input type="hidden" name="expected_revision" value="{record.get('revision',0)}"><input type="hidden" name="review_uid" value="{_e(uid)}">
         <p class="hcr-form-note">资料不齐可先保存。金额按历史事实核对，不按现价重算。</p>
         {fields}
-        <label>付款凭证（可后补）<input type="file" name="historical_evidence" accept=".pdf,.png,.jpg,.jpeg"><small>支持 PDF、PNG 和 JPG/JPEG，最大 20 MB。</small></label>
+        <label>付款凭证（可后补）<input type="file" name="historical_evidence" accept=".pdf,.png,.jpg,.jpeg,.pic"><small>支持 PDF、PNG 和 JPEG 图片，包括以 .pic 保存的图片，最大 20 MB。</small></label>
         <div class="hcr-form-footer"><span>保存草稿不会产生正式收款、费用或收据。</span><button class="hcr-button hcr-button--primary">保存待核实资料</button></div>
       </form></details>'''
 
@@ -228,7 +235,7 @@ def render(data, csrf, token, *, mobile=False, can_administer=False, can_record=
         document_rows.append('<div><dt>系统收据</dt><dd>'+('已生成' if r['system_receipt'] else '未生成（不自动补开）')+'</dd></div>')
         upload = ''
         if editable and r['status']!='cancelled':
-            upload = f'''<details class="hcr-upload" id="hcr-upload-{uid}"><summary>补充付款凭证或历史收据</summary><form method="post" enctype="multipart/form-data" action="/revenue/historical/evidence" class="hcr-form">{_hidden_security(csrf,token,uid+'evidence')}<input type="hidden" name="review_uid" value="{uid}"><label>资料类型<select name="evidence_kind"><option value="payment_evidence">付款凭证</option><option value="external_receipt">历史服务费收据</option></select></label><label>PDF或图片<input type="file" name="historical_evidence" accept=".pdf,.png,.jpg,.jpeg" required></label><button class="hcr-button hcr-button--secondary">保存凭证</button></form></details>'''
+            upload = f'''<details class="hcr-upload" id="hcr-upload-{uid}"><summary>补充付款凭证或历史收据</summary><form method="post" enctype="multipart/form-data" action="/revenue/historical/evidence" class="hcr-form">{_hidden_security(csrf,token,uid+'evidence')}<input type="hidden" name="review_uid" value="{uid}"><label>资料类型<select name="evidence_kind"><option value="payment_evidence">付款凭证</option><option value="external_receipt">历史服务费收据</option></select></label><label>PDF或图片<input type="file" name="historical_evidence" accept=".pdf,.png,.jpg,.jpeg,.pic" required></label><button class="hcr-button hcr-button--secondary">保存凭证</button></form></details>'''
         confirm = ''
         cancel_form = ''
         if editable and can_administer and r['status']=='draft':
@@ -252,7 +259,7 @@ def render(data, csrf, token, *, mobile=False, can_administer=False, can_record=
         content = ''.join(cards) or '<section class="revenue-panel hcr-empty">暂无历史收款核对记录。'+('可在下方保存已掌握的资料，暂缺信息可后补。' if editable and data['cycles'] else '请先查询学生。')+'</section>'
     new_link = '<a class="hcr-button hcr-button--secondary" href="#hcr-edit-new" data-hcr-disclose="hcr-edit-new">新增核对</a>' if new_editor else ''
     back = '/mobile/revenue/cases' if mobile else '/revenue/cases'
-    return f'''<link rel="stylesheet" href="/assets/revenue.css"><link rel="stylesheet" href="/assets/historical-receipts.css?v=20261123b"><main class="revenue-workspace hcr-workspace"><header class="revenue-panel hcr-page-heading"><div class="hcr-title-row"><div><h1>历史收款核对</h1><p>保留历史金额，分别核对收款事实、付款凭证与收据。</p></div><a class="hcr-back" href="{back}">返回收费与佣金档案</a></div><div class="hcr-toolbar">{identity}{search}{new_link}</div></header>{notice}{content}{new_editor}</main><script src="/assets/historical-receipts.js?v=20261123b" defer></script>'''
+    return f'''<link rel="stylesheet" href="/assets/revenue.css"><link rel="stylesheet" href="/assets/historical-receipts.css?v=20261123b"><main class="revenue-workspace hcr-workspace"><header class="revenue-panel hcr-page-heading"><div class="hcr-title-row"><div><h1>历史收款核对</h1><p>保留历史金额，分别核对收款事实、付款凭证与收据。</p></div><a class="hcr-back" href="{back}">返回收费与佣金档案</a></div><div class="hcr-toolbar">{identity}{search}{new_link}</div></header>{notice}{content}{new_editor}</main><script src="/assets/historical-receipts.js?v=20261230" defer></script>'''
 
 def render_case_summary(records, student_id, mobile=False):
     href = ('/mobile/revenue/historical-receipts' if mobile else '/revenue/historical-receipts') + '?' + urlencode({'student': student_id})

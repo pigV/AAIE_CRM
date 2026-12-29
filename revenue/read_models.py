@@ -14,6 +14,7 @@ from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 from canonical_acceptance import active_acceptance_predicate
+from revenue.legacy_collection_correction import effective_client_base
 from revenue.client_fee_rules import CLIENT_FEE_RULES_2026
 from revenue.client_payments import CLIENT_PAYMENT_METHODS, client_payment_method_options
 from revenue.client_refunds import client_cash_totals, fee_refund_totals, payment_refund_details, refunds_available
@@ -561,7 +562,7 @@ class RevenueReadModels:
             ),
             "billing": (
                 ("收费项目", "SELECT COUNT(*) FROM revenue_fee_items f JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id WHERE f.status!='cancelled' AND " + visible_case, None),
-                ("待收收费项目", "SELECT COUNT(*) FROM revenue_fee_items f JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id WHERE f.status!='cancelled' AND f.net_cents>COALESCE((SELECT SUM(a.allocated_base_cents) FROM revenue_client_payment_allocations a JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed' WHERE a.fee_item_id=f.id),0) AND " + visible_case, "/revenue/billing?filter=outstanding"),
+                ("待收收费项目", f"SELECT COUNT(*) FROM revenue_fee_items f JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id WHERE f.status!='cancelled' AND f.net_cents>COALESCE((SELECT SUM({effective_client_base('a')}) FROM revenue_client_payment_allocations a JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed' WHERE a.fee_item_id=f.id),0) AND " + visible_case, "/revenue/billing?filter=outstanding"),
                 ("客户收款", "SELECT COUNT(*) FROM revenue_client_payment_allocations a JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed' JOIN revenue_fee_items f ON f.id=a.fee_item_id JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id WHERE " + visible_case, None),
                 ("收据", "SELECT COUNT(*) FROM revenue_receipts", None),
                 ("退款", "SELECT COUNT(*) FROM revenue_refunds WHERE status='paid'", None),
@@ -776,8 +777,8 @@ class RevenueReadModels:
             case_parameters = (case_uid,) if case_uid else ()
             payment_options = []
             for row in self.connection.execute(
-                """SELECT f.id,f.uid,f.student_id,f.description,f.net_cents,c.uid case_uid,
-                          COALESCE((SELECT SUM(a.allocated_base_cents)
+                f"""SELECT f.id,f.uid,f.student_id,f.description,f.net_cents,c.uid case_uid,
+                          COALESCE((SELECT SUM({effective_client_base('a')})
                                       FROM revenue_client_payment_allocations a
                                      JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                                      WHERE a.fee_item_id=f.id),0) base_received_cents
@@ -1271,11 +1272,11 @@ class RevenueReadModels:
         )
         case_parameters = (case_uid,) if case_uid else ()
         rows = self.connection.execute(
-            """SELECT f.id,f.uid,f.student_id,f.description,f.net_cents,c.uid case_uid,
+            f"""SELECT f.id,f.uid,f.student_id,f.description,f.net_cents,c.uid case_uid,
                       COALESCE((SELECT SUM(da.allocated_cents)
                                   FROM revenue_discount_allocations da
                                  WHERE da.fee_item_id=f.id),0) discount_cents,
-                      COALESCE((SELECT SUM(a.allocated_base_cents)
+                      COALESCE((SELECT SUM({effective_client_base('a')})
                                   FROM revenue_client_payment_allocations a
                                  JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                                  WHERE a.fee_item_id=f.id),0) base_received_cents,
@@ -1973,8 +1974,8 @@ class RevenueReadModels:
         result = dict.fromkeys(("client_service_fee", "visa_service_fee"))
         other_count = 0
         rows = self.connection.execute(
-            """SELECT f.id,f.milestone_code,f.description,f.net_cents,
-                      COALESCE(SUM(a.allocated_base_cents) FILTER (WHERE p.id IS NOT NULL),0),
+            f"""SELECT f.id,f.milestone_code,f.description,f.net_cents,
+                      COALESCE(SUM({effective_client_base('a')}) FILTER (WHERE p.id IS NOT NULL),0),
                       COALESCE(SUM(a.gst_cents) FILTER (WHERE p.id IS NOT NULL),0),
                       (SELECT MAX(json_extract(item.value,'$.visa_case_id'))
                          FROM json_each(s.canonical_json,'$.items') item
@@ -2416,8 +2417,11 @@ class RevenueReadModels:
         ]
         return history, claim_history
 
-    def _student_education_label(self, student_id: str) -> str:
-        from student_context_display import student_education_label
+    def _student_education_label(self, student_id: str, *, cycle_id=None) -> str:
+        from student_context_display import approved_student_contexts, student_education_label
+        approved = approved_student_contexts(self.connection, (student_id,), cycle_id=cycle_id).get(student_id)
+        if approved:
+            return approved
         columns = self._columns('students')
         if 'application_stream' not in columns:
             return ''
@@ -2541,8 +2545,8 @@ class RevenueReadModels:
 
     def _billing_status(self, case_id: int, *, student_list: bool = False) -> str:
         totals = self.connection.execute(
-            """SELECT COUNT(*),COALESCE(SUM(f.net_cents),0),
-                      COALESCE(SUM((SELECT SUM(a.allocated_base_cents)
+            f"""SELECT COUNT(*),COALESCE(SUM(f.net_cents),0),
+                      COALESCE(SUM((SELECT SUM({effective_client_base('a')})
                                       FROM revenue_client_payment_allocations a
                                      JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                                      WHERE a.fee_item_id=f.id)),0)
@@ -2630,9 +2634,9 @@ class RevenueReadModels:
 
     def _client_receivable_cents(self) -> int:
         return self._scalar(
-            """SELECT COALESCE(SUM(
+            f"""SELECT COALESCE(SUM(
                        MAX(0,f.net_cents-COALESCE((
-                           SELECT SUM(a.allocated_base_cents)
+                           SELECT SUM({effective_client_base('a')})
                              FROM revenue_client_payment_allocations a
                             JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                             WHERE a.fee_item_id=f.id

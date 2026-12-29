@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from revenue.legacy_collection_correction import effective_client_base
 from revenue.access_policy import can_operate_revenue
 
 from contextlib import contextmanager
@@ -419,7 +420,7 @@ class ClientPaymentService:
             if unverified:
                 raise ValueError("该收费项目已有历史收款，GST分摊尚未明确，请先核对历史记录。")
             prior_base = int(self.connection.execute(
-                """SELECT COALESCE(SUM(a.allocated_base_cents),0)
+                f"""SELECT COALESCE(SUM({effective_client_base('a')}),0)
                      FROM revenue_client_payment_allocations a
                      JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                     WHERE a.fee_item_id=?""",

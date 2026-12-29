@@ -190,20 +190,21 @@ def _render_client_payment_form(
           <div><span>应收总额</span><strong data-preview-gross>AUD $0.00</strong></div>
         </section>
         <label class="revenue-action-form__wide">付款凭证 *（PNG、JPG/JPEG 或 PDF）
-          <input type="file" name="payment_evidence" accept=".png,.jpg,.jpeg,.pdf,image/png,image/jpeg,application/pdf" required>
+          <input type="file" name="payment_evidence" accept=".png,.jpg,.jpeg,.pic,.pdf,image/png,image/jpeg,application/pdf" required>
         </label>
         <p class="notice error revenue-action-form__wide" role="alert" aria-live="assertive" data-payment-error hidden></p>
         <button type="submit" class="primary">保存收款</button>
       </form></section>"""
 
 
-def _client_refund_controls(item, action, csrf, token, *, can_record):
+def _client_refund_controls(item, action, csrf, token, *, can_record, historical=False):
     history = []
     for refund in item.get("refunds") or []:
         document_uid = escape(str(refund["evidence_document_uid"]), quote=True)
+        refund_date = refund["refunded_at"] if historical else melbourne_datetime_display(refund["refunded_at"])
         history.append(
             f'<li><strong>{_currency_money(refund["currency_code"], refund["amount_cents"])}</strong>'
-            f' <span>{escape(melbourne_datetime_display(refund["refunded_at"]))}</span>'
+            f' <span>{escape(refund_date)}</span>'
             f'<p>{escape(refund["reason"])}</p>'
             f'<p>登记人 {escape(refund["operator"] or str(refund["recorded_by"]))} · '
             f'{escape(melbourne_datetime_display(refund["created_at"]))} · '
@@ -221,6 +222,11 @@ def _client_refund_controls(item, action, csrf, token, *, can_record):
     payment_uid = escape(str(item["payment_uid"]), quote=True)
     currency = escape(str(item["currency_code"]))
     maximum = f"{remaining // 100}.{remaining % 100:02d}"
+    received_date = escape(str(item['received_date']), quote=True)
+    date_field = f'<label>实际退款日期<input name="refunded_at" type="date" min="{received_date}" required></label>'
+    if not historical:
+        date_field = f'''<label>实际退款时间（墨尔本）<input name="refunded_at" type="datetime-local" min="{received_date}T00:00" required></label>
+        <label>夏令时偏移（仅在重复时段选择）<select name="melbourne_offset"><option value="">自动</option><option value="+11:00">AEDT · UTC+11</option><option value="+10:00">AEST · UTC+10</option></select></label>'''
     return refund_history + f"""
     <details class="revenue-refund-action">
       <summary>登记退款</summary>
@@ -229,10 +235,9 @@ def _client_refund_controls(item, action, csrf, token, *, can_record):
         <input type="hidden" name="payment_uid" value="{payment_uid}">
         <p class="revenue-action-form__wide">仅登记已完成的退款。可退余额 {_currency_money(item['currency_code'], remaining)}</p>
         <label>退款金额（{currency}）<input name="amount" type="number" min="0.01" max="{maximum}" step="0.01" required></label>
-        <label>实际退款时间（墨尔本）<input name="refunded_at" type="datetime-local" min="{escape(str(item['received_date']), quote=True)}T00:00" required></label>
-        <label>夏令时偏移（仅在重复时段选择）<select name="melbourne_offset"><option value="">自动</option><option value="+11:00">AEDT · UTC+11</option><option value="+10:00">AEST · UTC+10</option></select></label>
+        {date_field}
         <label class="revenue-action-form__wide">退款原因<textarea name="reason" maxlength="1000" required></textarea></label>
-        <label class="revenue-action-form__wide">退款凭证（PNG、JPG 或 PDF）<input name="refund_evidence" type="file" accept=".png,.jpg,.jpeg,.pdf" required></label>
+        <label class="revenue-action-form__wide">退款凭证（PNG、JPG 或 PDF）<input name="refund_evidence" type="file" accept=".png,.jpg,.jpeg,.pic,.pdf" required></label>
         <button type="submit" class="primary">确认登记退款</button>
       </form>
     </details>"""
@@ -1036,7 +1041,7 @@ def render_revenue_workspace_page(
                 editor = _editor(entry, csrf, action_token, new_label="添加收款记录", compact=True)
                 content += editor
                 if editor:
-                    collection_assets = '<link rel="stylesheet" href="/assets/historical-receipts.css?v=20261127b"><script src="/assets/historical-receipts.js?v=20261127" defer></script>'
+                    collection_assets = '<link rel="stylesheet" href="/assets/historical-receipts.css?v=20261127b"><script src="/assets/historical-receipts.js?v=20261230" defer></script>'
             historical = detail.get("historical_receipts") or []
             if historical:
                 from revenue.historical_receipt_views import money as historical_money
@@ -1624,6 +1629,13 @@ def render_revenue_case_workbench(
 
     def client_billing_content() -> str:
         cards = []
+        if data.get("pending_guardian"):
+            name = escape(data["pending_guardian"])
+            cards.append(
+                '<article class="revenue-billing-card">'
+                f'<h3>{name} · 590 陪读签证服务费</h3>'
+                '<p>正式转学周期建立后核对收费。</p></article>'
+            )
         for item in data.get("client_billing_summary") or []:
             add_payment = ""
             if not mobile and data.get("can_record_client_payment") and not item.get("allocation_pending") and int(item.get("outstanding_base_cents") or 0) > 0:
@@ -1682,6 +1694,22 @@ def render_revenue_case_workbench(
                 f'{net}{outstanding_field}'
                 f'</dl>{add_payment}{correction}</article>'
             )
+        from revenue.historical_receipts import service_label
+        for record in data.get("historical_collections") or []:
+            if record["status"] != "draft" or not record.get("service_subject"):
+                continue
+            label = escape(service_label(record))
+            amount = record.get("agreed_aud_cents")
+            if amount is not None and not record["claimed_received"]:
+                status = "历史应收 · " + _aud_money(amount)
+            elif record["service_kind"] == "guardian_590" and amount is None:
+                status = "历史收款及退款待补"
+            else:
+                continue
+            anchor = escape(record["uid"], quote=True)
+            cards.append('<article class="revenue-billing-card">'
+                         f'<h3>{label}</h3><p>{status}</p>'
+                         f'<a href="#historical-payment-{anchor}">查看收款与退款记录</a></article>')
         if cards:
             if not mobile and data.get("can_record_historical_receipts", data.get("can_administer", False)):
                 from revenue.historical_receipt_views import _editor
@@ -1785,9 +1813,21 @@ def render_revenue_case_workbench(
                 case_payment_controls(record, data.get("collection_entry") or {}, csrf, action_token, case_uid)
                 if can_record_history else ""
             )
+            refund = record.get("historical_refund")
+            review_uid = record.get("uid")
+            anchor = f' id="historical-payment-{escape(review_uid, quote=True)}"' if review_uid else ""
+            if refund:
+                anchor = f' id="payment-{escape(refund["payment_uid"], quote=True)}"'
+                controls += _client_refund_controls(refund, refund_action, csrf, action_token, historical=True,
+                    can_record=bool(refund_action) and not mobile and bool(data.get("can_record_client_refund")))
+            if (record["status"] == "draft" and record["service_kind"] == "guardian_590"
+                    and record.get("service_subject") and record.get("agreed_aud_cents") is None):
+                controls += '<details class="revenue-refund-history"><summary>退款记录</summary><p>待核对原收款及已退金额、日期和凭证。</p></details>'
+            is_receivable = record["status"] == "draft" and not record["claimed_received"] and record.get("agreed_aud_cents")
+            title = "历史应收" if is_receivable else "历史收款"
             payment_cards.append(
-                '<article class="revenue-payment-entry">'
-                f'<h4>历史收款 · {escape(kind)}</h4>'
+                f'<article class="revenue-payment-entry"{anchor}>'
+                f'<h4>{title} · {escape(kind)}</h4>'
                 + definition_list(case_payment_facts(record)) + controls + '</article>'
             )
         return (
@@ -1959,11 +1999,11 @@ def render_revenue_case_workbench(
     return f"""
     <link rel="stylesheet" href="/assets/revenue.css">
     <link rel="stylesheet" href="/assets/historical-receipts.css?v=20261127b">
-    <script src="/assets/historical-receipts.js?v=20261127" defer></script>
+    <script src="/assets/historical-receipts.js?v=20261230" defer></script>
     <script src="/assets/revenue-payment.js?v=20261210b" defer></script>
     <main class="revenue-workspace revenue-case-workbench{variant}" data-revenue-schema="{escape(str(data['schema_version']))}">
       <nav class="revenue-breadcrumb" aria-label="面包屑"><a href="{escape(home_href, quote=True)}">收入与佣金</a><span>/</span><a href="{escape(case_list_href, quote=True)}">收费与佣金档案</a></nav>
-      <header class="revenue-page-heading revenue-case-identity"><div><span class="revenue-eyebrow">{access_badge}</span><h1>{escape(str(data['title']))}</h1><p><strong>{_student_link(summary)}</strong><span>{escape(student_id)}</span></p></div><a class="revenue-back-link" href="{escape(case_list_href, quote=True)}">返回档案列表</a></header>
+      <header class="revenue-page-heading revenue-case-identity"><div><span class="revenue-eyebrow">{access_badge}</span><h1>{escape(str(data['title']))}</h1><p><strong>{_student_link(summary)}</strong>{_student_education_badge(summary)}<span>{escape(student_id)}</span></p></div><a class="revenue-back-link" href="{escape(case_list_href, quote=True)}">返回档案列表</a></header>
       <nav class="revenue-case-contexts" aria-label="权威业务上下文">{contexts}</nav>
       {actions}
       {historical_html}

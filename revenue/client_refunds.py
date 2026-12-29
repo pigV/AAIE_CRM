@@ -1,8 +1,9 @@
 """Record actual client refunds against the immutable receipt allocation."""
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import re
 from zoneinfo import ZoneInfo
 
+from revenue.legacy_collection_correction import effective_client_base
 from revenue.operational_visibility import RevenueOperationalVisibility
 from revenue.repository import RevenueRepository, new_uid
 
@@ -55,11 +56,65 @@ def payment_refund_details(connection, payments):
         by_uid[uid].update(refund_remaining_cents=0, refund_requires_review=True)
 
 
+def historical_refund_source(connection, payment_uid, case_uid):
+    from revenue.historical_receipts import available
+
+    if not refunds_available(connection) or not available(connection):
+        return None
+    return connection.execute(
+        """SELECT p.*,h.commercial_case_id,h.uid AS review_uid
+             FROM revenue_payments p
+             JOIN revenue_historical_receipts h ON h.payment_id=p.id AND h.status='confirmed'
+             JOIN revenue_commercial_cases c ON c.id=h.commercial_case_id
+            WHERE p.uid=? AND c.uid=? AND h.student_id=c.student_id
+              AND h.application_cycle_id=c.application_cycle_id
+              AND p.external_reference=h.uid
+              AND p.status='confirmed' AND p.payment_direction='received'
+              AND p.counterparty_kind='client'
+              AND NOT EXISTS (SELECT 1 FROM revenue_client_payment_allocations a WHERE a.payment_id=p.id)
+              AND """ + RevenueOperationalVisibility(connection).case_predicate("c"),
+        (payment_uid, case_uid),
+    ).fetchone()
+
+
+def historical_refund_details(connection, case_uid, records):
+    if not refunds_available(connection):
+        return
+    for record in records:
+        if record["status"] != "confirmed" or not record["payment_id"]:
+            continue
+        candidate = connection.execute("SELECT uid FROM revenue_payments WHERE id=?", (record["payment_id"],)).fetchone()
+        if not candidate:
+            continue
+        payment = historical_refund_source(connection, candidate["uid"], case_uid)
+        if not payment:
+            continue
+        rows = [dict(row) for row in connection.execute(
+            """SELECT r.*,d.uid AS evidence_document_uid,u.username AS operator
+                 FROM revenue_refunds r
+                 LEFT JOIN revenue_documents d ON d.id=r.evidence_document_id AND d.document_kind=?
+                 LEFT JOIN users u ON u.id=r.recorded_by
+                WHERE r.payment_uid=? AND r.status='paid'
+                ORDER BY julianday(r.refunded_at) DESC,r.id DESC""",
+            (EVIDENCE_KIND, payment["uid"]),
+        )]
+        complete = all(row["evidence_document_uid"] and row["recorded_by"] and row["refunded_at"]
+                       and row["currency_code"] == payment["currency_code"] for row in rows)
+        recorded = [row for row in rows if row["evidence_document_uid"] and row["recorded_by"]
+                    and row["refunded_at"] and row["currency_code"] == payment["currency_code"]]
+        record["historical_refund"] = dict(
+            payment_uid=payment["uid"], currency_code=payment["currency_code"],
+            received_date=payment["received_date"], refunds=recorded,
+            refund_remaining_cents=max(0, payment["amount_cents"] - sum(row["amount_cents"] for row in rows)),
+            refund_requires_review=not complete,
+        )
+
+
 def can_view_refund_evidence(connection, document_uid):
     if not refunds_available(connection):
         return False
     visible = RevenueOperationalVisibility(connection).case_predicate("c")
-    return bool(connection.execute(
+    current = connection.execute(
         """SELECT 1 FROM revenue_refunds r
              JOIN revenue_documents d ON d.id=r.evidence_document_id
              JOIN revenue_client_payment_allocations a ON a.id=r.client_payment_allocation_id
@@ -68,7 +123,25 @@ def can_view_refund_evidence(connection, document_uid):
              JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id
             WHERE d.uid=? AND d.document_kind=? AND r.status='paid' AND """ + visible,
         (document_uid, EVIDENCE_KIND),
-    ).fetchone())
+    ).fetchone()
+    if current:
+        return True
+    from revenue.historical_receipts import available
+
+    if not available(connection):
+        return False
+    candidates = connection.execute(
+        """SELECT p.uid,c.uid AS case_uid
+             FROM revenue_refunds r JOIN revenue_documents d ON d.id=r.evidence_document_id
+             JOIN revenue_payments p ON p.uid=r.payment_uid
+             JOIN revenue_historical_receipts h ON h.payment_id=p.id
+             JOIN revenue_commercial_cases c ON c.id=h.commercial_case_id
+            WHERE d.uid=? AND d.document_kind=? AND r.status='paid'
+              AND r.client_payment_allocation_id IS NULL
+              AND r.refunded_at IS NOT NULL AND r.recorded_by IS NOT NULL""",
+        (document_uid, EVIDENCE_KIND),
+    )
+    return any(historical_refund_source(connection, row["uid"], row["case_uid"]) for row in candidates)
 
 
 def fee_refund_totals(connection, fee_ids):
@@ -158,7 +231,7 @@ class ClientRefundService:
 
         def operation():
             payment = self.connection.execute(
-                """SELECT p.*,a.id AS allocation_id,a.allocated_base_cents,a.gst_cents,f.commercial_case_id
+                f"""SELECT p.*,a.id AS allocation_id,{effective_client_base('a')} AS allocated_base_cents,a.gst_cents,f.commercial_case_id
                      FROM revenue_payments p
                      JOIN revenue_client_payment_allocations a ON a.payment_id=p.id
                      JOIN revenue_fee_items f ON f.id=a.fee_item_id
@@ -215,6 +288,68 @@ class ClientRefundService:
                 aggregate_type="refund", payload=payload, actor_user_id=actor_user_id,
                 operation=operation,
             )
+
+    def record_historical(
+        self, *, payment_uid, case_uid, actual_amount_cents, refunded_at, reason,
+        evidence_document_uid, actor_user_id, actor_role, idempotency_key, actor_has_revenue_access=False,
+    ):
+        from revenue.access_policy import can_operate_revenue
+
+        if not can_operate_revenue(actor_role, actor_has_revenue_access):
+            raise PermissionError("Revenue module access is required")
+        if type(actual_amount_cents) is not int or not 0 < actual_amount_cents <= 2**63 - 1:
+            raise ValueError("请输入大于零的有效退款金额。")
+        reason = str(reason or "").strip()
+        if not reason or len(reason) > 1000:
+            raise ValueError("请输入退款原因（最多 1000 字）。")
+        try:
+            effective = date.fromisoformat(str(refunded_at or "")).isoformat()
+        except ValueError as exc:
+            raise ValueError("请输入实际退款日期。") from exc
+        if effective > datetime.fromisoformat(self.repository.now()).astimezone(MELBOURNE).date().isoformat():
+            raise ValueError("实际退款日期不能晚于今天。")
+        payload = dict(payment_uid=payment_uid, case_uid=case_uid, amount_cents=actual_amount_cents,
+                       refunded_at=effective, reason=reason, evidence_document_uid=evidence_document_uid)
+
+        def operation():
+            payment = historical_refund_source(self.connection, payment_uid, case_uid)
+            if not payment or effective < payment["received_date"]:
+                raise ValueError("请核对原历史收款归属及实际退款日期。")
+            paid, _, _, _ = paid_refund_totals(self.connection, payment_uid)
+            if paid + actual_amount_cents > payment["amount_cents"]:
+                raise ValueError("退款金额超过此笔收款的可退款余额。")
+            if self.connection.execute(
+                """SELECT 1 FROM revenue_refunds WHERE payment_uid=? AND status='paid'
+                      AND (evidence_document_id IS NULL OR refunded_at IS NULL
+                           OR currency_code IS NOT ? OR recorded_by IS NULL)""",
+                (payment_uid, payment["currency_code"]),
+            ).fetchone():
+                raise ValueError("此笔收款有缺少明细的历史实退记录，请先核对。")
+            document = self.connection.execute(
+                """SELECT id,sha256 FROM revenue_documents WHERE uid=? AND document_kind=?
+                     AND mime_type IN ('application/pdf','image/png','image/jpeg')""",
+                (evidence_document_uid, EVIDENCE_KIND),
+            ).fetchone()
+            if not document or self.connection.execute(
+                """SELECT 1 FROM revenue_refunds r JOIN revenue_documents d ON d.id=r.evidence_document_id
+                    WHERE r.payment_uid=? AND r.status='paid' AND d.sha256=?""",
+                (payment_uid, document["sha256"]),
+            ).fetchone():
+                raise ValueError("请提供该笔退款尚未使用的有效凭证。")
+            uid = new_uid("refund")
+            self.connection.execute(
+                """INSERT INTO revenue_refunds(uid,payment_uid,amount_cents,reason,evidence_document_id,
+                        status,created_at,currency_code,refunded_at,recorded_by)
+                    VALUES(?,?,?,?,?,'paid',?,?,?,?)""",
+                (uid, payment_uid, actual_amount_cents, reason, document["id"], self.repository.now(),
+                 payment["currency_code"], effective, actor_user_id),
+            )
+            self._ledger(uid, payment, actual_amount_cents, 0, 0, effective, actor_user_id)
+            return self.repository.require_by_uid("revenue_refunds", uid)
+
+        with self.repository.fee_write_transaction():
+            return self.repository.command(idempotency_key=idempotency_key, command_type="historical_refund_recorded",
+                aggregate_type="refund", payload=payload, actor_user_id=actor_user_id, operation=operation)
 
     def _ledger(self, uid, payment, actual, base, gst, effective, actor_user_id):
         components = (

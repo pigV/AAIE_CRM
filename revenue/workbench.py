@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+from revenue.legacy_collection_correction import effective_client_base
 from revenue.client_refunds import fee_refund_totals, payment_refund_details
 from revenue.first_year_tuition import first_year_records, school_components
 from revenue.read_models import RevenueReadModels, exception_code_label
@@ -162,6 +163,8 @@ class RevenueWorkbench:
         from revenue.historical_receipt_views import page_data
         collection_entry = page_data(self.connection, student_id, cycle_id=cycle_id)
         historical_collections = collection_entry["rows"]
+        from revenue.client_refunds import historical_refund_details
+        historical_refund_details(self.connection, case_uid, historical_collections)
         historical_payment_ids = {row["payment_id"] for row in historical_collections if row["payment_id"]}
         payments = [item for item in self._case_payments(case_id) if item["id"] not in historical_payment_ids]
         payment_ids = [int(row["id"]) for row in payments]
@@ -189,13 +192,27 @@ class RevenueWorkbench:
                 ) ORDER BY id DESC LIMIT 100""",
             (case_uid, case_id),
         )
+        from prior_materials import TRANSFER_PENDING_LABEL, pending_transfer_engagement
+        pending_transfer = (cycle and cycle.get("cycle_type") == "initial"
+                            and pending_transfer_engagement(self.connection, student_id, cycle_id))
+        cycle_label = self._cycle_business_label(cycle)
+        pending_guardian = ""
+        if pending_transfer:
+            from fields import non_parent_accompaniment_name
+            from student_lifecycle.transfer_state import load_student_transfer_state_map
+
+            transfer = load_student_transfer_state_map(self.connection, (student_id,)).get(student_id)
+            cycle_label = "转学申请 · 待启动" if transfer and transfer.state == "ready" else TRANSFER_PENDING_LABEL
+            profile = self._one("SELECT form_data_json FROM students WHERE student_id=?", (student_id,))
+            pending_guardian = non_parent_accompaniment_name(json.loads(profile["form_data_json"] or "{}"))
+
         business_summary = {
             "student_name": case_projection["student_name"],
-            "student_education_label": RevenueReadModels(self.connection)._student_education_label(student_id),
+            "student_education_label": RevenueReadModels(self.connection)._student_education_label(student_id, cycle_id=cycle_id),
             "student_id": student_id,
             "classification": case_projection["classification"],
             "business_type": case_projection["business_type"],
-            "application_cycle": self._cycle_business_label(cycle),
+            "application_cycle": cycle_label,
             "institution": case_projection["institution"],
             "intake": case_projection["intake"],
             "billing_status": case_projection["billing_status"],
@@ -217,6 +234,12 @@ class RevenueWorkbench:
                 "application/pdf", "image/png", "image/jpeg",
             }
         }
+        credited_totals = {}
+        for invoice in invoices:
+            corrected_id = invoice.get("correction_of_invoice_id")
+            if corrected_id and invoice["document_kind"] == "credit_note" and invoice["status"] == "issued":
+                key = (corrected_id, invoice["currency_code"])
+                credited_totals[key] = credited_totals.get(key, 0) + invoice["gross_cents"]
         historical_client_invoices = [
             {
                 "invoice_number": invoice["invoice_number"],
@@ -227,6 +250,7 @@ class RevenueWorkbench:
             }
             for invoice in invoices
             if invoice["document_kind"] == "client_invoice" and invoice["status"] == "issued"
+            and credited_totals.get((invoice["id"], invoice["currency_code"]), 0) < invoice["gross_cents"]
         ]
         evidence_records = [
             {
@@ -262,6 +286,7 @@ class RevenueWorkbench:
             "business_summary": business_summary,
             "contract_summary": contract_summary,
             "client_billing_summary": client_billing_summary,
+            "pending_guardian": pending_guardian,
             "client_payment_action": RevenueReadModels(self.connection)._workspace_action(
                 "billing", case_uid=case_uid) if fee_items else None,
             "payment_history": payment_history,
@@ -570,9 +595,9 @@ class RevenueWorkbench:
 
     def _case_payments(self, case_id):
         return self._rows(
-            """SELECT DISTINCT p.*,
+            f"""SELECT DISTINCT p.*,
                       CASE WHEN cf.commercial_case_id=? THEN cf.uid END AS client_fee_uid,
-                      ca.allocated_base_cents AS client_base_received_cents,
+                      {effective_client_base('ca')} AS client_base_received_cents,
                       ca.gst_cents AS client_gst_cents,
                       ca.method_code_snapshot AS client_payment_method,
                       ed.uid AS evidence_document_uid,
@@ -603,12 +628,12 @@ class RevenueWorkbench:
 
     def _client_fee_items(self, case_id):
         rows = self._rows(
-            """SELECT f.*,
+            f"""SELECT f.*,
                       (SELECT s.source_rule_uid FROM revenue_rule_snapshots s WHERE s.id=f.rule_snapshot_id) source_rule_uid,
                       COALESCE((SELECT SUM(da.allocated_cents)
                                   FROM revenue_discount_allocations da
                                  WHERE da.fee_item_id=f.id),0) discount_cents,
-                      COALESCE((SELECT SUM(a.allocated_base_cents)
+                      COALESCE((SELECT SUM({effective_client_base('a')})
                                   FROM revenue_client_payment_allocations a
                                   JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                                  WHERE a.fee_item_id=f.id),0) base_received_cents,

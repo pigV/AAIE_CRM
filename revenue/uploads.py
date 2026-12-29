@@ -98,6 +98,7 @@ def stage_revenue_upload(
     max_bytes: int = 20 * 1024 * 1024,
     encrypted_store=None,
     writable_mount=None,
+    payment_evidence=False,
 ) -> StagedRevenueUpload:
     filename = str(getattr(upload, "filename", "") or "")
     if (
@@ -110,14 +111,37 @@ def stage_revenue_upload(
         raise ValueError("请选择安全的文件名。")
     extension = Path(filename).suffix.lower()
     allowed = {str(item).lower() for item in allowed_extensions}
-    if extension not in allowed or extension not in MIME_BY_EXTENSION:
+    normalize_image = payment_evidence and extension in {".pic", ".png", ".jpg", ".jpeg"}
+    if not normalize_image and (extension not in allowed or extension not in MIME_BY_EXTENSION):
         raise ValueError("不支持此文件类型。")
     payload = getattr(upload, "data", None)
     if not isinstance(payload, bytes) or not payload:
         raise ValueError("上传文件不能为空。")
     if len(payload) > int(max_bytes):
         raise ValueError("上传文件超过大小限制。")
-    _validate_upload_identity(extension, getattr(upload, "content_type", ""), payload)
+    supplied_mime = getattr(upload, "content_type", "")
+    if normalize_image:
+        supplied = str(supplied_mime or "").split(";", 1)[0].strip().lower()
+        image_mimes = {"", "application/octet-stream", "image/jpeg", "image/jpg", "image/png"}
+        if extension == ".pic":
+            image_mimes.update({"image/pict", "image/x-pict"})
+        if supplied not in image_mimes:
+            raise ValueError("付款凭证必须是 PDF、PNG 或 JPEG 图片。")
+        try:
+            with Image.open(io.BytesIO(payload), formats=("PNG", "JPEG")) as image:
+                if image.width * image.height > 25_000_000:
+                    raise ValueError("付款凭证图片尺寸超过校验限制。")
+                image.load()
+                actual_mime = Image.MIME[image.format]
+        except (OSError, Image.DecompressionBombError) as exc:
+            raise ValueError("付款凭证图片无法读取。") from exc
+        normal_extension = ".png" if actual_mime == "image/png" else ".jpg"
+        if MIME_BY_EXTENSION.get(extension) != actual_mime:
+            extension = normal_extension
+        if extension not in allowed and normal_extension not in allowed:
+            raise ValueError("不支持此文件类型。")
+        supplied_mime = actual_mime
+    _validate_upload_identity(extension, supplied_mime, payload)
 
     from revenue.secure_storage import write_immutable
     digest = hashlib.sha256(payload).hexdigest()

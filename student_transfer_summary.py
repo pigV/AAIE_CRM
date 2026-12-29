@@ -413,6 +413,8 @@ def build_student_transfer_summary(
         ).get(str(student_id))
         from reviewed_historical_transfer import load_historical_transfer_ownership
         historical_cycles = load_historical_transfer_ownership(connection, (str(student_id),)).get(str(student_id), ())
+        from prior_materials import pending_transfer_engagement
+        pending_intake = pending_transfer_engagement(connection, student_id)
     summary = _summary_from_facts(
         student_id=str(student_id),
         can_create=student_capabilities.can_create_transfer_case(
@@ -432,6 +434,9 @@ def build_student_transfer_summary(
             action_href=f"/students/{student_id}?application_cycle_id={latest['cycle_id']}&tab=coe",
             historical_cycles=historical_cycles)
     if transfer_state is None or transfer_state.state == "ordinary":
+        if summary.state == "empty" and pending_intake:
+            from prior_materials import TRANSFER_PENDING_LABEL
+            return replace(summary, state="intake_pending", status_label=TRANSFER_PENDING_LABEL)
         return summary
     if transfer_state.state in {"contract_pending", "ready"}:
         return replace(
@@ -452,9 +457,14 @@ def build_student_transfer_summary(
 
 
 def render_student_transfer_badge(summary: StudentTransferSummary | None) -> str:
-    if summary is None or summary.state not in {'contract_pending', 'ready', 'active', 'history'}:
+    if summary is None or summary.state not in {'intake_pending', 'contract_pending', 'ready', 'active', 'history'}:
         return ''
-    return '<span class="student-transfer-name-badge">转学</span>'
+    if summary.state in {'intake_pending', 'contract_pending'}:
+        from prior_materials import TRANSFER_PENDING_LABEL
+        label = TRANSFER_PENDING_LABEL
+    else:
+        label = '转学' if summary.state == 'history' else '转学申请'
+    return f'<span class="student-transfer-name-badge">{label}</span>'
 
 
 def render_student_transfer_summary(summary: StudentTransferSummary | None) -> str:

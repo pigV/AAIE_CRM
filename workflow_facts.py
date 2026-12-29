@@ -411,7 +411,7 @@ def _load_workflow_facts(conn: sqlite3.Connection, ids: tuple[int, ...]) -> dict
 
     offer_columns = _columns(conn, "offers")
     event_columns = _columns(conn, "offer_received_events")
-    invalid = "'void','voided','cancelled','canceled','rejected','declined','withdrawn','expired','superseded'"
+    invalid = "'void','voided','cancelled','canceled','rejected','declined','withdrawn','expired','superseded','invalid_record','invalidrecord'"
     joins = ["LEFT JOIN offers legacy ON legacy.id=event.legacy_offer_id"]
     eligible = []
     if "offer_status" in offer_columns:

@@ -94,6 +94,8 @@ class RevenueUIActions:
             values = {k: self._optional(form, k) for k in (
                 "student_id", "application_cycle_id", "service_kind", "received_date", "currency_code",
                 "method_code", "source_note", "contract_state", "visa_case_id", "expected_revision", "review_uid")}
+            if "service_subject" in form:
+                values["service_subject"] = self._optional(form, "service_subject")
             values["claimed_received"] = str(form.get("claimed_received")) == "1"
             for name in ("agreed_aud_cents", "actual_cents", "settled_aud_cents"):
                 raw = str(form.get(name) or "").strip()
@@ -108,7 +110,7 @@ class RevenueUIActions:
                 return service.save(values, key)
             service._authorize()
             staged = stage_revenue_upload(self.document_root / "historical", upload,
-                {".pdf", ".png", ".jpg", ".jpeg"}, max_bytes=20*1024*1024)
+                {".pdf", ".png", ".jpg", ".jpeg"}, payment_evidence=True)
             try:
                 with self.repository.transaction():
                     result = service.save(values, key)
@@ -130,7 +132,7 @@ class RevenueUIActions:
         service._authorize()
         kind = self._required(form,"evidence_kind")
         if kind not in {"payment_evidence", "external_receipt"}: raise ValueError("凭证类型无效")
-        staged = stage_revenue_upload(self.document_root / "historical",upload,{".pdf",".png",".jpg",".jpeg"},max_bytes=20*1024*1024)
+        staged = stage_revenue_upload(self.document_root / "historical",upload,{".pdf",".png",".jpg",".jpeg"},payment_evidence=True)
         try:
             with self.repository.transaction():
                 document=self.service.register_document("historical_"+kind,str(staged.path),staged.sha256,staged.mime_type,staged.size_bytes,"upload",self.actor_user_id,key+":document")
@@ -598,7 +600,7 @@ class RevenueUIActions:
                 self.document_root / "client-payments",
                 upload,
                 {".png", ".jpg", ".jpeg", ".pdf"},
-                max_bytes=20 * 1024 * 1024,
+                payment_evidence=True,
             )
         try:
             if staged:
@@ -685,7 +687,7 @@ class RevenueUIActions:
             scoped_case_uid=scoped_case_uid,
         )
 
-    def record_client_refund(self, form: dict, upload) -> dict:
+    def record_client_refund(self, form: dict, upload, *, historical_case_uid=None) -> dict:
         from revenue.money import aud_cents
 
         if not can_operate_revenue(self.actor_role, self.actor_has_revenue_access):
@@ -699,7 +701,7 @@ class RevenueUIActions:
             raise ValueError("请上传退款凭证。")
         staged = stage_revenue_upload(
             self.document_root / "client-refunds", upload, {".png", ".jpg", ".jpeg", ".pdf"},
-            max_bytes=20 * 1024 * 1024,
+            payment_evidence=True,
         )
         try:
             with self.repository.fee_write_transaction():
@@ -707,17 +709,15 @@ class RevenueUIActions:
                     EVIDENCE_KIND, str(staged.path), staged.sha256, staged.mime_type,
                     staged.size_bytes, "upload", self.actor_user_id, f"{key}:evidence",
                 )
-                return ClientRefundService(self.repository).record(
-                    payment_uid=self._required(form, "payment_uid"),
-                    actual_amount_cents=amount,
-                    refunded_at=self._required(form, "refunded_at"),
-                    melbourne_offset=self._optional(form, "melbourne_offset") or "",
-                    reason=self._required(form, "reason"),
-                    evidence_document_uid=document["uid"],
-                    actor_user_id=self.actor_user_id, actor_role=self.actor_role,
-                    actor_has_revenue_access=self.actor_has_revenue_access,
-                    idempotency_key=key,
-                )
+                refunds = ClientRefundService(self.repository)
+                facts = dict(payment_uid=self._required(form, "payment_uid"), actual_amount_cents=amount,
+                    refunded_at=self._required(form, "refunded_at"), reason=self._required(form, "reason"),
+                    evidence_document_uid=document["uid"], actor_user_id=self.actor_user_id,
+                    actor_role=self.actor_role, actor_has_revenue_access=self.actor_has_revenue_access,
+                    idempotency_key=key)
+                if historical_case_uid:
+                    return refunds.record_historical(case_uid=historical_case_uid, **facts)
+                return refunds.record(melbourne_offset=self._optional(form, "melbourne_offset") or "", **facts)
         except Exception:
             discard_unregistered_upload(staged)
             raise

@@ -3758,6 +3758,10 @@
     show(["sibling_1_name", "sibling_1_gender", "sibling_1_dob", "sibling_1_school_company", "sibling_1_year_level",
       "sibling_2_name", "sibling_2_gender", "sibling_2_dob", "sibling_2_school_company", "sibling_2_year_level"], true);
     show(["accompanying_person_relationship"], needsParent);
+    const accompanimentName = q('.parent-form [data-field="accompanying_person_passport_name"]');
+    const namedRelationships = (accompanimentName?.dataset.accompanimentRelationships || "").split(" ");
+    show(["accompanying_person_passport_name"],
+      needsParent && namedRelationships.includes(valueOf("accompanying_person_relationship")));
     show(["accommodation_preference", "accommodation_notes"], !needsParent);
     show(["accept_homestay_with_young_children", "homestay_style_preference"], !needsParent && wantsHomestay);
     show(["smoke_allergy", "food_allergy", "food_allergy_notes", "pet_allergy", "pet_allergy_notes", "medicine_allergy", "medicine_allergy_notes"], !needsParent);

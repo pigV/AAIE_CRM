@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from urllib.parse import quote
 
-from fields import SECTIONS, display_date_value
+from fields import NON_PARENT_ACCOMPANIMENT_RELATIONSHIPS, SECTIONS, display_date_value
 from agent_reach_permissions import can_access_agent_reach
 from revenue.access_policy import can_access_revenue
 
@@ -285,6 +285,9 @@ def field_html(name, label, kind, required, options, value="", invalid=False):
     visible_course_type = "Package" if name == "higher_education_package_combination" else ""
     if visible_course_type:
         visibility += f' data-visible-for-course-type="{visible_course_type}"'
+    if name == "accompanying_person_passport_name":
+        visibility += f' data-accompaniment-relationships="{esc(" ".join(NON_PARENT_ACCOMPANIMENT_RELATIONSHIPS))}" hidden'
+        attrs += ' maxlength="120"'
     conditional_required = name in {"higher_education_course_type", "higher_education_package_combination", "applying_year_level"}
     conditional = (
         f' data-field="{esc(name)}" data-kind="{esc(kind)}"'

@@ -17,7 +17,7 @@ def _authorize(repo, actor, student_id, cycle_id):
     return HistoricalReceiptService(repo, actor, 'Admin')._cycle(student_id, cycle_id)
 
 
-def approve_parent_fee(repo, *, actor, student_id, cycle_id, parent_id, milestone, reason):
+def approve_parent_fee(repo, *, actor, student_id, cycle_id, parent_id, milestone, reason, applicant_name=None):
     labels = {'guardian-590': '590 陪读签证服务费', 'visitor-600': '600 旅游签证服务费'}
     if milestone not in labels or not reason.strip():
         raise ValueError('请明确家长签证服务和收费依据')
@@ -26,12 +26,21 @@ def approve_parent_fee(repo, *, actor, student_id, cycle_id, parent_id, mileston
     key = f'approved-parent-fee:{cycle_id}:{milestone}'
     payload = dict(student_id=student_id, application_cycle_id=cycle_id, parent_id=parent_id,
                    milestone_code=milestone, net_cents=90000, reason=reason)
+    if applicant_name is not None:
+        from fields import non_parent_accompaniment_name
+        applicant_name = non_parent_accompaniment_name({
+            'requires_parent_accompaniment': '是', 'accompanying_person_relationship': '其他',
+            'accompanying_person_passport_name': applicant_name,
+        })
+        if not applicant_name:
+            raise ValueError('请核对已确认的护照拼音')
+        payload['applicant_name'] = applicant_name
 
     def operation():
         parent = c.execute('SELECT * FROM parents WHERE id=? AND student_id=?', (parent_id, student_id)).fetchone()
         if not parent or not parent['passport_first_name'] or not parent['passport_last_name']:
             raise ValueError('家长归属或姓名不完整')
-        name = f"{parent['passport_first_name']} {parent['passport_last_name']}"
+        name = applicant_name or f"{parent['passport_first_name']} {parent['passport_last_name']}"
         case = service.open_case(cycle_id, actor, key + ':case')
         active = c.execute("""SELECT milestone_code FROM revenue_fee_items
                      WHERE commercial_case_id=? AND status<>'cancelled'""", (case['id'],))

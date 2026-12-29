@@ -21,6 +21,27 @@ INTENT_SQL = """CASE WHEN s.source_token='manual' THEN
  FROM parent_form_tokens t WHERE t.token=s.source_token AND t.student_id=s.student_id
  AND coalesce(t.submitted_at,'')<>'') END"""
 
+TRANSFER_INTAKE_CONFIRMED = 'legacy_transfer_intake_confirmed'
+TRANSFER_PENDING_LABEL = '转学申请 · 待签约'
+
+
+def pending_transfer_engagement(conn, sid, cycle_id=None):
+    for table, required in (
+        ('students', {'source_token', 'form_data_json', 'deleted_at'}),
+        ('parent_form_tokens', {'student_id', 'submitted_at', 'intake_type'}),
+    ):
+        if not required <= {col[1] for col in conn.execute(f'PRAGMA table_info({table})')}:
+            return False
+    owner = engagement(conn, sid)
+    if not owner or not owner.current or owner.intent != 'transfer':
+        return False
+    if cycle_id is not None and owner.current_cycle_id != cycle_id:
+        return False
+    cycle = conn.execute("SELECT cycle_type,status FROM application_cycles WHERE id=?",
+                         (owner.current_cycle_id,)).fetchone()
+    return bool(cycle and cycle[0] == 'initial' and cycle[1] == 'active')
+
+
 MODULES = {
     'offer': ('Offer', 'offer', '原学校 Offer（已有录取通知书）'),
     'coe': ('COE + OSHC', 'coe_oshc', '原有 CoE 及 OSHC'),
@@ -87,6 +108,15 @@ def engagement(conn, sid, *, archive=False):
             AND first_cycle_id=? ORDER BY id LIMIT 1''',(sid,first)).fetchone()
         if saved:
             return Engagement(first, saved[0], None)
+    if not intent and kind in ('initial', 'transfer') and conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_logs'"
+    ).fetchone():
+        confirmed = conn.execute("""SELECT 1 FROM audit_logs WHERE action_type=?
+            AND module_name='application_cycles' AND record_id=? AND student_id=?
+            AND json_valid(new_value) AND json_extract(new_value,'$.intake')='transfer' LIMIT 1""",
+            (TRANSFER_INTAKE_CONFIRMED, str(first), str(sid))).fetchone()
+        if confirmed:
+            intent = 'transfer'
     if intent not in ('transfer','progression') or kind not in ('initial',intent):
         return None
     # Some case activations reuse the initial id. Others explicitly supersede it.
@@ -301,6 +331,12 @@ def panel(api, handler, sid, module, history=False):
             LEFT JOIN users r ON r.id=p.reviewed_by LEFT JOIN users v ON v.id=p.voided_by
             WHERE p.student_id=? AND p.first_cycle_id=? AND p.module=?
             ORDER BY p.voided_at IS NOT NULL,p.reviewed_at IS NOT NULL,p.kind,p.id DESC""",(sid,owner.cycle,module)).fetchall()
+        visa_records = []
+        if (module == 'offer' and permitted(api, handler.user, 'visa', 'view')
+                and permitted(api, handler.user, 'visa', 'preview')):
+            visa_records = conn.execute("""SELECT id,original_name FROM prior_materials WHERE student_id=?
+                AND first_cycle_id=? AND module='visa' AND voided_at IS NULL ORDER BY id""",
+                (sid, owner.cycle)).fetchall()
     if history and not rows:
         return ''
     title = MODULES[module][2]
@@ -310,6 +346,12 @@ def panel(api, handler, sid, module, history=False):
         return permitted(api,handler.user,module,action)
     parts = [f'<section class="panel" id="prior-{module}"><h3>{title}</h3>',
              f'<p>首次委托 · {"转学" if owner.intent=="transfer" else "升学"} · 仅归档委托前已有的文件，不计入本次申请进度。</p>']
+    if visa_records:
+        parts.append('<h4>原学校签证</h4><ul>')
+        for visa_id, original_name in visa_records:
+            link = f'/students/{quote(str(sid))}/prior/visa/preview/{visa_id}'
+            parts.append(f'<li><a href="{link}" target="_blank" rel="noopener">{escape(original_name)}</a></li>')
+        parts.append('</ul>')
     if not history and can('upload'):
         file_input = ('<input type="file" name="file" multiple required '
                       'accept=".pdf,.docx,.txt,.jpg,.jpeg,.png" aria-label="选择原有材料">')

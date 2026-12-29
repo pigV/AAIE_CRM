@@ -226,7 +226,7 @@ from upload_review_document_classifier import classify_offer_filename
 from parent_form_repository import DraftRevisionConflict, ParentFormRepository
 from higher_education_repository import HigherEducationRepository, HigherEducationValidationError, course_type_for_pathway, derive_parent_requested_pathway
 from higher_education_workflow_adapter import student_higher_education_experience
-from student_context_display import student_type_badge_html
+from student_context_display import approved_student_contexts, student_type_badge_html
 from higher_education_views import render_higher_education_workspace
 from revenue.secure_storage import StorageUnavailable
 from revenue.access_policy import (
@@ -11985,7 +11985,8 @@ def student_management_table_row_html(student, uploaded_types, offer_expiry_date
     </tr>"""
 
 
-def student_management_application_row_html(student, summary, csrf, can_edit, can_delete=False, *, historical_transfer=False):
+def student_management_application_row_html(student, summary, csrf, can_edit, can_delete=False, *,
+                                           historical_transfer=False, approved_context=""):
     actions = student_management_actions_html(student, csrf, can_edit, can_delete, compact=True, menu=True)
     lifecycle_label = LIFECYCLE_LABELS.get(summary.lifecycle_type or "", "")
     lifecycle_html = (
@@ -12021,7 +12022,7 @@ def student_management_application_row_html(student, summary, csrf, can_edit, ca
     <tr class="student-management-row" data-student-application-summary-row>
       <td data-label="选择" class="student-management-selection"><input type="checkbox" name="student_ids" value="{esc(student['student_id'])}" form="student-workbench-bulk-delete" aria-label="选择 {esc(summary.student_name)}" {'disabled' if not can_delete else ''}></td>
       <td data-label="学生号"><code>{esc(student['student_id'])}</code></td>
-      <td data-label="学生名"><a class="student-name-link" href="/students/{esc(student['student_id'])}">{esc(summary.student_name)}</a> {student_type_badge_html(student)} {historical_transfer_badge}{intake_badge}</td>
+      <td data-label="学生名"><a class="student-name-link" href="/students/{esc(student['student_id'])}">{esc(summary.student_name)}</a> {student_type_badge_html(student, approved_label=approved_context)} {historical_transfer_badge}{intake_badge}</td>
       <td data-label="申请阶段" aria-label="当前业务 / 申请阶段">{lifecycle_html}<span class="student-stage-badge" data-stage="{esc(stage_tone)}">{esc(stage_label)}</span></td>
       <td data-label="最终确认学校">{display_value(summary.final_school_name, "待确认")}</td>
       <td data-label="申请年级">{display_value(summary.applying_year_level)}</td>
@@ -30857,6 +30858,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 raise ValueError("请上传一份退款凭证。")
             upload = uploads[0]
         connection = db.connect()
+        historical_refund = False
         try:
             if scoped_case_uid:
                 scoped_case = connection.execute(
@@ -30891,6 +30893,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     ).fetchone()
                 else:
                     raise ValueError("scoped Revenue action is not supported")
+                if not owned and action_name == "billing/refund":
+                    from revenue.client_refunds import historical_refund_source
+                    historical_refund = bool(historical_refund_source(
+                        connection, str(self.form.get("payment_uid") or ""), scoped_case_uid
+                    ))
+                    owned = historical_refund
                 if not owned:
                     raise LookupError("Revenue action does not belong to this case")
             message_kind = "success"
@@ -31188,7 +31196,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 )
                 destination, message = desktop_case_url(scoped_case_uid), "合同服务费已更正。"
             elif action_name == "billing/refund":
-                result = actions.record_client_refund(self.form, upload)
+                if historical_refund:
+                    result = actions.record_client_refund(self.form, upload, historical_case_uid=scoped_case_uid)
+                else:
+                    result = actions.record_client_refund(self.form, upload)
                 billing_url = (
                     desktop_case_url(scoped_case_uid) + "/billing"
                     if scoped_case_uid else "/revenue/billing"
@@ -57032,10 +57043,13 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if readable_history_ids:
             with read_scope(db) as connection:
                 historical_transfer_map = load_historical_transfer_ownership(connection, readable_history_ids)
+        with read_scope(db) as connection:
+            approved_contexts = approved_student_contexts(connection, (row["student_id"] for row in rows_data))
         rows_html = "".join(
             student_management_application_row_html(
                 row, summary_map[row["student_id"]], self.csrf, can_edit, can_delete,
-                historical_transfer=bool(historical_transfer_map.get(str(row['student_id'])))
+                historical_transfer=bool(historical_transfer_map.get(str(row['student_id']))),
+                approved_context=approved_contexts.get(row["student_id"], ""),
             )
             for row in rows_data
         ) or '<tr><td colspan="10" class="empty">没有符合条件的学生</td></tr>'
@@ -62627,6 +62641,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     status_details = f'<p>结案时间 {esc(display_datetime(closure["closed_at"]))} · {esc(name or "未记录")}</p>'
                     if closure["note"]:
                         status_details += f'<p>备注 {esc(closure["note"])}</p>'
+        with read_scope(db) as connection:
+            approved_context = approved_student_contexts(connection, (student_id,), cycle_id=requested_cycle).get(student_id, "")
         status_text_html = f'<strong{stage_style}>{esc(current_status_text)}</strong>' if stage_style else esc(current_status_text)
         status_card_html = f'''<div data-student-summary-fact data-student-detail-status-card>
               <span>当前状态</span>
@@ -62684,7 +62700,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         <section class="student-summary-card panel">
           <div class="student-summary-main">
             <a class="back-link" href="/students">← 学生列表</a>
-            <div class="student-title"><div class="avatar">{esc(student["passport_first_name"][:1])}</div><div><h2>{esc(student["passport_first_name"])} {esc(student["passport_last_name"])} {student_type_badge_html(student)} <span data-student-transfer-name>{transfer_name_badge}</span></h2><p>{esc(student_id)} · {status_text_html}</p></div></div>
+            <div class="student-title"><div class="avatar">{esc(student["passport_first_name"][:1])}</div><div><h2>{esc(student["passport_first_name"])} {esc(student["passport_last_name"])} {student_type_badge_html(student, approved_label=approved_context)} <span data-student-transfer-name>{transfer_name_badge}</span></h2><p>{esc(student_id)} · {status_text_html}</p></div></div>
             <div class="alerts">{alert_html}</div>{category_html}<div class="student-actions" id="workflow-progress">{school_plan_button}{primary_action_grid}{edit_profile_button}{withdrawal_button}{business_operations}{delete_student_button}</div>
           </div>
           <div class="student-summary-facts">

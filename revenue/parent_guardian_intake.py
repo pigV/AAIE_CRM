@@ -7,6 +7,7 @@ import json
 import logging
 import sqlite3
 
+from fields import non_parent_accompaniment_name
 from revenue.operational_integration import _active_after_cutover, process_revenue_visa_change
 from revenue.repository import RevenueRepository
 from revenue.visa_fee_policy import visa_subclass
@@ -63,29 +64,39 @@ def _intent(connection, student_id, token):
     form = json.loads(student[0] or '{}')
     relationship = form.get('accompanying_person_relationship')
     role = _RELATIONSHIPS.get(relationship)
-    if form.get('requires_parent_accompaniment') != '是' or not role:
+    if form.get('requires_parent_accompaniment') != '是':
         return None
-    parents = connection.execute("""
-        SELECT passport_first_name, passport_last_name FROM parents
-        WHERE student_id=? AND parent_type=?
-    """, (student_id, role)).fetchall()
-    if len(parents) != 1:
-        return None
-    first, last = (' '.join(str(part or '').split()) for part in parents[0])
-    if not first or not last or any(
-        _name(part) != _name(form.get(f'{role}_passport_{field}_name'))
-        for part, field in ((first, 'first'), (last, 'last'))
-    ):
-        return None
-    name, reversed_name = f'{first} {last}', f'{last} {first}'
+    if role:
+        parents = connection.execute("""
+            SELECT passport_first_name, passport_last_name FROM parents
+            WHERE student_id=? AND parent_type=?
+        """, (student_id, role)).fetchall()
+        if len(parents) != 1:
+            return None
+        first, last = (' '.join(str(part or '').split()) for part in parents[0])
+        if not first or not last or any(
+            _name(part) != _name(form.get(f'{role}_passport_{field}_name'))
+            for part, field in ((first, 'first'), (last, 'last'))
+        ):
+            return None
+        name = f'{first} {last}'
+        aliases = {_name(name), _name(f'{last} {first}')}
+    else:
+        name = non_parent_accompaniment_name(form)
+        if not name:
+            return None
+        aliases = {_name(name)}
+        parts = name.split()
+        if len(parts) == 2:
+            aliases.add(_name(f'{parts[1]} {parts[0]}'))
     child = {_name(f'{student[1]} {student[2]}'), _name(f'{student[2]} {student[1]}')}
-    if _name(name) in child:
+    if aliases & child:
         return None
     return {
         'actor': int(link[0]), 'submitted_at': str(link[1]), 'intake_type': link[2],
         'token_digest': hashlib.sha256(token.encode()).hexdigest(),
         'relationship': relationship, 'name': name,
-        'aliases': {_name(name), _name(reversed_name)},
+        'aliases': aliases,
         'name_digest': hashlib.sha256(_name(name).encode()).hexdigest(),
     }
 
@@ -137,16 +148,41 @@ def confirm_guardian_fee_on_profile_save(connection, student_id, actor_user_id, 
             WHERE application_cycle_id=? AND student_id=? AND lifecycle_state='consumed'""",
             (cycle_id, student_id)).fetchone()
         token = source[0] if source else None
+    name = non_parent_accompaniment_name(form) if not token else ''
+    manual_profile = connection.execute(
+        "SELECT passport_first_name,passport_last_name FROM students WHERE student_id=? AND source_token='manual'",
+        (student_id,)).fetchone() if name else None
+    if manual_profile:
+        from prior_materials import pending_transfer_engagement
+        if pending_transfer_engagement(connection, student_id, cycle_id):
+            return ' 陪读资料已保存，收费将在正式转学周期建立后核对。'
+        first, last = manual_profile
+        child_names = {_name(f'{first} {last}'), _name(f'{last} {first}')}
+        aliases = {_name(name)}
+        parts = name.split()
+        if len(parts) == 2:
+            aliases.add(_name(f'{parts[1]} {parts[0]}'))
+        if not aliases & child_names:
+            with _intake_transaction(connection, student_id):
+                identity = f'staff-confirmed-profile:{student_id}:{cycle_id}'
+                result = _ensure_fee(connection, student_id, cycle_id, {
+                    'actor': int(actor_user_id), 'name': name, 'aliases': aliases,
+                    'token_digest': hashlib.sha256(identity.encode()).hexdigest(),
+                    'name_digest': hashlib.sha256(_name(name).encode()).hexdigest(),
+                }, occurred_at)
+                if result:
+                    return ' 陪读人 A$900 收费已生成或已存在。'
+        return ' 陪读收费尚未生成，请核对陪读关系、护照姓名及当前周期。'
     if not token:
         return ' 陪读收费尚未生成，请先核对已提交的信息表与当前周期关联。'
     if not _intent(connection, student_id, token):
-        return ' 陪读收费尚未生成，请补全并核对陪读家长关系及护照姓名。'
+        return ' 陪读收费尚未生成，请补全并核对陪读人与学生的关系及护照姓名。'
     result = record_parent_guardian_intake(connection, student_id, token,
         occurred_at=occurred_at, actor_user_id=actor_user_id)
     if result and result.get('aggregate_uid', '').startswith('cycle:'):
         return ' 陪读资料已确认，A$900 收费将在正式转学周期建立后生成。'
     if result:
-        return ' 陪读家长 A$900 收费已生成或已存在。'
+        return ' 陪读人 A$900 收费已生成或已存在。'
     return ' 陪读收费尚未生成，请核对财务规则及已有陪读签证记录。'
 
 

@@ -15,6 +15,17 @@ HIGHER_EDUCATION_PACKAGE_COMBINATIONS = [
     "Foundation + Diploma + Bachelor",
 ]
 
+NON_PARENT_ACCOMPANIMENT_RELATIONSHIPS = ("祖父", "祖母", "外祖父", "外祖母", "其他")
+
+
+def non_parent_accompaniment_name(form):
+    if (form.get("requires_parent_accompaniment") != "是"
+            or form.get("accompanying_person_relationship") not in NON_PARENT_ACCOMPANIMENT_RELATIONSHIPS):
+        return ""
+    name = " ".join(str(form.get("accompanying_person_passport_name") or "").split())
+    return name if re.fullmatch(r"[A-Za-z](?:[A-Za-z .’'-]{0,118}[A-Za-z.])?", name) else ""
+
+
 SECTIONS = [
     (
         "basic",
@@ -74,7 +85,8 @@ SECTIONS = [
         "陪读与住宿偏好",
         [
             ("requires_parent_accompaniment", "是否需要陪读", "radio", True, ["是", "否", "不确定"]),
-            ("accompanying_person_relationship", "与学生关系", "select", False, ["父亲", "母亲", "祖父", "祖母", "外祖父", "外祖母", "其他", "不确定"]),
+            ("accompanying_person_relationship", "与学生关系", "select", False, ["父亲", "母亲", *NON_PARENT_ACCOMPANIMENT_RELATIONSHIPS, "不确定"]),
+            ("accompanying_person_passport_name", "陪读人护照姓名（拼音）", "text", False, None),
             ("accommodation_preference", "申请住宿方式", "checkbox", True, ["住校", "寄宿家庭", "不确定"]),
             ("accept_homestay_with_young_children", "接受住家有8岁以下小孩吗", "radio", False, ["接受", "不接受", "不确定"]),
             ("homestay_style_preference", "偏向于中式或西式住家", "radio", False, ["中式", "西式", "都可以", "不确定"]),
