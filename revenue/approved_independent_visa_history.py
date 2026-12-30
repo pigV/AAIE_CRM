@@ -3,15 +3,17 @@ from datetime import date
 
 from revenue.approved_visa_fees import _require_admin
 from revenue.client_payments import ClientPaymentService
+from revenue.independent_visa_fees import NOT_VOIDED, VISA_FEE_VOID_COMMAND, VISA_FEE_VOID_KEY_PREFIX
 from revenue.repository import new_uid
 
 
 def _fee(connection, case_id):
-    return connection.execute('''SELECT f.id,f.uid,b.net_cents,b.received_cents
+    return connection.execute(f'''SELECT f.id,f.uid,b.net_cents,b.received_cents
         FROM revenue_independent_visa_fees f
         JOIN revenue_independent_visa_fee_balances b ON b.fee_id=f.id
         JOIN visa_cases v ON v.id=f.visa_case_id AND v.applicant_id=f.applicant_id AND v.visa_subclass=f.subclass
-        WHERE v.id=? AND v.student_id IS NULL AND v.application_cycle_id IS NULL AND v.archived_at IS NULL''',
+        WHERE v.id=? AND v.student_id IS NULL AND v.application_cycle_id IS NULL
+          AND v.archived_at IS NULL AND {NOT_VOIDED}''',
         (case_id,)).fetchone()
 
 
@@ -36,6 +38,36 @@ def correct_fee(repo, *, actor, case_id, expected_cents, new_cents, reason, idem
         return repo.command(idempotency_key=idempotency_key, command_type='independent_visa_fee_corrected',
                             aggregate_type='independent_visa_fee', payload=payload, actor_user_id=actor,
                             operation=operation)
+
+
+def void_archived_unpaid_fee(repo, *, actor, case_id, fee_uid, expected_cents, reason):
+    """Withdraw a confirmed erroneous charge and preserve its original case and fee."""
+    reason = str(reason or '').strip()
+    if not fee_uid or not reason or type(expected_cents) is not int or expected_cents <= 0:
+        raise ValueError('请提供要作废的独立签证收费、金额和依据')
+    c = repo.connection
+    payload = dict(case_id=case_id, fee_uid=fee_uid, expected_cents=expected_cents, reason=reason)
+
+    def operation():
+        fee = c.execute('''SELECT f.id,b.net_cents
+            FROM revenue_independent_visa_fees f
+            JOIN revenue_independent_visa_fee_balances b ON b.fee_id=f.id
+            JOIN visa_cases v ON v.id=f.visa_case_id AND v.applicant_id=f.applicant_id
+                AND v.visa_subclass=f.subclass
+            WHERE v.id=? AND f.uid=? AND v.student_id IS NULL AND v.application_cycle_id IS NULL
+              AND v.archived_at IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM revenue_independent_visa_allocations a WHERE a.fee_id=f.id)
+              AND NOT EXISTS (SELECT 1 FROM revenue_independent_visa_historical_allocations a
+                              WHERE a.fee_id=f.id)''', (case_id, fee_uid)).fetchone()
+        if not fee or fee['net_cents'] != expected_cents:
+            raise ValueError('案件归属、归档状态、收费金额或收款已变化，请重新核对')
+        return dict(payload, uid=fee_uid, status='voided')
+
+    with repo.fee_write_transaction():
+        _require_admin(repo, actor)
+        return repo.command(idempotency_key=VISA_FEE_VOID_KEY_PREFIX + fee_uid,
+                            command_type=VISA_FEE_VOID_COMMAND, aggregate_type='independent_visa_fee',
+                            payload=payload, actor_user_id=actor, operation=operation)
 
 
 def record_historical_transfer(repo, *, actor, primary_case_id, allocations, total_cents, received_date,

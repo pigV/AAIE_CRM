@@ -9,6 +9,15 @@ from revenue.repository import RevenueRepository, canonical_json, new_uid
 from revenue.visa_fee_policy import VISA_CATEGORY_LABELS, visa_fee_facts
 
 
+VISA_FEE_VOID_COMMAND = 'independent_visa_fee_voided'
+VISA_FEE_VOID_KEY_PREFIX = 'independent-visa-fee-void:'
+NOT_VOIDED = f"""NOT EXISTS (
+    SELECT 1 FROM revenue_idempotency_receipts voided
+    WHERE voided.idempotency_key='{VISA_FEE_VOID_KEY_PREFIX}' || f.uid
+      AND voided.command_type='{VISA_FEE_VOID_COMMAND}'
+)"""
+
+
 def available(connection):
     return bool(connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='revenue_independent_visa_fees'"
@@ -34,6 +43,12 @@ def ensure_fee(connection, case_id, actor, occurred_at):
         prior = connection.execute('SELECT * FROM revenue_independent_visa_fees WHERE visa_case_id=?',
                                    (case_id,)).fetchone()
         if prior:
+            void_key = VISA_FEE_VOID_KEY_PREFIX + prior['uid']
+            if connection.execute(
+                'SELECT 1 FROM revenue_idempotency_receipts WHERE idempotency_key=? AND command_type=?',
+                (void_key, VISA_FEE_VOID_COMMAND),
+            ).fetchone():
+                return
             return dict(prior)
         subclass = case['visa_subclass']
         if subclass not in VISA_CATEGORY_LABELS:
@@ -98,11 +113,12 @@ def directory_cases(connection, active_filter, query):
                  AND audit.command_type='historical_collection_linked_to_independent_receipt'
             WHERE allocation.fee_id=f.id AND h.service_kind='student_visa' AND h.visa_case_id IS NOT NULL
         )"""
-    return [row[0] for row in connection.execute("""
+    return [row[0] for row in connection.execute(f"""
         SELECT v.id FROM visa_cases v JOIN visa_applicants a ON a.id=v.applicant_id
         LEFT JOIN revenue_independent_visa_fees f ON f.visa_case_id=v.id AND f.applicant_id=a.id
         WHERE v.student_id IS NULL AND v.application_cycle_id IS NULL
           AND (v.archived_at IS NULL OR f.id IS NOT NULL)
+          AND {NOT_VOIDED}
           AND (?='all' OR ?=CASE WHEN v.archived_at IS NULL THEN 'open' ELSE 'closed' END)
           AND (a.name LIKE ? ESCAPE '!' OR 'Visa Case #'||v.id LIKE ? ESCAPE '!')
         """ + approved_duplicate + " ORDER BY v.id DESC", (active_filter, active_filter, pattern, pattern))]
@@ -126,7 +142,7 @@ def fee_rows(connection, *, ids=None):
     if ids is not None and not ids:
         return []
     scope = ' AND v.id IN (' + ','.join('?' for _ in ids) + ')' if ids else ''
-    rows = connection.execute("""SELECT v.id AS case_id,v.updated_at,v.visa_subclass,v.visa_type,v.status,v.archived_at,
+    rows = connection.execute(f"""SELECT v.id AS case_id,v.updated_at,v.visa_subclass,v.visa_type,v.status,v.archived_at,
         a.name,f.uid,b.net_cents,
         json_extract(f.rule_json,'$.milestone_code') AS milestone_code,
         COALESCE(b.received_cents,0) AS received_cents
@@ -134,6 +150,7 @@ def fee_rows(connection, *, ids=None):
         LEFT JOIN revenue_independent_visa_fees f ON f.visa_case_id=v.id AND f.applicant_id=a.id
         LEFT JOIN revenue_independent_visa_fee_balances b ON b.fee_id=f.id
         WHERE v.student_id IS NULL AND v.application_cycle_id IS NULL AND (v.archived_at IS NULL OR f.id IS NOT NULL)
+          AND {NOT_VOIDED}
         """ + scope + " ORDER BY v.id DESC", ids or ()).fetchall()
     result = []
     for record in rows:
@@ -191,12 +208,13 @@ class IndependentVisaPayments(ClientPaymentService):
                        external_reference=external_reference, evidence_document_uid=evidence_document_uid)
 
         def operation():
-            fee = self.connection.execute("""SELECT f.*,b.net_cents AS effective_net_cents,b.received_cents
+            fee = self.connection.execute(f"""SELECT f.*,b.net_cents AS effective_net_cents,b.received_cents
                 FROM revenue_independent_visa_fees f
                 JOIN revenue_independent_visa_fee_balances b ON b.fee_id=f.id
                 JOIN visa_cases v ON v.id=f.visa_case_id AND v.applicant_id=f.applicant_id
                 WHERE f.uid=? AND v.student_id IS NULL AND v.application_cycle_id IS NULL
-                  AND v.archived_at IS NULL AND v.visa_subclass=f.subclass""", (fee_item_uid,)).fetchone()
+                  AND v.archived_at IS NULL AND v.visa_subclass=f.subclass
+                  AND {NOT_VOIDED}""", (fee_item_uid,)).fetchone()
             if not fee:
                 raise ValueError('独立签证收费归属已变更，请重新核对案件')
             if fee['received_cents'] + base > fee['effective_net_cents']:

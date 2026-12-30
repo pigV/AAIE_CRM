@@ -81,6 +81,48 @@ class IndependentVisaFeesTests(RevenueDatabaseFixture, unittest.TestCase):
         self.assertNotIn(archived, rows)
         self.assertEqual(0, self.db.execute('SELECT count(*) FROM revenue_payments').fetchone()[0])
 
+    def test_approved_void_excludes_only_one_archived_unpaid_fee(self):
+        from revenue.approved_independent_visa_history import correct_fee, void_archived_unpaid_fee
+        from revenue.independent_visa_fees import directory_cases, ensure_fee
+
+        self.activate()
+        void_case = self.case('590')
+        keep_case = self.case('590')
+        rows = {row['case_id']: row for row in fee_rows(self.db)}
+        uid = rows[void_case]['uid']
+        request = dict(actor=1, case_id=void_case, fee_uid=uid, expected_cents=90000,
+                       reason='Erroneous archived case charge')
+        with self.assertRaisesRegex(ValueError, '归档状态'):
+            void_archived_unpaid_fee(self.repo, **request)
+        self.db.execute('UPDATE visa_cases SET archived_at=? WHERE id IN (?,?)',
+                        (self.stamp, void_case, keep_case))
+        self.db.commit()
+        with self.assertRaises(PermissionError):
+            void_archived_unpaid_fee(self.repo, **dict(request, actor=99999))
+        with self.assertRaisesRegex(ValueError, '收费金额'):
+            void_archived_unpaid_fee(self.repo, **dict(request, expected_cents=10000))
+        self.assertEqual(void_archived_unpaid_fee(self.repo, **request),
+                         void_archived_unpaid_fee(self.repo, **request))
+        self.assertEqual([keep_case], directory_cases(self.db, 'closed', ''))
+        self.assertEqual([keep_case], [row['case_id'] for row in fee_rows(self.db)])
+        self.assertEqual([], fee_rows(self.db, ids=[void_case]))
+        self.assertEqual(2, self.db.execute('SELECT count(*) FROM revenue_independent_visa_fees').fetchone()[0])
+
+        self.db.execute('UPDATE visa_cases SET archived_at=NULL WHERE id=?', (void_case,))
+        self.db.commit()
+        self.assertIsNone(ensure_fee(self.db, void_case, 1, self.stamp))
+        self.assertNotIn(void_case, directory_cases(self.db, 'open', ''))
+        with self.assertRaisesRegex(ValueError, '收费金额'):
+            correct_fee(self.repo, actor=1, case_id=void_case, expected_cents=90000, new_cents=45000,
+                        reason='Voided charges cannot be repriced', idempotency_key='voided-reprice')
+        with self.assertRaisesRegex(ValueError, '归属已变更'):
+            IndependentVisaPayments(self.repo).record_client_payment(
+                fee_item_uid=uid, payment_method_code='alipay', actual_currency_code='CNY',
+                actual_amount_cents=4999, allocated_base_cents=1000, received_date='2026-12-12',
+                external_reference=None, evidence_document_uid=None, actor_user_id=1,
+                actor_role='Admin', actor_has_revenue_access=False, idempotency_key='voided-payment',
+            )
+
     def test_original_currency_collection_with_evidence_and_replay(self):
         self.activate()
         self.case('590')
