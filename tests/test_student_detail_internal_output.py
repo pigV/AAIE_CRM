@@ -1,43 +1,80 @@
 """Student Detail output and relocated original controls; synthetic rows only."""
 import json
 import re
+import sqlite3
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-
-class NoBusinessDatabase:
-    path = Path(__file__).resolve().parent / "unused-issue2.db"
-
-    def connect(self):
-        return SimpleNamespace()
-
-    def _release_connection(self, connection):
-        pass
-
-    def setting(self, key, default=None):
-        return default
-
-    def one(self, sql, params=()):
-        if "user_module_permissions" in sql:
-            return {"can_edit": 0, "can_view": 1}
-        if "StudentInfo" in sql or "final_school_optional_steps" in sql or "name='visa_result_status_current'" in sql:
-            return None
-        raise AssertionError("Unexpected query: " + sql)
-
-    def all(self, sql, params=()):
-        raise AssertionError("Unexpected query: " + sql)
-
-
-_fixture_db = NoBusinessDatabase()
-with patch("database.Database", return_value=_fixture_db), patch(
-    "nas.NasManager", return_value=SimpleNamespace(status=lambda: {"ready": True, "mode": "test"})
-):
-    import app
-
+import app
+from database import Database
 from student_lifecycle.disposition_ui import ExistingRecordCandidate
+from tests.test_workflow_resolver import stage_facts
+from workflow_resolver import resolve_workflow_stage
+
+
+def student_detail_database(path, student, cycle_type, active_cycles, closure_enabled):
+    """Seed the read paths used by the detail renderer with synthetic rows."""
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.executescript("""
+            CREATE TABLE system_settings(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE user_module_permissions(
+                user_id INTEGER, module_key TEXT, can_view INTEGER, can_edit INTEGER
+            );
+            CREATE TABLE students(
+                student_id TEXT PRIMARY KEY, source_token TEXT, form_data_json TEXT, deleted_at TEXT
+            );
+            CREATE TABLE student_documents(
+                id INTEGER PRIMARY KEY, student_id TEXT, document_type TEXT,
+                is_active INTEGER, version INTEGER
+            );
+            CREATE TABLE parent_form_tokens(token TEXT, student_id TEXT, intake_type TEXT, submitted_at TEXT);
+            CREATE TABLE application_cycles(
+                id INTEGER PRIMARY KEY, student_id TEXT, cycle_type TEXT, sequence_no INTEGER,
+                status TEXT, education_stream TEXT, parent_form_token TEXT,
+                source_student_case_id INTEGER, outcome TEXT
+            );
+            CREATE TABLE cycle_final_acceptances(
+                id INTEGER PRIMARY KEY, application_cycle_id INTEGER, student_id TEXT,
+                school_name_snapshot TEXT, acceptance_status TEXT
+            );
+            CREATE TABLE visa_cases(
+                id INTEGER PRIMARY KEY, student_id TEXT, application_cycle_id INTEGER,
+                archived_at TEXT
+            );
+        """)
+        if closure_enabled:
+            connection.execute("""
+                CREATE TABLE application_cycle_closures(
+                    application_cycle_id INTEGER PRIMARY KEY, result TEXT, source TEXT,
+                    note TEXT, actor_user_id INTEGER, closed_at TEXT
+                )
+            """)
+        connection.execute(
+            "INSERT INTO students VALUES (?, 'manual', ?, NULL)",
+            (student["student_id"], student["form_data_json"]),
+        )
+        connection.execute("INSERT INTO user_module_permissions VALUES (1, 'students', 1, 0)")
+        connection.executemany(
+            """INSERT INTO application_cycles VALUES
+               (?, ?, ?, ?, 'active', 'school_education', NULL, NULL, NULL)""",
+            ((cycle_id, student["student_id"], cycle_type, sequence)
+             for sequence, cycle_id in enumerate(active_cycles, start=1)),
+        )
+    return Database(path)
+
+
+def visa_only_summary(schools=None):
+    stage = resolve_workflow_stage(stage_facts(
+        2, cycle_id=7, student_id="1001", visa_submitted=True,
+        school_application_applicable=False,
+    ))
+    return app.StudentDetailCardSummary(
+        "1001", stage.key, stage.title, "2026-10-07", schools or app.SchoolPlanCardSummary(()),
+    )
 
 
 def operation_database():
@@ -78,11 +115,13 @@ def submit_original_operation(connection, fields, module_key, role="Staff", edit
         status=303, location=location, message=message, kind=kind)
     handler.error_page = lambda message, status=400: result.update(status=int(status), message=message)
 
+    fixture_db = SimpleNamespace(path=Path(__file__).resolve().parent / "unused-issue2.db")
+
     def isolated_connect(path):
-        assert Path(path) == _fixture_db.path, "Unexpected database path"
+        assert Path(path) == fixture_db.path, "Unexpected database path"
         return BorrowedConnection()
 
-    with patch.object(app, "db", _fixture_db), patch.object(app.sqlite3, "connect", isolated_connect):
+    with patch.object(app, "db", fixture_db), patch.object(app.sqlite3, "connect", isolated_connect):
         handler.student_lifecycle_module_disposition("POST", "1001", "7", module_key)
     return result
 
@@ -121,12 +160,16 @@ def fixture_user(role="Admin", editable=True):
                 module_permissions_json=json.dumps(["students", "applications", "payments", "visa"]))
 
 
-def build_fixture_page(role="Admin", editable=True, cycle_type="transfer", fail_lifecycle=False, *, consultant_id=2, withdrawal_projection=None, active_cycles=(), cycle_projection=None, visa_only=False, card_summary=None):
-    """Execute the real GET renderer without SQLite, NAS, or Production rows."""
+def build_fixture_page(
+    role="Admin", editable=True, cycle_type="transfer", fail_lifecycle=False, *,
+    consultant_id=2, withdrawal_projection=None, active_cycles=(), closure_enabled=True,
+    visa_only=False, card_summary=None, visa_status="Student Visa",
+):
+    """Render the actual detail page against a temporary, read-only SQLite snapshot."""
     student = dict(student_id="1001", passport_first_name="隔离", passport_last_name="学生",
                    form_data_json=json.dumps({"passport_first_name": "隔离", "passport_last_name": "学生"}),
                    created_date="2026-10-07", current_stage="等待建立合同", current_status="等待建立合同",
-                   nas_status="ready", consultant_id=consultant_id)
+                   nas_status="ready", consultant_id=consultant_id, visa_status=visa_status)
     if visa_only:
         student["form_data_json"] = json.dumps({"application_service": "visa_only"})
     current = SimpleNamespace(lifecycle_type=cycle_type, cycle_id=7, cycle_sequence=2,
@@ -135,10 +178,14 @@ def build_fixture_page(role="Admin", editable=True, cycle_type="transfer", fail_
                               cycle_outcome=None)
     view = SimpleNamespace(student_id="1001", current=current, current_school=None,
                            upcoming_school=None, education_history=(), drafts=(), history=(current,))
-    summary = app.StudentDetailCardSummary("1001", "waiting_contract", "等待建立合同", "2026-10-07",
-                                          app.SchoolPlanCardSummary(()))
     if card_summary is not None:
         summary = card_summary
+    elif visa_only:
+        summary = visa_only_summary()
+    else:
+        summary = app.StudentDetailCardSummary(
+            "1001", "waiting_contract", "等待建立合同", "2026-10-07", app.SchoolPlanCardSummary(()),
+        )
     handler = object.__new__(app.CRMHandler)
     handler.business_changes_enabled = lambda: False
     handler.user = fixture_user(role, editable)
@@ -157,11 +204,8 @@ def build_fixture_page(role="Admin", editable=True, cycle_type="transfer", fail_
     captured = {}
     handler.send_html = lambda html, **kwargs: captured.update(html=html)
     replacements = {
-        "db": _fixture_db,
         "nas": SimpleNamespace(status=lambda: {"ready": True, "mode": "test"}),
-        "load_student_workflow_projection_map": lambda *a, **k: {
-            "1001": cycle_projection if k.get("cycle_id") is not None else withdrawal_projection,
-        },
+        "load_student_workflow_projection_map": lambda *a, **k: {"1001": withdrawal_projection},
         "load_student_lifecycle_view": lambda *a, **k: view,
         "load_lifecycle_workflow_modules": lambda *a, **k: fixture_modules(),
         "student_detail_workflow_file_module_statuses": lambda *a: fixture_modules(),
@@ -179,22 +223,25 @@ def build_fixture_page(role="Admin", editable=True, cycle_type="transfer", fail_
         "student_perf_log": lambda *a, **k: None,
         "append_service_log": lambda *a, **k: None,
     }
-    with ExitStack() as stack:
+    with TemporaryDirectory(prefix="student-detail-") as directory, ExitStack() as stack:
+        fixture_db = student_detail_database(
+            Path(directory) / "detail.db", student, cycle_type, active_cycles, closure_enabled,
+        )
+        stack.enter_context(patch.object(app, "db", fixture_db))
         for name, replacement in replacements.items():
             stack.enter_context(patch.object(app, name, replacement))
-        if active_cycles:
-            stack.enter_context(patch.object(_fixture_db, "all", return_value=active_cycles))
         if fail_lifecycle:
             stack.enter_context(patch.object(app, "load_student_lifecycle_view", side_effect=ValueError("fixture")))
         stack.enter_context(patch("visa_document_lifecycle.student_projection", return_value=None))
         stack.enter_context(patch.object(app.student_capabilities, "can_create_transfer_case", return_value=False))
         stack.enter_context(patch.object(app.student_capabilities, "can_create_progression_case", return_value=False))
-        handler.student_detail("GET", "1001")
+        with fixture_db.read_snapshot():
+            handler.student_detail("GET", "1001")
     return captured["html"]
 
 
 class StudentDetailInternalOutputTests(unittest.TestCase):
-    def test_withdrawal_entry_for_managers_and_responsible_consultants(self):
+    def test_legacy_withdrawal_entry_for_managers_and_responsible_consultants(self):
         projection = SimpleNamespace(cycle_id=7, cycle_type="initial", state="active", stage_key="07_school_response", diagnostic="Pennant Hills High School Offer 已过期 · 等待 Killarney Heights High School 回复")
         for role, owner, expected in (
             ("Admin", 2, True),
@@ -205,21 +252,31 @@ class StudentDetailInternalOutputTests(unittest.TestCase):
             ("Consultant + Student Cases", 2, False),
         ):
             with self.subTest(role=role, owner=owner):
-                html = build_fixture_page(role, consultant_id=owner, withdrawal_projection=projection)
+                html = build_fixture_page(
+                    role, cycle_type="initial", consultant_id=owner, withdrawal_projection=projection,
+                    active_cycles=(7,), closure_enabled=False,
+                )
                 self.assertEqual(expected, '/students/1001/applications/7/withdraw' in html)
                 self.assertIn(projection.diagnostic, html)
 
-    def test_pending_transfer_contract_does_not_hide_the_existing_cycle_withdrawal(self):
-        pending = SimpleNamespace(state="contract_pending", cycle_id=None, cycle_type="transfer", stage_key="transfer_contract_pending", stage_label="等待转学合同签署", transfer_precreation=False)
-        active = SimpleNamespace(state="active", cycle_id=7, cycle_type="initial")
+    def test_pending_transfer_contract_keeps_the_existing_round_available_for_closure(self):
+        pending = SimpleNamespace(
+            state="contract_pending", cycle_id=None, cycle_type="transfer",
+            stage_key="transfer_contract_pending", stage_label="等待转学合同签署",
+            transfer_precreation=False,
+        )
         html = build_fixture_page(
-            withdrawal_projection=pending, active_cycles=({"id": 7},), cycle_projection=active,
+            cycle_type="initial", withdrawal_projection=pending, active_cycles=(7,),
         )
-        self.assertIn('/students/1001/applications/7/withdraw', html)
+        self.assertIn('data-dialog-open="application-closure-dialog"', html)
+        self.assertIn('action="/students/1001/applications/7/close"', html)
+        self.assertIn('<option value="family_abandoned">', html)
         ambiguous = build_fixture_page(
-            withdrawal_projection=pending, active_cycles=({"id": 7}, {"id": 8}), cycle_projection=active,
+            cycle_type="initial", withdrawal_projection=pending, active_cycles=(7, 8),
         )
-        self.assertNotIn("终止本轮申请", ambiguous)
+        for cycle_id in (7, 8):
+            self.assertIn(f'application_cycle_id={cycle_id}&amp;show_closure=1', ambiguous)
+        self.assertNotIn("data-application-closure-form", ambiguous)
 
     def test_withdrawal_form_allows_the_delegated_manager(self):
         handler = object.__new__(app.CRMHandler)
@@ -254,6 +311,7 @@ class StudentDetailInternalOutputTests(unittest.TestCase):
     def test_visa_only_detail_shows_visa_progress_and_keeps_contract_access(self):
         html = build_fixture_page(visa_only=True)
         self.assertIn("签证 · 审理中", html)
+        self.assertIn('class="student-detail-stage">等待 Visa 结果</strong>', html)
         self.assertIn('data-tab="visa"', html)
         self.assertIn('data-tab="contracts"', html)
         self.assertIn('/visa-cases/create-500', html)
@@ -267,7 +325,11 @@ class StudentDetailInternalOutputTests(unittest.TestCase):
             offer_received_names=(),waiting_result_names=('Mount Waverley Heights Primary School',),
             not_submitted_names=(),final_school_name='',submitted_count=1,has_application_cycle=True,
             application_cycle_id=school_cycle)
-        summary=app.StudentDetailCardSummary('1001','07_school_response','等待学校发 Offer','2026-10-15',schools)
+        summary = (
+            app.StudentDetailCardSummary("1001", "07_school_response", "等待学校发 Offer", "2026-10-15", schools)
+            if state == "active" and projection_cycle == school_cycle
+            else visa_only_summary(schools)
+        )
         projection=SimpleNamespace(cycle_id=projection_cycle,cycle_type='initial',state=state,
             stage_key='07_school_response',stage_label='等待学校发 Offer',diagnostic='',outcome=None)
         return build_fixture_page(cycle_type='initial',visa_only=True,withdrawal_projection=projection,card_summary=summary)
@@ -315,8 +377,12 @@ class StudentDetailInternalOutputTests(unittest.TestCase):
     def test_necessary_controls_occur_once_in_existing_action_area(self):
         html = build_fixture_page()
         self.assertEqual(3, html.count("data-lifecycle-business-disposition"))
-        self.assertEqual(1, html.count('href="/students/1001/school-enrolments/current"'))
         self.assertEqual(1, html.count('href="/students/1001/school-enrolments"'))
+        self.assertEqual(1, html.count('data-dialog-open="application-closure-dialog"'))
+        local_admission = 'href="/students/1001/school-enrolments/current?local_admission=yes"'
+        self.assertNotIn(local_admission, html)
+        local_html = build_fixture_page(cycle_type="initial", active_cycles=(7,), visa_status="澳洲PR")
+        self.assertEqual(1, local_html.count(local_admission))
         actions = html.split('class="student-actions"', 1)[1].split('</div>\n          </div>', 1)[0]
         self.assertIn("data-lifecycle-business-disposition", actions)
         self.assertIn("沿用现有", actions)
@@ -326,6 +392,7 @@ class StudentDetailInternalOutputTests(unittest.TestCase):
         html = build_fixture_page("Staff", editable=False)
         self.assert_internal_output_absent(html)
         self.assertNotIn("data-lifecycle-business-disposition", html)
+        self.assertNotIn("data-application-closure-form", html)
         self.assertNotIn('href="/students/1001/school-enrolments', html)
 
     def test_lifecycle_failure_does_not_emit_internal_error_card(self):
