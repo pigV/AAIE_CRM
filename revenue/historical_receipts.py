@@ -9,6 +9,7 @@ from revenue.operational_visibility import RevenueOperationalVisibility
 from revenue.client_payments import CLIENT_PAYMENT_METHODS
 from revenue.access_policy import HISTORICAL_RECEIPT_MANAGER_ROLES
 TABLE = 'revenue_historical_receipts'
+AMOUNT_CORRECTION = 'historical_collection_amount_corrected'
 KINDS = {
     'client_service': '院校申请服务费', 'student_visa': '独立学生签证服务费',
     'guardian_590': '陪读签证服务费', 'visitor_600': '旅游签证申请服务费',
@@ -37,6 +38,18 @@ def supported_kinds(c):
     return {k: KINDS[k] for k in ('client_service', 'student_visa')}
 
 
+def effective_actual_cents_sql(alias):
+    """Use the latest audited amount without rewriting the original receipt."""
+    return f"""COALESCE((
+        SELECT json_extract(correction.result_json,'$.actual_cents')
+          FROM revenue_idempotency_receipts correction
+         WHERE correction.aggregate_uid={alias}.uid
+           AND correction.aggregate_type='historical_collection'
+           AND correction.command_type='{AMOUNT_CORRECTION}'
+         ORDER BY correction.id DESC LIMIT 1
+    ), {alias}.actual_cents)"""
+
+
 def reviews(c, cycle_id=None, student_id=None):
     if not available(c):
         return []
@@ -48,7 +61,16 @@ def reviews(c, cycle_id=None, student_id=None):
     if student_id:
         where.append('student_id=?')
         args.append(student_id)
-    return [dict(r) for r in c.execute('SELECT * FROM ' + TABLE + (' WHERE ' + ' AND '.join(where) if where else '') + ' ORDER BY id DESC', args)]
+    rows = c.execute(
+        f"SELECT h.*, {effective_actual_cents_sql('h')} AS effective_actual_cents FROM {TABLE} h"
+        + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY h.id DESC", args,
+    )
+    records = []
+    for row in rows:
+        record = dict(row)
+        record["actual_cents"] = record.pop("effective_actual_cents")
+        records.append(record)
+    return records
 
 def fee_kind(milestone):
     from revenue.visa_fee_policy import VISA_FEE_KINDS
@@ -338,6 +360,65 @@ class HistoricalReceiptService:
         with self._transaction():
             return self.repo.command(idempotency_key=key, command_type='historical_collection_draft_corrected',
                                      aggregate_type='historical_collection', payload=request,
+                                     actor_user_id=self.actor, operation=operation)
+
+    def correct_confirmed_amount(self, uid, *, expected_actual_cents, actual_cents, reason, key):
+        self._authorize(cancel=True)
+        self._integer(expected_actual_cents, '原到账')
+        self._integer(actual_cents, '更正后到账')
+        reason = reason.strip()
+        if actual_cents is None or expected_actual_cents is None or not 10 <= len(reason) <= 600:
+            raise ValueError('请填写更正前后金额及核对依据')
+        payload = dict(uid=uid, expected_actual_cents=expected_actual_cents,
+                       actual_cents=actual_cents, reason=reason)
+
+        def operation():
+            receipt = self._row(uid)
+            payment = self.c.execute(
+                """SELECT p.id,p.uid
+                     FROM revenue_payments p
+                     JOIN revenue_historical_receipts h ON h.payment_id=p.id
+                     JOIN revenue_commercial_cases c ON c.id=h.commercial_case_id
+                    WHERE h.uid=? AND h.status='confirmed' AND p.status='confirmed'
+                      AND c.student_id=h.student_id AND c.application_cycle_id=h.application_cycle_id
+                      AND p.payment_direction='received' AND p.counterparty_kind='client'
+                      AND p.external_reference=h.uid AND p.currency_code=h.currency_code
+                      AND p.amount_cents=h.actual_cents AND p.received_date=h.received_date
+                      AND p.allocated_cents=0
+                      AND NOT EXISTS (SELECT 1 FROM revenue_client_payment_allocations a WHERE a.payment_id=p.id)
+                      AND NOT EXISTS (SELECT 1 FROM revenue_payment_allocations a WHERE a.payment_id=p.id)
+                      AND NOT EXISTS (SELECT 1 FROM revenue_refunds r WHERE r.payment_uid=p.uid)
+                      AND EXISTS (SELECT 1 FROM revenue_historical_receipt_evidence e
+                                   WHERE e.historical_receipt_id=h.id AND e.evidence_kind='payment_evidence')""",
+                (uid,),
+            ).fetchone()
+            before = self.c.execute(
+                f"SELECT {effective_actual_cents_sql('h')} FROM {TABLE} h WHERE h.uid=?", (uid,),
+            ).fetchone()[0]
+            if not payment or receipt['settled_aud_cents'] is not None or before != expected_actual_cents:
+                raise ValueError('历史收款已变更、缺少凭证或存在分配、结算或退款，请重新核对')
+            delta = actual_cents - before
+            if not delta:
+                raise ValueError('更正金额与当前金额相同')
+            correction_uid = new_uid('historical-amount')
+            amount = abs(delta)
+            debit, credit = ('Bank', 'HistoricalClientFunds') if delta > 0 else ('HistoricalClientFunds', 'Bank')
+            now = self.repo.now()
+            self.c.executemany(
+                """INSERT INTO revenue_ledger_entries(
+                       uid,account_code,event_type,source_kind,source_uid,commercial_case_id,
+                       debit_cents,credit_cents,currency_code,occurred_at,created_by
+                   ) VALUES(?,?,'adjustment','historical_client_payment_amount',?,?,?,?,?,?,?)""",
+                [(new_uid('ledger'), account, correction_uid, receipt['commercial_case_id'],
+                  dr, cr, receipt['currency_code'], now, self.actor)
+                 for account, dr, cr in ((debit, amount, 0), (credit, 0, amount))],
+            )
+            return {**payload, 'correction_uid': correction_uid, 'payment_uid': payment['uid'],
+                    'currency_code': receipt['currency_code'], 'delta_cents': delta}
+
+        with self._transaction():
+            return self.repo.command(idempotency_key=key, command_type=AMOUNT_CORRECTION,
+                                     aggregate_type='historical_collection', payload=payload,
                                      actor_user_id=self.actor, operation=operation)
 
     def _no_overlap(self, row, *, additional_kinds=()):

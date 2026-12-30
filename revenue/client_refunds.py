@@ -57,12 +57,13 @@ def payment_refund_details(connection, payments):
 
 
 def historical_refund_source(connection, payment_uid, case_uid):
-    from revenue.historical_receipts import available
+    from revenue.historical_receipts import available, effective_actual_cents_sql
 
     if not refunds_available(connection) or not available(connection):
         return None
     return connection.execute(
-        """SELECT p.*,h.commercial_case_id,h.uid AS review_uid
+        f"""SELECT p.*,h.commercial_case_id,h.uid AS review_uid,
+                   {effective_actual_cents_sql('h')} AS effective_actual_cents
              FROM revenue_payments p
              JOIN revenue_historical_receipts h ON h.payment_id=p.id AND h.status='confirmed'
              JOIN revenue_commercial_cases c ON c.id=h.commercial_case_id
@@ -105,7 +106,7 @@ def historical_refund_details(connection, case_uid, records):
         record["historical_refund"] = dict(
             payment_uid=payment["uid"], currency_code=payment["currency_code"],
             received_date=payment["received_date"], refunds=recorded,
-            refund_remaining_cents=max(0, payment["amount_cents"] - sum(row["amount_cents"] for row in rows)),
+            refund_remaining_cents=max(0, payment["effective_actual_cents"] - sum(row["amount_cents"] for row in rows)),
             refund_requires_review=not complete,
         )
 
@@ -160,6 +161,49 @@ def fee_refund_totals(connection, fee_ids):
             fee_ids,
         )
     }
+
+
+def fee_original_currency_refunds(connection, fee_ids):
+    fee_ids = tuple(fee_ids)
+    if not fee_ids or not refunds_available(connection):
+        return {}
+    marks = ",".join("?" for _ in fee_ids)
+    totals = {}
+    for fee_id, currency, amount in connection.execute(
+        """SELECT a.fee_item_id,COALESCE(r.currency_code,p.currency_code),SUM(r.amount_cents)
+             FROM revenue_refunds r
+             JOIN revenue_client_payment_allocations a ON a.id=r.client_payment_allocation_id
+             JOIN revenue_payments p ON p.id=a.payment_id AND p.uid=r.payment_uid
+            WHERE r.status='paid' AND p.status='confirmed' AND a.fee_item_id IN (""" + marks + """)
+            GROUP BY a.fee_item_id,COALESCE(r.currency_code,p.currency_code)
+            ORDER BY a.fee_item_id,COALESCE(r.currency_code,p.currency_code)""",
+        fee_ids,
+    ):
+        totals.setdefault(fee_id, []).append({"currency_code": currency, "amount_cents": amount})
+    return totals
+
+
+def historical_original_currency_refunds(connection, case_predicate):
+    from revenue.historical_receipts import available, effective_actual_cents_sql
+
+    if not refunds_available(connection) or not available(connection):
+        return []
+    return connection.execute(
+        f"""SELECT h.*, c.uid AS case_uid, p.uid AS payment_uid,
+                   {effective_actual_cents_sql('h')} AS effective_actual_cents,
+                   SUM(r.amount_cents) AS refunded_actual_cents
+              FROM revenue_historical_receipts h
+              JOIN revenue_commercial_cases c ON c.id=h.commercial_case_id
+                  AND c.student_id=h.student_id AND c.application_cycle_id=h.application_cycle_id
+              JOIN revenue_payments p ON p.id=h.payment_id AND p.external_reference=h.uid
+              JOIN revenue_refunds r ON r.payment_uid=p.uid AND r.status='paid'
+                  AND r.client_payment_allocation_id IS NULL AND r.currency_code=p.currency_code
+             WHERE h.status='confirmed' AND p.status='confirmed' AND p.payment_direction='received'
+               AND p.counterparty_kind='client' AND p.currency_code=h.currency_code
+               AND NOT EXISTS (SELECT 1 FROM revenue_client_payment_allocations a WHERE a.payment_id=p.id)
+               AND """ + case_predicate + """
+             GROUP BY h.id ORDER BY MAX(r.refunded_at) DESC,h.id DESC"""
+    ).fetchall()
 
 
 def client_cash_totals(connection, *, start=None, end=None, case_uid="", case_predicate="1"):
@@ -316,7 +360,7 @@ class ClientRefundService:
             if not payment or effective < payment["received_date"]:
                 raise ValueError("请核对原历史收款归属及实际退款日期。")
             paid, _, _, _ = paid_refund_totals(self.connection, payment_uid)
-            if paid + actual_amount_cents > payment["amount_cents"]:
+            if paid + actual_amount_cents > payment["effective_actual_cents"]:
                 raise ValueError("退款金额超过此笔收款的可退款余额。")
             if self.connection.execute(
                 """SELECT 1 FROM revenue_refunds WHERE payment_uid=? AND status='paid'

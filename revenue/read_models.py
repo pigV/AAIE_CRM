@@ -17,7 +17,10 @@ from canonical_acceptance import active_acceptance_predicate
 from revenue.legacy_collection_correction import effective_client_base
 from revenue.client_fee_rules import CLIENT_FEE_RULES_2026
 from revenue.client_payments import CLIENT_PAYMENT_METHODS, client_payment_method_options
-from revenue.client_refunds import client_cash_totals, fee_refund_totals, payment_refund_details, refunds_available
+from revenue.client_refunds import (
+    client_cash_totals, fee_original_currency_refunds, fee_refund_totals,
+    historical_original_currency_refunds, payment_refund_details, refunds_available,
+)
 from revenue.operational_visibility import RevenueOperationalVisibility
 from revenue.visa_fee_policy import VISA_FEE_KINDS, signed_student_visa_package, fee_display_description
 from revenue.urls import case_url, cases_url, revenue_home_url
@@ -100,8 +103,8 @@ WORKSPACE_DEFINITIONS = {
             ("student_name", "学生"), ("student_id", "学生编号"),
             ("fee_type", "收费项目"), ("standard_base_cents", "标准基础费"),
             ("discount_cents", "折扣"), ("actual_receipts", "实收金额"),
-            ("gst_collected_cents", "已收 GST"),
-            ("outstanding_base_cents", "未收基础费"), ("status", "收费状态"),
+            ("gst_collected_cents", "已收 GST"), ("actual_refunds", "退款金额"),
+            ("net_actual_receipts", "净实收金额"), ("status", "收费状态"),
         ),
         "filters": (("all", "全部"), ("outstanding", "待收款"), ("settled", "已收清")),
     },
@@ -532,9 +535,6 @@ class RevenueReadModels:
                     case_predicate="1" if case_uid else self.visibility.case_predicate("c"),
                 ),
             }
-            if any(row["refunded_base_cents"] or row["refunded_gst_cents"] for row in rows):
-                result["columns"].insert(-2, {"key": "net_base_received_cents", "label": "净收基础费", "kind": "money"})
-                result["columns"].insert(-2, {"key": "net_gst_cents", "label": "净收 GST", "kind": "money"})
         if case_scope:
             result["student_context"] = case_scope
             result["title"] = "当前学生客户收费"
@@ -1296,7 +1296,9 @@ class RevenueReadModels:
         legacy_totals = {}
         for uid in {row["case_uid"] for row in rows}:
             legacy_totals.update(legacy_fee_receipt_totals(self.connection, uid))
-        actual_receipts = original_currency_receipts(self.connection, [row["id"] for row in rows])
+        fee_ids = [row["id"] for row in rows]
+        actual_receipts = original_currency_receipts(self.connection, fee_ids)
+        actual_refunds = fee_original_currency_refunds(self.connection, fee_ids)
         for row in rows:
             final_base = int(row["net_cents"])
             legacy_base, legacy_gst, unverified = legacy_totals.get(row["id"], (0, 0, 0))
@@ -1307,6 +1309,12 @@ class RevenueReadModels:
                 continue
             if active_filter == "settled" and (outstanding != 0 or unverified):
                 continue
+            receipts = actual_receipts.get(row["id"], [])
+            payouts = actual_refunds.get(row["id"], [])
+            net_by_currency = {item["currency_code"]: item["amount_cents"] for item in receipts}
+            for payout in payouts:
+                currency = payout["currency_code"]
+                net_by_currency[currency] = net_by_currency.get(currency, 0) - payout["amount_cents"]
             projected.append({
                 "uid": str(row["uid"]),
                 "student_name": self._student_display_name(str(row["student_id"])),
@@ -1316,7 +1324,12 @@ class RevenueReadModels:
                 "standard_base_cents": final_base + int(row["discount_cents"]),
                 "discount_cents": int(row["discount_cents"]),
                 "final_base_cents": final_base,
-                "actual_receipts": actual_receipts.get(row["id"], []),
+                "actual_receipts": receipts,
+                "actual_refunds": payouts,
+                "net_actual_receipts": [
+                    {"currency_code": currency, "amount_cents": amount}
+                    for currency, amount in sorted(net_by_currency.items())
+                ],
                 "base_received_cents": received,
                 "gst_collected_cents": None if unverified else int(row["gst_collected_cents"]) + legacy_gst,
                 "allocation_pending": bool(unverified),
@@ -1335,6 +1348,28 @@ class RevenueReadModels:
                     if case_uid else f"/revenue/cases/{quote(str(row['case_uid']), safe='')}"
                 ) + (f"?item={quote(str(row['uid']), safe='')}" if case_uid else ""),
             })
+        if not case_uid and active_filter == "all":
+            from revenue.historical_receipts import service_label
+
+            for entry in historical_original_currency_refunds(self.connection, case_predicate):
+                currency = entry["currency_code"]
+                received = entry["effective_actual_cents"]
+                refunded = entry["refunded_actual_cents"]
+                student_id = entry["student_id"]
+                case = quote(entry["case_uid"], safe="")
+                payment = quote(entry["payment_uid"], safe="")
+                projected.append({
+                    "uid": entry["uid"],
+                    "student_id": student_id,
+                    "student_name": self._student_display_name(student_id),
+                    "student_education_label": self._student_education_label(student_id),
+                    "fee_type": "历史收款 · " + service_label(dict(entry)),
+                    "actual_receipts": [{"currency_code": currency, "amount_cents": received}],
+                    "actual_refunds": [{"currency_code": currency, "amount_cents": refunded}],
+                    "net_actual_receipts": [{"currency_code": currency, "amount_cents": received - refunded}],
+                    "status": "历史已退款",
+                    "href": f"/revenue/cases/{case}#payment-{payment}",
+                })
         return projected
 
     def _direct_commission_rows(self, active_filter: str) -> list[dict[str, Any]]:

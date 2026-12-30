@@ -925,8 +925,10 @@ def render_revenue_workspace_page(
         for index, column in enumerate(columns):
             key = str(column["key"])
             raw = row.get(key)
-            if key == "actual_receipts":
-                value = " / ".join(_currency_money(item["currency_code"], int(item["amount_cents"])) for item in (raw or [])) or "未收款"
+            if key in {"actual_receipts", "actual_refunds", "net_actual_receipts"}:
+                value = " / ".join(
+                    _currency_money(item["currency_code"], int(item["amount_cents"])) for item in (raw or [])
+                ) or ("—" if key == "actual_refunds" else "未收款")
             elif column.get("kind") == "money":
                 value = ("待核对" if billing and row.get("allocation_pending") else "—") if raw is None else _money(int(raw))
             else:
