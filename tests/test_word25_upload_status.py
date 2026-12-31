@@ -60,6 +60,80 @@ class Word25UploadStatusTests(unittest.TestCase):
         self.assertEqual(1,self.db.one('SELECT count(*) FROM final_school_coe_confirmations')[0])
         self.assertIsNone(self.db.one('SELECT payment_completed_at FROM cycle_final_acceptances')[0])
 
+    def test_batch_confirms_earlier_language_and_main_coe_with_separate_evidence(self):
+        from final_school_coe import current_school_coe_rows, school_coe_batch_rows
+        from revenue.claim_eligibility import ClaimEligibilityResolver
+
+        self.coe_chain()
+        language_doc = self.f.review(
+            'COE + OSHC', 'COE', {},
+            {'intake_defer_0': '1', 'extract_coe_provider_0': 'Synthetic Private Language School',
+             'extract_coe_course_0': 'English Language (ELICOS)',
+             'extract_coe_start_date_0': '2027-01-10', 'extract_coe_end_date_0': '2030-12-19'},
+        )
+        with self.db.read_snapshot() as conn:
+            rows = school_coe_batch_rows(conn, self.sid, self.cycle, allow_historical=True)
+            self.assertEqual([], school_coe_batch_rows(conn, 'OTHER', self.cycle, allow_historical=True))
+        main, language = rows
+        self.assertEqual(['main', 'language'], [row['course_kind'] for row in rows])
+        html = self.h.coe_final_school_review(self.sid)
+        self.assertEqual(1, html.count('type="submit"'))
+        self.assertEqual(2, html.count('type="checkbox"'))
+        self.assertIn('27/01/2027', html)
+        self.assertIn('10/01/2027', html)
+        self.assertNotIn('2027-01-27', html)
+
+        self.h.form = {'cycle_id': str(self.cycle), 'coe_choice': [main['choice'], 'language/0']}
+        self.assertEqual('error', self.h.student_coe_confirm_final_schools('POST', self.sid)[2])
+        self.assertEqual(0, self.db.one('SELECT count(*) FROM final_school_coe_confirmations')[0])
+
+        self.h.form['coe_choice'] = [language['choice'], main['choice']]
+        from unittest.mock import patch
+
+        with patch('final_school_coe.confirm_language_coe', side_effect=ValueError('synthetic stale language')):
+            self.assertEqual('error', self.h.student_coe_confirm_final_schools('POST', self.sid)[2])
+        self.assertEqual(0, self.db.one('SELECT count(*) FROM final_school_coe_confirmations')[0])
+        self.assertEqual(0, self.db.one('SELECT count(*) FROM cycle_final_acceptances')[0])
+
+        self.assertEqual('success', self.h.student_coe_confirm_final_schools('POST', self.sid)[2])
+        self.assertEqual('success', self.h.student_coe_confirm_final_schools('POST', self.sid)[2])
+        self.assertEqual(2, self.db.one('SELECT count(*) FROM final_school_coe_confirmations')[0])
+        self.assertEqual('', self.h.coe_final_school_review(self.sid))
+        self.f.assert_coe_stage('10_visa_submission', 'CoE 已确认 · 等待递交 Visa')
+        with self.db.read_snapshot() as conn:
+            main_rows = current_school_coe_rows(conn, (self.cycle,))
+            self.assertEqual([main['coe_id']], [row['coe_id'] for row in main_rows])
+            resolver = ClaimEligibilityResolver(conn)
+            line = {'application_cycle_id': self.cycle, 'student_id': self.sid,
+                    'final_acceptance_id': main_rows[0]['acceptance_id']}
+            self.assertEqual(
+                (True, main['file_path']),
+                resolver._current_coe_path({**line, 'component_source_kind': 'final_acceptance'}),
+            )
+            self.assertEqual(
+                (True, language_doc['file_path']),
+                resolver._current_coe_path({**line, 'component_source_kind': 'school_language_course',
+                                            'coe_oshc_id': language['coe_id']}),
+            )
+
+    def test_closure_note_is_visible_in_followup_even_after_student_starts_a_new_round(self):
+        from application_cycle import create_student_cycle
+        from cycle_closure import staff_close_application
+
+        with self.db.transaction() as conn:
+            staff_close_application(conn, self.cycle, self.sid, 'family_abandoned', 1, self.f.stamp,
+                                    note='Synthetic closure <original note>')
+            create_student_cycle(conn, self.sid, 'initial', self.f.stamp, 1)
+        student = self.db.one('SELECT * FROM students WHERE student_id=?', (self.sid,))
+        html = self.h.student_detail_tab_content(student, 'reminders')
+        self.assertIn('aria-label="结案备注"', html)
+        self.assertEqual(1, html.count('Synthetic closure &lt;original note&gt;'))
+        self.assertIn('失败结案 · 家长放弃', html)
+        self.assertNotIn('Synthetic closure <original note>', html)
+        self.assertEqual(0, self.db.one(
+            "SELECT count(*) FROM reminders WHERE source_type='student_followup_note' AND student_id=?", (self.sid,)
+        )[0])
+
     def test_wrong_student_coe_never_advances_or_creates_acceptance(self):
         self.coe_chain(given='Someone',family='Else')
         self.assertNotEqual('10_visa_submission',self.f.stage())
@@ -119,9 +193,11 @@ class Word25UploadStatusTests(unittest.TestCase):
             self.assertEqual([offer_events[-1]['legacy_offer_id']], [row['id'] for row in load_offer_followups(conn)])
         self.f.assert_coe_stage('09_waiting_coe', '待确认最终学校及 CoE')
         review_html = self.h.coe_final_school_review(self.sid)
-        self.assertEqual(1, review_html.count('>确认最终学校及 CoE</button>'))
-        self.h.form = {'offer_event_id': str(rows[0]['offer_event_id']), 'evidence_reviewed': 'yes'}
-        self.assertEqual('success', self.h.student_coe_confirm_final_school('POST', self.sid, rows[0]['coe_id'])[2])
+        self.assertEqual(1, review_html.count('>确认所选 CoE</button>'))
+        self.assertEqual(1, review_html.count('name="coe_choice"'))
+        choice = f"main/{rows[0]['coe_id']}/{rows[0]['offer_event_id']}"
+        self.h.form = {'cycle_id': str(self.cycle), 'coe_choice': choice}
+        self.assertEqual('success', self.h.student_coe_confirm_final_schools('POST', self.sid)[2])
         self.assertEqual(1, self.db.one('SELECT count(*) FROM final_school_coe_confirmations')[0])
         self.f.assert_coe_stage('10_visa_submission', 'CoE 已确认 · 等待递交 Visa')
         with self.db.read_snapshot() as conn:

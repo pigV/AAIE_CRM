@@ -3,7 +3,10 @@ from datetime import date
 
 from revenue.approved_visa_fees import _require_admin
 from revenue.client_payments import ClientPaymentService
-from revenue.independent_visa_fees import NOT_VOIDED, VISA_FEE_VOID_COMMAND, VISA_FEE_VOID_KEY_PREFIX
+from revenue.independent_visa_fees import (
+    EMBASSY_COLLECTION_COMMAND, EMBASSY_COLLECTION_KEY_PREFIX,
+    NOT_VOIDED, VISA_FEE_VOID_COMMAND, VISA_FEE_VOID_KEY_PREFIX,
+)
 from revenue.repository import new_uid
 
 
@@ -38,6 +41,46 @@ def correct_fee(repo, *, actor, case_id, expected_cents, new_cents, reason, idem
         return repo.command(idempotency_key=idempotency_key, command_type='independent_visa_fee_corrected',
                             aggregate_type='independent_visa_fee', payload=payload, actor_user_id=actor,
                             operation=operation)
+
+
+def classify_embassy_collection(repo, *, actor, case_id, fee_uid, payment_uid,
+                                service_cents, embassy_cents, original_currency,
+                                original_amount_cents, evidence_document_id, reason):
+    """Classify a verified receipt using the existing append-only command receipts."""
+    reason = str(reason or '').strip()
+    if (not fee_uid or not payment_uid or not reason or original_currency not in ('AUD', 'CNY')
+            or any(type(value) is not int or value <= 0
+                   for value in (case_id, service_cents, embassy_cents, original_amount_cents, evidence_document_id))):
+        raise ValueError('请提供已核实的服务费、使馆代收、原收款与凭证。')
+    total = service_cents + embassy_cents
+    request = dict(case_id=case_id, fee_uid=fee_uid, payment_uid=payment_uid,
+                   service_cents=service_cents, embassy_cents=embassy_cents,
+                   original_currency=original_currency, original_amount_cents=original_amount_cents,
+                   evidence_document_id=evidence_document_id, reason=reason)
+    connection = repo.connection
+
+    def operation():
+        fee = _fee(connection, case_id)
+        if not fee or (fee['uid'], fee['net_cents'], fee['received_cents']) != (fee_uid, total, total):
+            raise ValueError('签证收费归属或已收总额已变化，请重新核对。')
+        receipt = connection.execute("""
+            SELECT a.allocated_base_cents,a.gst_cents,p.currency_code,p.amount_cents,p.evidence_document_id
+              FROM revenue_independent_visa_allocations a
+              JOIN revenue_payments p ON p.id=a.payment_id
+              JOIN revenue_documents proof ON proof.id=p.evidence_document_id
+             WHERE a.fee_id=? AND p.uid=? AND p.status='confirmed' AND p.payment_direction='received'
+               AND p.counterparty_kind='client' AND proof.document_kind='client_payment_evidence'
+               AND NOT EXISTS (SELECT 1 FROM revenue_refunds r WHERE r.payment_uid=p.uid AND r.status='paid')
+        """, (fee['id'], payment_uid)).fetchone()
+        if receipt is None or tuple(receipt) != (total, 0, original_currency, original_amount_cents, evidence_document_id):
+            raise ValueError('原收款、分配金额或凭证已变化，请重新核对。')
+        return dict(request, uid=fee_uid, allocated_base_cents=total)
+
+    with repo.fee_write_transaction():
+        _require_admin(repo, actor)
+        return repo.command(idempotency_key=EMBASSY_COLLECTION_KEY_PREFIX + fee_uid,
+                            command_type=EMBASSY_COLLECTION_COMMAND, aggregate_type='independent_visa_fee',
+                            payload=request, actor_user_id=actor, operation=operation)
 
 
 def void_archived_unpaid_fee(repo, *, actor, case_id, fee_uid, expected_cents, reason):

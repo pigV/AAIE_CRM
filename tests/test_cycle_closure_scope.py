@@ -147,3 +147,40 @@ class VisaClosureScopeTests(unittest.TestCase):
             self.conn, 2, refusal["id"], values=json.loads(refusal["proposed_json"]), **self.fixture.actor,
         )
         self.assertEqual(("active", None, None), self.closure())
+
+
+class ClosureArchiveTests(unittest.TestCase):
+    def test_archive_reads_original_notes_and_one_legacy_note_per_closed_round(self):
+        from cycle_closure import archive_result_label, closure_archive
+
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.executescript("""
+            CREATE TABLE application_cycles(id,student_id,sequence_no,cycle_type,status,outcome,closed_at);
+            CREATE TABLE application_cycle_closures(application_cycle_id,result,source,note,actor_user_id,closed_at);
+            CREATE TABLE users(id,display_name,username);
+            CREATE TABLE audit_logs(id,student_id,record_id,module_name,action_type,status,new_value,created_at,username);
+            INSERT INTO application_cycles VALUES
+                (1,'S',1,'initial','closed','withdrawn','2026-01-27'),
+                (2,'S',2,'progression','closed','withdrawn','2026-02-26'),
+                (3,'S',3,'transfer','closed','granted','2026-04-04'),
+                (4,'S',4,'initial','closed','superseded_by_transfer','2026-06-06'),
+                (5,'S',5,'transfer','active',NULL,NULL),
+                (6,'OTHER',1,'initial','closed','withdrawn','2026-01-21');
+            INSERT INTO application_cycle_closures VALUES
+                (2,'family_abandoned','staff','Recorded closure note',9,'2026-02-26'),
+                (6,'family_abandoned','staff','Other student',9,'2026-01-21');
+            INSERT INTO users VALUES (9,'Original Staff','original_staff');
+            INSERT INTO audit_logs VALUES
+                (1,'S','1','application_cycles','application_withdrawn','success','{"reason":"Old note"}','2026-01-25','staff'),
+                (2,'S','1','application_cycles','application_withdrawn','success','{"reason":"Final legacy note"}','2026-01-27','staff'),
+                (3,'S','2','application_cycles','application_withdrawn','success','{"reason":"Duplicate"}','2026-02-26','staff'),
+                (4,'OTHER','1','application_cycles','application_withdrawn','success','{"reason":"Other"}','2026-02-01','other');
+        """)
+        before = connection.total_changes
+        records = closure_archive(connection, "S")
+        self.assertEqual([3, 2, 1], [row["sequence_no"] for row in records])
+        self.assertEqual([None, "Recorded closure note", "Final legacy note"], [row["note"] for row in records])
+        self.assertEqual("Original Staff", records[1]["operator"])
+        self.assertEqual("成功结案 · 已下签", archive_result_label(records[0]))
+        self.assertEqual(before, connection.total_changes)

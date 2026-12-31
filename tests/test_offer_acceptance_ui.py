@@ -9,7 +9,7 @@ class OfferPanelUiTests(unittest.TestCase):
         @contextmanager
         def read_snapshot(self):
             connection=sqlite3.connect(':memory:')
-            connection.executescript('CREATE TABLE application_cycles(id,student_id); CREATE TABLE audit_logs(id,action_type,module_name,student_id,record_id,new_value);')
+            connection.executescript('CREATE TABLE application_cycles(id,student_id); CREATE TABLE student_documents(id,student_id,file_path,is_active,document_status,voided_at); CREATE TABLE audit_logs(id,action_type,module_name,student_id,record_id,new_value);')
             try:yield connection
             finally:connection.close()
 

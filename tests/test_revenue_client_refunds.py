@@ -78,6 +78,23 @@ class RevenueClientRefundTests(RevenueDatabaseFixture, unittest.TestCase):
             "billing", {"cash_start": ["2026-09-05"], "cash_end": ["2026-09-05"]}, case_uid="case-1",
         )
         self.assertEqual(-100_000, workspace["cash_summary"]["rows"][0]["net_actual_cents"])
+        row, = workspace["rows"]
+        self.assertEqual([], row["actual_receipts"])
+        self.assertEqual([{"currency_code": "AUD", "amount_cents": -100_000}], row["net_actual_receipts"])
+        self.assertTrue(all("cash_start=2026-09-05" in f["href"] and "cash_end=2026-09-05" in f["href"]
+                            for f in workspace["filters"]))
+        model = RevenueReadModels(self.connection)
+        for day, expected in (("2026-09-02", 240_000), ("2026-09-03", None)):
+            page = model.workspace("billing", {"cash_start": day, "cash_end": day}, case_uid="case-1")
+            self.assertEqual([] if expected is None else [expected], [
+                item["net_actual_cents"] for item in page["cash_summary"]["rows"]
+            ])
+            self.assertEqual([] if expected is None else [expected], [
+                amount["amount_cents"] for item in page["rows"] for amount in item["net_actual_receipts"]
+            ])
+        invalid = model.workspace("billing", {"cash_start": "2026-09-05", "cash_end": "2026-09-02"})
+        self.assertTrue(invalid["cash_summary"]["error"])
+        self.assertEqual([], invalid["rows"])
         payment_history = workspace["action"]["payment_history"][0]
         self.assertEqual(140_000, payment_history["refund_remaining_cents"])
         self.assertEqual("test-operator", payment_history["refunds"][0]["operator"])

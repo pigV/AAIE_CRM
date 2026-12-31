@@ -13,8 +13,10 @@ def render(rows, methods, csrf, token, *, can_record):
                   '待收款' if row['received_cents'] == 0 else '部分收款' if outstanding else '已收齐')
         amounts = ''
         if outstanding is not None:
+            embassy = row.get('embassy_collection_cents', 0)
+            embassy_amount = f'<div><dt>使馆代收</dt><dd>{_aud_money(embassy)}</dd></div>' if embassy else ''
             amounts = (f'<dl class="revenue-money-summary"><div><dt>服务费</dt><dd>{_aud_money(row["net_cents"])}</dd></div>'
-                       f'<div><dt>未收服务费</dt><dd>{_aud_money(outstanding)}</dd></div></dl>')
+                       f'{embassy_amount}<div><dt>未收服务费</dt><dd>{_aud_money(outstanding)}</dd></div></dl>')
         controls = ''
         if can_record and not row['archived_at'] and outstanding and row['uid']:
             options = [{**row, 'fee_item_uid': row['uid'], 'selected': True}]

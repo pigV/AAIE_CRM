@@ -79,16 +79,21 @@ def confirm_matching_school_coe(connection,student_id,coe_id,identity,actor,stam
     cur=connection.execute("""SELECT offer.*,school.sector_key AS actual_sector,school.state AS actual_state
         FROM offers offer JOIN schools school ON school.id=offer.school_id
         WHERE offer.student_id=? AND offer.application_cycle_id=?
-          AND offer.document_type IN ('SignedOffer','OfferAcceptance')
-          AND offer.offer_status IN ('signed','signed_received','accepted')
+          AND offer.document_type IN ('Offer','SignedOffer','OfferAcceptance')
+          AND offer.offer_status IN ('received','sent_to_parent','signed','signed_received','accepted')
           AND offer.classification_status='resolved'
           AND (coalesce(offer.offer_expiry_date,'')='' OR offer.offer_expiry_date>=?)
           AND EXISTS (SELECT 1 FROM student_documents d WHERE d.student_id=offer.student_id
                AND d.file_path=offer.signed_offer_file_path AND d.is_active=1
+               AND d.document_type IN ('SignedOffer','OfferAcceptance')
                AND d.document_status='active' AND d.voided_at IS NULL)""",(student_id,cycle['id'],today))
     offers=[dict(zip((x[0] for x in cur.description),r)) for r in cur]
+    from offer_versions import version_links
+    versions = version_links(connection, student_id)
     candidates=[]
     for offer in offers:
+        if offer['id'] in versions:
+            continue
         test={**coe,'document_id':documents[0][0],'school_name_snapshot':offer['school_name'],
               'sector_key':offer['actual_sector'],'state':offer['actual_state']}
         if not eligibility_reason(test):candidates.append(offer)

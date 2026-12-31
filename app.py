@@ -25583,7 +25583,10 @@ def offer_record_document_type(offer):
     return "Offer"
 
 
-def offer_record_file_path(offer):
+def offer_record_file_path(offer, version=""):
+    if version:
+        from offer_versions import file_versions
+        return file_versions(offer).get(version, "")
     document_type = offer_record_document_type(offer)
     signed_path = offer_record_value(offer, "signed_offer_file_path") or ""
     offer_path = offer_record_value(offer, "offer_file_path") or ""
@@ -28305,12 +28308,14 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/students/(\d+)/coe/course-tuition/([A-Za-z0-9_-]+)/profile$", self.student_course_profile_update),
                 (r"^/students/(\d+)/coe/enrolment/(\d+)/withdraw$", self.student_coe_enrolment_withdraw),
                 (r"^/students/(\d+)/coe/(\d+)/confirm-final-school$", self.student_coe_confirm_final_school),
+                (r"^/students/(\d+)/coe/confirm-final-schools$", self.student_coe_confirm_final_schools),
                 (r"^/students/(\d+)/coe/(\d+)/course-tuition$", self.student_coe_course_confirmation),
                 (r"^/students/(\d+)/offer/(\d+)/update$", self.offer_update),
                 (r"^/students/(\d+)/offer/(\d+)/classify$", self.offer_classify),
                 (r"^/students/(\d+)/school-materials/corrections$", self.student_school_material_corrections),
                 (r"^/students/(\d+)/documents/(\d+)/withdraw-source$", self.student_source_material_withdraw),
                 (r"^/students/(\d+)/offer/(\d+)/accept$", self.offer_accept),
+                (r"^/students/(\d+)/offer/(\d+)/link-version$", self.offer_link_version),
                 (r"^/students/(\d+)/offer/(\d+)/select-final$", self.offer_select_final),
                 (r"^/students/(\d+)/offer/(\d+)/withdraw-document-acceptance$", self.offer_document_acceptance_withdraw),
                 (r"^/students/(\d+)/offer/(\d+)/withdraw-acceptance$", self.offer_acceptance_withdraw),
@@ -63305,7 +63310,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             step_start = time.perf_counter()
             connection = db.connect()
             try:
+                from cycle_closure import archive_result_label, closure_archive
+
                 followup_notes = list_student_followup_notes(connection, student_id)
+                archived_closures = closure_archive(connection, student_id)
             finally:
                 db._release_connection(connection)
             active_users = db.all(
@@ -63391,6 +63399,26 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                   <div class="student-followup-actions">{reminder_actions}{edit_delete}</div>
                 </article>""")
 
+            closure_cards = []
+            for closure in archived_closures:
+                operator = "系统（签证结果）" if closure["source"] == "visa" else closure["operator"] or "未记录"
+                round_type = {"initial": "首次申请", "transfer": "转学", "progression": "升学"}.get(
+                    closure["cycle_type"], "申请",
+                )
+                closure_cards.append(f"""
+                  <article class="student-followup-card">
+                    <div class="student-followup-card-head">
+                      <strong>第 {esc(closure['sequence_no'])} 轮 · {esc(round_type)} · {esc(archive_result_label(closure))}</strong>
+                      <time>{esc(display_datetime(closure['closed_at']))}</time>
+                    </div>
+                    <p class="student-followup-note-content">{esc(closure['note'] or '未找到历史备注')}</p>
+                    <div class="student-followup-meta"><span>结案操作人：{esc(operator)}</span></div>
+                  </article>""")
+            closure_html = (
+                '<section class="student-followup-list" aria-label="结案备注"><h3>结案备注</h3>'
+                + "".join(closure_cards) + '</section>'
+            ) if closure_cards else ""
+
             student_reminders = db.all(
                 """SELECT r.*,u.display_name assigned_name FROM reminders r
                    LEFT JOIN users u ON u.id=r.assigned_to_user_id
@@ -63409,6 +63437,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         <section class="detail-section student-followup-notes" data-student-followup-notes><div class="panel-head"><div><h2>留言与提醒</h2><p>记录跟进信息，并在指定日期和时间提醒一位同事。</p></div><a class="secondary button-link" href="/reminders">打开提醒中心</a></div>
           {create_form}
           <div class="student-followup-list">{''.join(note_cards) or '<div class="empty">暂无留言，添加第一条跟进记录吧。</div>'}</div>
+          {closure_html}
           <details class="student-followup-other-reminders"><summary>查看该学生的其他提醒</summary>
             <div class="table-wrap"><table><thead><tr><th>状态</th><th>提醒</th><th>提醒时间</th><th>优先级</th><th>负责人</th></tr></thead><tbody>{reminder_rows or '<tr><td colspan="5" class="empty">暂无其他提醒</td></tr>'}</tbody></table></div>
           </details>
@@ -63753,6 +63782,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
 
     def offer_panel(self, student_id, offers):
         lifecycle_contexts = getattr(self, "_student_lifecycle_record_contexts", {})
+        import offer_versions
         from tertiary_course_display import offer_course_annotations
         from business_changes.snapshots import read_scope
         with read_scope(db) as connection:
@@ -63760,6 +63790,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             from offer_acceptance import active_final_offer_ids
             canonical_current_offer_ids = active_final_offer_ids(connection,student_id)
             inactive_files = inactive_material_paths(connection, student_id)
+            links = offer_versions.version_links(connection, student_id)
+        visible_ids = {int(offer["id"]) for offer in offers}
+        offers = [offer for offer in offers if links.get(int(offer["id"])) not in visible_ids]
         status_options = ("received", "sent_to_parent", "signed", "signed_received", "cancelled", "rejected", "expired")
         currency_options = ("AUD", "CNY", "USD")
         has_canonical_acceptances = db.one(
@@ -63836,6 +63869,51 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 thumb_src=f'/offers/{offer["id"]}/preview' if file_path else "",
                 has_file=bool(file_path),
             )
+            versions = offer_versions.file_versions(offer)
+            if all(versions.values()):
+                previews = []
+                for role, label in (("unsigned", "未签名版"), ("signed", "签名版")):
+                    preview_url = f'/offers/{offer["id"]}/preview?version={role}'
+                    download_url = f'/offers/{offer["id"]}/download?version={role}'
+                    preview = student_file_preview_panel(
+                        preview_src=f"{preview_url}&size=large", download_url=download_url,
+                        title=label, thumb_src=preview_url,
+                    )
+                    previews.append(
+                        f'<div class="offer-file-version" data-offer-version="{role}">'
+                        f'<strong>{label}</strong>{preview}</div>'
+                    )
+                file_preview = ''.join(previews)
+            version_actions = ""
+            if (can_workflow_module_save(self.user, "Offer") and offer_record_value(offer, "application_cycle_id")
+                    and document_type in offer_versions.FORMAL_OFFER_KINDS and any(versions.values())
+                    and not all(versions.values())
+                    and str(offer["offer_status"] or "").lower() not in offer_versions.INVALID_STATUSES):
+                version_label = "签名版" if versions["unsigned"] else "未签名版"
+                version_file_input = '<input type="file" name="file" accept=".pdf,.docx,.txt,.jpg,.jpeg,.png" required>'
+                version_actions = (
+                    f'<details class="offer-version-actions"><summary>补传{version_label}</summary>'
+                    f'<form method="post" enctype="multipart/form-data" action="/students/{student_id}/offer">'
+                    f'<input type="hidden" name="csrf" value="{esc(self.csrf)}">'
+                    f'<input type="hidden" name="offer_version_of" value="{int(offer["id"])}">'
+                    f'{material_upload_row(version_file_input, "上传并核对")}</form></details>'
+                )
+                eligible = [other for other in offers if offer_versions.can_pair_versions(offer, other)
+                            and str(other["offer_status"] or "").lower() not in offer_versions.INVALID_STATUSES]
+                if eligible:
+                    options = ''.join(
+                        f'<option value="{int(other["id"])}">'
+                        f'{esc(offer_record_value(other, "original_filename") or Path(offer_record_file_path(other)).name)}'
+                        f'（#{int(other["id"])}）</option>' for other in eligible
+                    )
+                    version_actions += (
+                        '<details class="offer-version-actions"><summary>关联已上传的另一版本</summary>'
+                        f'<form method="post" action="/students/{student_id}/offer/{offer["id"]}/link-version" '
+                        f'data-ajax-student-tab-form><input type="hidden" name="csrf" value="{esc(self.csrf)}">'
+                        '<label>选择已核实为同一份录取的文件<select name="other_offer_id" required>'
+                        f'<option value="">选择另一版本</option>{options}</select></label>'
+                        '<button class="secondary" type="submit">确认关联</button></form></details>'
+                    )
             deposit_amount = "" if offer["deposit_amount"] is None else str(offer["deposit_amount"])
             is_current_accepted = current_offer_id == int(offer["id"]) or int(offer['id']) in canonical_current_offer_ids
             is_muted = current_offer_id is not None and not is_current_accepted and str(offer["offer_status"] or "").lower() != "accepted"
@@ -63982,7 +64060,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 f'<label>接收定金<div class="money-input"><input type="number" step="0.01" name="deposit_amount" value="{esc(deposit_amount)}"><select name="deposit_currency">{currency_select}</select></div></label>'
                 f'{status_field}'
                 f'<div class="offer-card-save"><button class="secondary">保存</button><small class="inline-save-status" data-save-status></small></div>'
-                f'</form>{classification_form}<div class="offer-acceptance-actions">{accept_action}</div></div>'
+                f'</form>{classification_form}<div class="offer-acceptance-actions">{accept_action}{version_actions}</div></div>'
                 f'<aside class="student-file-record-file">{file_preview}</aside>'
                 f'</article>'
             )
@@ -64143,37 +64221,77 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if not can_review_module_action(self.user, "COE + OSHC", "confirm"):
             return ""
         from business_changes.snapshots import read_scope
-        from final_school_coe import current_school_coe_rows, evidence_snapshot, historical_school_coe_rows
+        from final_school_coe import school_coe_batch_rows
 
         with read_scope(db) as connection:
             if not is_workflow_v2_active(connection):
                 return ""
-            cycle_ids = tuple(row[0] for row in connection.execute(
-                "SELECT id FROM application_cycles WHERE student_id=? AND status='active'", (student_id,)
-            ))
+            cycles = connection.execute(
+                """SELECT id,sequence_no FROM application_cycles WHERE student_id=? AND status='active'
+                   AND cycle_type='initial' AND education_stream='school_education' ORDER BY sequence_no,id""",
+                (student_id,),
+            ).fetchall()
+            allow_historical = can_workflow_module_save(self.user, "Offer")
             candidates = [
-                row for row in current_school_coe_rows(connection, cycle_ids)
-                if row["evidence_snapshot"] != evidence_snapshot(row)
+                (cycle, school_coe_batch_rows(connection, student_id, cycle["id"], allow_historical=allow_historical))
+                for cycle in cycles
             ]
-            if can_workflow_module_save(self.user, "Offer"):
-                candidates.extend(historical_school_coe_rows(connection, student_id))
         forms = []
-        for row in candidates:
-            coe_id = row["coe_id"]
+        for cycle, rows in candidates:
+            if not rows:
+                continue
+            choices = []
+            for row in rows:
+                coe_id = row["coe_id"]
+                kind = "主课" if row["course_kind"] == "main" else "语言课"
+                date = display_date_value(row["coe_start_date"])
+                choices.append(f"""
+                    <div class="final-coe-review-row">
+                      <label class="final-coe-review-choice">
+                        <input type="checkbox" name="coe_choice" value="{esc(row['choice'])}">
+                        <span>{kind} · {esc(row['school_name_snapshot'])} · {esc(row['coe_course'])} · {esc(date)}</span>
+                      </label>
+                      <a href="/coe-oshc/{coe_id}/preview" target="_blank" rel="noopener">查看 CoE 原件</a>
+                    </div>
+                """)
             forms.append(f"""
-                <form class="stack-form" method="post" action="/students/{student_id}/coe/{coe_id}/confirm-final-school">
+                <form class="stack-form final-coe-review" method="post" action="/students/{student_id}/coe/confirm-final-schools">
                   <input type="hidden" name="csrf" value="{esc(self.csrf)}">
-                  <input type="hidden" name="acceptance_id" value="{esc(row.get('acceptance_id', ''))}">
-                  <input type="hidden" name="offer_event_id" value="{esc(row.get('offer_event_id', ''))}">
-                  <p>{esc(row['school_name_snapshot'])} · {esc(row['coe_course'])} · {esc(row['coe_start_date'])}</p>
-                  <a href="/coe-oshc/{coe_id}/preview" target="_blank" rel="noopener">查看 CoE 原件</a>
-                  <label><input type="checkbox" name="evidence_reviewed" value="yes" required>
-                    已核对学生、申请轮次、实际入读学校及主课</label>
-                  <button class="secondary" type="submit">确认最终学校及 CoE</button>
+                  <input type="hidden" name="cycle_id" value="{cycle['id']}">
+                  <p>第 {cycle['sequence_no']} 轮。请核对原件并勾选所有实际入读的课程。</p>
+                  {''.join(choices)}
+                  <button class="secondary" type="submit">确认所选 CoE</button>
                 </form>""")
         if not forms:
             return ""
         return '<section class="panel"><h3>待确认最终学校及 CoE</h3>' + "".join(forms) + "</section>"
+
+    def student_coe_confirm_final_schools(self, method, student_id):
+        if method != "POST":
+            return self.error_page("不支持此请求方式。", HTTPStatus.METHOD_NOT_ALLOWED)
+        from business_changes.authorization import current_staff
+        from business_changes.commands import TransactionView
+        from final_school_coe import confirm_school_coe_batch
+        from workflow_offer_events import WorkflowEventError
+
+        try:
+            cycle_id = int(form_text_value(self.form, "cycle_id"))
+            raw = self.form.get("coe_choice", [])
+            choices = raw if isinstance(raw, list) else [raw]
+            with db.transaction() as connection:
+                if not is_workflow_v2_active(connection):
+                    raise ValueError("本轮业务尚未启用 CoE 确认。")
+                actor = current_staff(connection, self.user["id"])
+                with db.business_scope(TransactionView(connection, "bc_staff_authorization")):
+                    if not can_review_module_action(actor, "COE + OSHC", "confirm"):
+                        raise PermissionError("没有确认最终学校及 CoE 的权限。")
+                    allow_historical = can_workflow_module_save(actor, "Offer")
+                confirm_school_coe_batch(
+                    connection, student_id, cycle_id, choices, actor, now_iso(), allow_historical=allow_historical,
+                )
+        except (TypeError, ValueError, PermissionError, WorkflowEventError) as exc:
+            return self.flash_redirect(f"/students/{student_id}?tab=coe", str(exc), "error")
+        return self.flash_redirect(f"/students/{student_id}?tab=coe", "已确认所选 CoE。")
 
     def student_coe_confirm_final_school(self, method, student_id, coe_id):
         if method != "POST":
@@ -73684,7 +73802,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 payment_details = self.transfer_payment_review_details_html(
                     connection, student_id, metadata.get("form") or {},
                 )
-        if module == 'Offer' and not (metadata.get('form') or {}).get('transfer_branch_id') and record_picker_and_uploader.upload_context_from_form(metadata.get('form') or {}) is None:
+        if module == 'Offer' and (metadata.get('form') or {}).get('offer_version_of'):
+            cycle_selection = '<p>此文件将作为选定 Offer 的另一版本保存。</p>'
+        elif module == 'Offer' and not (metadata.get('form') or {}).get('transfer_branch_id') and record_picker_and_uploader.upload_context_from_form(metadata.get('form') or {}) is None:
             from reviewed_upload_workflow import render_offer_cycle_selection
             with db.read_snapshot() as connection:
                 cycle_selection=render_offer_cycle_selection(connection,student_id,selected=(metadata.get('form') or {}).get('application_cycle_id'))
@@ -73877,6 +73997,24 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             if offer_status == "accepted":
                 offer_status = "received"
             signed_offer_path = str(destination) if doc_type in {"SignedOffer", "OfferAcceptance"} else ""
+            version_of = stored_form.get("offer_version_of")
+            if version_of:
+                from offer_versions import attach_version_file
+
+                if not re.fullmatch(r"[0-9]{1,18}", str(version_of)):
+                    raise ValueError("Offer 版本归属无效。")
+                with db.transaction() as connection:
+                    business_record_id = attach_version_file(
+                        connection, student_id, int(version_of), document_type=doc_type, file_path=destination,
+                        metadata={"school_name": school_name, "offer_date": offer_date_value,
+                                  "course_start_date": course_start_value},
+                    )
+                db.audit(
+                    self.user, "offer_file_version_attached", "offers", business_record_id,
+                    str(destination), student_id=student_id,
+                    new_value=json.dumps({"document_id": document_id, "kind": doc_type}, ensure_ascii=False),
+                )
+                return business_record_id
             accepted_date = ""
             lifecycle_stamp = now_iso()
             with db.transaction() as connection:
@@ -74349,7 +74487,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 return respond(f"/students/{student_id}?tab={config['tab']}", "已移除所选待审文件，已有正式文件保持不变。")
         allowed_types = set(module_document_types(module))
         stored_form = dict(metadata.get("form") or {})
-        if module == 'Offer' and self.form.get('offer_application_cycle_id'):
+        if module == 'Offer' and not stored_form.get('offer_version_of') and self.form.get('offer_application_cycle_id'):
             stored_form['application_cycle_id']=self.form['offer_application_cycle_id']
         if module == "Offer":
             needs_language_column = any(
@@ -74380,7 +74518,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             ):
                 return self.error_page("仅 Admin / Manager 可以管理转学合同", 403)
         transfer_branch_snapshot = None
-        if module in {"Offer", "Payments", "COE + OSHC"}:
+        adding_offer_version = module == "Offer" and bool(stored_form.get("offer_version_of"))
+        if module in {"Offer", "Payments", "COE + OSHC"} and not adding_offer_version:
             validation_connection = db.connect()
             try:
                 requires_acceptance = module == "Payments"
@@ -75221,6 +75360,25 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             "city_name": classification.city_name,
             "sector_key": classification.sector_key,
         })
+
+    def offer_link_version(self, method, student_id, offer_id):
+        from offer_versions import link_existing_versions
+
+        if method != "POST":
+            return self.json_response({"ok": False, "error": "method_not_allowed"}, 405)
+        if not can_workflow_module_save(self.user, "Offer"):
+            return self.json_response({"ok": False, "message": "没有关联 Offer 文件的权限。"}, 403)
+        other = str(self.form.get("other_offer_id") or "")
+        if not re.fullmatch(r"[0-9]{1,18}", other) or set(self.form) - {"csrf", "other_offer_id"}:
+            return self.json_response({"ok": False, "message": "请选择另一版本。"}, 400)
+        try:
+            with db.transaction() as connection:
+                primary = link_existing_versions(
+                    connection, student_id, int(offer_id), int(other), actor_id=self.user["id"], stamp=now_iso(),
+                )
+        except OfferAcceptanceError as exc:
+            return self.json_response({"ok": False, "message": str(exc), "error": exc.code}, 400)
+        return self.json_response({"ok": True, "message": "Offer 两个版本已关联。", "offer_id": primary})
 
     def offer_accept(self, method, student_id, offer_id):
         from offer_acceptance import accept_offer_document
@@ -80046,7 +80204,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if not self.require("offers.manage"):
             return
         offer = db.one("SELECT * FROM offers WHERE id=?", (offer_id,))
-        file_path = offer_record_file_path(offer) if offer else ""
+        version = (getattr(self, "query", {}).get("version") or [""])[0]
+        file_path = offer_record_file_path(offer, version) if offer else ""
         if not offer or not file_path:
             return self.error_page("Offer 文件不存在", 404)
         student = db.one("SELECT * FROM students WHERE student_id=?", (offer["student_id"],))
@@ -80067,7 +80226,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if method != "GET" or not self.require("offers.manage"):
             return
         offer = db.one("SELECT * FROM offers WHERE id=?", (offer_id,))
-        file_path = offer_record_file_path(offer) if offer else ""
+        version = (getattr(self, "query", {}).get("version") or [""])[0]
+        file_path = offer_record_file_path(offer, version) if offer else ""
         if not offer or not file_path:
             return self.text("Not found", 404)
         student = db.one("SELECT * FROM students WHERE student_id=?", (offer["student_id"],))
@@ -80088,7 +80248,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 page_number = max(1, min(total_pages, page_number))
             except Exception:
                 total_pages = 1
-        preview_path = make_preview(f"offer_{offer_id}", path.name, data, mimetypes.guess_type(path.name)[0] or "", size=size, page=page_number)
+        preview_path = make_preview(f"offer_{offer_id}_{version}" if version else f"offer_{offer_id}", path.name, data, mimetypes.guess_type(path.name)[0] or "", size=size, page=page_number)
         target = Path(preview_path).resolve()
         if PREVIEW_DIR.resolve() not in target.parents or not target.is_file():
             return self.text("Not found", 404)

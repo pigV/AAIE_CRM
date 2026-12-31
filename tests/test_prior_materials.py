@@ -74,8 +74,10 @@ class PriorMaterialTests(unittest.TestCase):
                     (sid,new_kind,stamp,stamp)).lastrowid
                 cycles.create_student_cycle(conn,sid,new_kind,stamp,1,source_student_case_id=case_id)
 
-    def upload(self, sid, module, files):
+    def upload(self, sid, module, files, cycle_id=None):
         body = b'--batch\r\nContent-Disposition: form-data; name="csrf"\r\n\r\ncsrf\r\n'
+        if cycle_id is not None:
+            body += f'--batch\r\nContent-Disposition: form-data; name="application_cycle_id"\r\n\r\n{cycle_id}\r\n'.encode()
         for name, text in files:
             body += (f'--batch\r\nContent-Disposition: form-data; name="file"; filename="{name}"'
                      f'\r\nContent-Type: text/plain\r\n\r\n{text}\r\n').encode()
@@ -104,8 +106,20 @@ class PriorMaterialTests(unittest.TestCase):
             self.advance(sid,other)
             with self.db.read_snapshot() as connection:
                 self.assertIsNone(engagement(connection, sid).current_cycle_id)
-            self.assertFalse(self.h.prior_material_panel(sid,'visa'))
+            later = self.db.one(
+                "SELECT id FROM application_cycles WHERE student_id=? ORDER BY sequence_no DESC LIMIT 1", (sid,),
+            )[0]
             self.assertEqual(self.upload(sid,'visa',[('visa.txt','test')]),403)
+            for module in ('offer','coe','visa'):
+                page = self.h.prior_material_panel(sid, module)
+                self.assertIn(f'name="application_cycle_id" value="{active}"', page)
+                self.assertIn(f'name="application_cycle_id" value="{later}"', page)
+                self.assertEqual(303, self.upload(sid,module,[(module+'.txt','SYNTHETIC original')],cycle_id=later))
+                self.assertEqual((later, other), tuple(self.db.one(
+                    'SELECT first_cycle_id,intake FROM prior_materials WHERE student_id=? AND module=?',
+                    (sid, module),
+                )))
+            self.assertEqual(403, self.upload('701','visa',[('foreign.txt','test')],cycle_id=later))
 
     def test_closed_archive_keeps_records_and_rejects_foreign_access(self):
         self.student('704','transfer')
@@ -141,6 +155,22 @@ class PriorMaterialTests(unittest.TestCase):
         self.assertEqual(action('GET','704','coe','preview',rid),403)
         with self.assertRaises(sqlite3.IntegrityError), self.db.transaction() as conn:
             conn.execute('DELETE FROM prior_materials')
+
+    def test_legacy_transfer_scope_and_display_only_coe_labels(self):
+        self.student('711', 'initial')
+        self.advance('711', 'transfer')
+        cycle = self.db.one("SELECT id FROM application_cycles WHERE student_id='711' AND cycle_type='transfer'")[0]
+        for module in ('offer', 'coe', 'visa'):
+            self.assertIn(f'name="application_cycle_id" value="{cycle}"', self.h.prior_material_panel('711', module))
+        self.assertEqual(303, self.upload('711','coe',[('original.txt','SYNTHETIC only')],cycle_id=cycle))
+        row = self.db.one("SELECT id FROM prior_materials WHERE student_id='711'")
+        self.h.form = {'kind':'LetterOfConfirmation'}
+        pending = self.h.prior_material_panel('711','coe')
+        self.assertIn('value="LetterOfConfirmation"', pending)
+        self.assertIn('Letter of Confirmation', pending)
+        self.assertEqual(303, self.h.prior_material_action('POST','711','coe','review',str(row['id'])))
+        self.assertIn('已核对 · Letter of Confirmation', self.h.prior_material_panel('711','coe'))
+        self.assertEqual('LetterOfConfirmation', self.db.one('SELECT kind FROM prior_materials WHERE id=?', (row['id'],))[0])
 
     def test_existing_insurance_and_visa_do_not_create_business_events(self):
         self.student('706','progression')

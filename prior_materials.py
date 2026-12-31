@@ -127,6 +127,46 @@ def engagement(conn, sid, *, archive=False):
     return Engagement(first, intent, current_cycle)
 
 
+def material_engagements(conn, sid, *, include_archive=False):
+    """Resolve original-material targets from the student's actual application rounds."""
+    rounds = conn.execute("""
+        SELECT c.id,c.sequence_no,c.cycle_type,c.outcome,
+               CASE WHEN linked_case.case_type IN ('transfer','progression')
+                    THEN linked_case.case_type END AS linked_type
+          FROM application_cycles c
+          JOIN students s ON s.student_id=c.student_id AND s.deleted_at IS NULL
+          LEFT JOIN student_cases linked_case ON linked_case.id=c.source_student_case_id
+               AND linked_case.student_id=c.student_id
+         WHERE c.student_id=? ORDER BY c.sequence_no,c.id
+    """, (sid,)).fetchall()
+    if not rounds:
+        return {}
+    targets = {}
+    first = engagement(conn, sid)
+    replacement_id = None
+    if first:
+        if (len(rounds) > 1 and rounds[0]['cycle_type'] == 'initial'
+                and rounds[0]['outcome'] == 'superseded_by_' + first.intent
+                and rounds[1]['cycle_type'] == first.intent):
+            replacement_id = rounds[1]['id']
+        targets[first.cycle] = Engagement(first.cycle, first.intent, replacement_id or first.cycle)
+    for row in rounds:
+        cycle_id = row['id']
+        if cycle_id in targets or cycle_id == replacement_id:
+            continue
+        intent = row['cycle_type'] if row['cycle_type'] in ('transfer', 'progression') else row['linked_type']
+        if intent in ('transfer', 'progression'):
+            targets[cycle_id] = Engagement(cycle_id, intent, cycle_id)
+    if include_archive:
+        for row in conn.execute("""
+            SELECT first_cycle_id,intake FROM prior_materials
+             WHERE student_id=? GROUP BY first_cycle_id,intake ORDER BY MIN(id)
+        """, (sid,)):
+            cycle_id = row['first_cycle_id']
+            targets.setdefault(cycle_id, Engagement(cycle_id, row['intake'], None))
+    return targets
+
+
 def extract(api, module, upload):
     kind = {'offer':'Offer', 'coe':'Other', 'visa':'Visa'}[module]
     details = {}
@@ -191,7 +231,7 @@ def store(api, student, module, files, actor, owner):
                 created.append(path)
                 stream.write(upload.data)
         with api.db.transaction() as conn:
-            if engagement(conn, sid) != owner:
+            if material_engagements(conn, sid).get(owner.cycle) != owner:
                 raise ValueError('委托已变化，请刷新后重试')
             inserted = []
             for upload, name, kind, data in prepared:
@@ -256,14 +296,24 @@ def handle(api, handler, method, sid, module, action, record_id=None):
     if not student:
         return handler.error_page('学生不存在',404)
     with read_scope(api.db) as conn:
-        owner = engagement(conn,sid,archive=read)
-        if not owner or (not read and not owner.current):
-            return handler.error_page('请从首次委托的历史记录查阅',403)
-        keys = (record_id,sid,owner.cycle,module)
-        row = conn.execute("""SELECT * FROM prior_materials
-            WHERE id=? AND student_id=? AND first_cycle_id=? AND module=?""",keys).fetchone()
-    if record_id and not row:
-        return handler.error_page('文件不存在',404)
+        targets = material_engagements(conn, sid, include_archive=read)
+        if action == 'upload':
+            requested = str(handler.form.get('application_cycle_id') or '').strip()
+            writable = [target for target in targets.values() if target.current]
+            if requested:
+                owner = next((target for target in writable if str(target.current_cycle_id) == requested), None)
+            else:
+                owner = writable[0] if len(writable) == 1 else None
+            if owner is None:
+                return handler.error_page('请选择可上传原有材料的转学或升学轮次', 403)
+            row = None
+        else:
+            row = conn.execute("""SELECT * FROM prior_materials
+                WHERE id=? AND student_id=? AND module=?""", (record_id, sid, module)).fetchone()
+            owner = targets.get(row['first_cycle_id']) if row else None
+            if owner is None or (not read and not owner.current):
+                return handler.error_page('文件不存在或轮次不可用', 404)
+        keys = (record_id, sid, owner.cycle, module)
     try:
         if read:
             return deliver(api,handler,student,module,row,action == 'preview')
@@ -273,7 +323,7 @@ def handle(api, handler, method, sid, module, action, record_id=None):
             message = '已保存原件，请核对识别信息'
         else:
             with api.db.transaction() as conn:
-                if engagement(conn,sid) != owner:
+                if material_engagements(conn,sid).get(owner.cycle) != owner:
                     raise ValueError('委托已变化，请刷新')
                 if action == 'review':
                     kind = handler.form.get('kind',row['kind'])
@@ -323,20 +373,31 @@ def panel(api, handler, sid, module, history=False):
     with read_scope(api.db) as conn:
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='prior_materials'").fetchone():
             return ''
-        owner = engagement(conn,sid,archive=history)
-        if not owner or (not history and not owner.current):
-            return ''
-        rows = conn.execute("""SELECT p.*,u.display_name uploader,r.display_name reviewer,v.display_name voider
-            FROM prior_materials p JOIN users u ON u.id=p.uploaded_by
-            LEFT JOIN users r ON r.id=p.reviewed_by LEFT JOIN users v ON v.id=p.voided_by
-            WHERE p.student_id=? AND p.first_cycle_id=? AND p.module=?
-            ORDER BY p.voided_at IS NOT NULL,p.reviewed_at IS NOT NULL,p.kind,p.id DESC""",(sid,owner.cycle,module)).fetchall()
-        visa_records = []
-        if (module == 'offer' and permitted(api, handler.user, 'visa', 'view')
-                and permitted(api, handler.user, 'visa', 'preview')):
-            visa_records = conn.execute("""SELECT id,original_name FROM prior_materials WHERE student_id=?
-                AND first_cycle_id=? AND module='visa' AND voided_at IS NULL ORDER BY id""",
-                (sid, owner.cycle)).fetchall()
+        targets = material_engagements(conn, sid, include_archive=True)
+        round_numbers = {row[0]: row[1] for row in conn.execute(
+            'SELECT id,sequence_no FROM application_cycles WHERE student_id=?', (sid,),
+        )}
+        return ''.join(
+            _round_panel(api, handler, conn, sid, module, owner,
+                         round_numbers[owner.current_cycle_id or owner.cycle], history or not owner.current)
+            for owner in sorted(targets.values(),
+                                key=lambda owner: round_numbers[owner.current_cycle_id or owner.cycle],
+                                reverse=True)
+        )
+
+
+def _round_panel(api, handler, conn, sid, module, owner, sequence, history):
+    rows = conn.execute("""SELECT p.*,u.display_name uploader,r.display_name reviewer,v.display_name voider
+        FROM prior_materials p JOIN users u ON u.id=p.uploaded_by
+        LEFT JOIN users r ON r.id=p.reviewed_by LEFT JOIN users v ON v.id=p.voided_by
+        WHERE p.student_id=? AND p.first_cycle_id=? AND p.module=?
+        ORDER BY p.voided_at IS NOT NULL,p.reviewed_at IS NOT NULL,p.kind,p.id DESC""",(sid,owner.cycle,module)).fetchall()
+    visa_records = []
+    if (module == 'offer' and permitted(api, handler.user, 'visa', 'view')
+            and permitted(api, handler.user, 'visa', 'preview')):
+        visa_records = conn.execute("""SELECT id,original_name FROM prior_materials WHERE student_id=?
+            AND first_cycle_id=? AND module='visa' AND voided_at IS NULL ORDER BY id""",
+            (sid, owner.cycle)).fetchall()
     if history and not rows:
         return ''
     title = MODULES[module][2]
@@ -344,8 +405,9 @@ def panel(api, handler, sid, module, history=False):
     csrf = f'<input type="hidden" name="csrf" value="{escape(handler.csrf)}">'
     def can(action):
         return permitted(api,handler.user,module,action)
-    parts = [f'<section class="panel" id="prior-{module}"><h3>{title}</h3>',
-             f'<p>首次委托 · {"转学" if owner.intent=="transfer" else "升学"} · 仅归档委托前已有的文件，不计入本次申请进度。</p>']
+    panel_anchor = "" if history else f' id="prior-{module}-cycle-{owner.cycle}"'
+    parts = [f'<section class="panel"{panel_anchor}><h3>{title}</h3>',
+             f'<p>第 {sequence} 轮 · {"转学" if owner.intent=="transfer" else "升学"} · 归档本轮申请前已有的文件。</p>']
     if visa_records:
         parts.append('<h4>原学校签证</h4><ul>')
         for visa_id, original_name in visa_records:
@@ -356,7 +418,9 @@ def panel(api, handler, sid, module, history=False):
         file_input = ('<input type="file" name="file" multiple required '
                       'accept=".pdf,.docx,.txt,.jpg,.jpeg,.png" aria-label="选择原有材料">')
         parts.append(f'<form class="material-upload-form" method="post" enctype="multipart/form-data" '
-                     f'action="{base}/upload">{csrf}{material_upload_row(file_input, "上传并核对")}</form>')
+                     f'action="{base}/upload">{csrf}'
+                     f'<input type="hidden" name="application_cycle_id" value="{owner.current_cycle_id}">'
+                     f'{material_upload_row(file_input, "上传并核对")}</form>')
     stamp = api.content_created_datetime_display
     first_pending = True
     group = None
@@ -365,7 +429,8 @@ def panel(api, handler, sid, module, history=False):
         void = bool(row['voided_at'])
         done = bool(row['reviewed_at'])
         status = '已核对' if done else '待核对'
-        label = '已作废 · 历史文件' if void else f"{status} · {row['kind']}"
+        kind_label = api.module_document_type_label('COE + OSHC', row['kind']) if module == 'coe' else row['kind']
+        label = '已作废 · 历史文件' if void else f"{status} · {kind_label}"
         anchor = '' if history else f'id="prior-{module}-{rid}"'
         if label != group:
             parts.append(f'<h4>{escape(label)}</h4>')
@@ -381,7 +446,7 @@ def panel(api, handler, sid, module, history=False):
             parts.append(f'<a class="secondary button-link compact" href="{base}/download/{rid}">下载</a>')
         parts.append('</div></div>')
         if void:
-            parts.append(f"<p>{escape(row['kind'])} · {escape(row['voider'] or str(row['voided_by']))} 于 {stamp(row['voided_at'])} 作废 · {escape(row['void_reason'] or '')}</p>")
+            parts.append(f"<p>{escape(kind_label)} · {escape(row['voider'] or str(row['voided_by']))} 于 {stamp(row['voided_at'])} 作废 · {escape(row['void_reason'] or '')}</p>")
         if done:
             parts.append(f"<small>已核对 · {escape(row['reviewer'] or str(row['reviewed_by']))} · {stamp(row['reviewed_at'])}</small>")
         if not done and not void and not history and can('confirm'):
@@ -389,8 +454,11 @@ def panel(api, handler, sid, module, history=False):
             first_pending = False
             parts.append(f'<details class="prior-review"{expanded}><summary>Review · 核对原件信息</summary><form method="post" action="{base}/review/{rid}">{csrf}<div class="dialog-grid">')
             if module == 'coe':
-                options = ''.join(f'<option {"selected" if k == row["kind"] else ""}>{escape(k)}</option>'
-                                  for k in api.module_document_types('COE + OSHC'))
+                options = ''.join(
+                    f'<option value="{escape(k)}" {"selected" if k == row["kind"] else ""}>'
+                    f'{escape(api.module_document_type_label("COE + OSHC", k))}</option>'
+                    for k in api.module_document_types('COE + OSHC')
+                )
                 parts.append(f'<label>文件类型<select name="kind" data-prior-review-kind>{options}</select></label>')
             source = extraction.get('source')
             if source:

@@ -11,6 +11,9 @@ from revenue.visa_fee_policy import VISA_CATEGORY_LABELS, visa_fee_facts
 
 VISA_FEE_VOID_COMMAND = 'independent_visa_fee_voided'
 VISA_FEE_VOID_KEY_PREFIX = 'independent-visa-fee-void:'
+EMBASSY_COLLECTION_COMMAND = 'independent_visa_embassy_collection_classified'
+EMBASSY_COLLECTION_KEY_PREFIX = 'independent-visa-embassy-collection:'
+
 NOT_VOIDED = f"""NOT EXISTS (
     SELECT 1 FROM revenue_idempotency_receipts voided
     WHERE voided.idempotency_key='{VISA_FEE_VOID_KEY_PREFIX}' || f.uid
@@ -136,6 +139,28 @@ def directory_rows(connection, ids):
             for r in fee_rows(connection, ids=ids)]
 
 
+def embassy_collections(connection):
+    """Read approved AUD components attached to the exact verified payment."""
+    return {
+        (row['fee_id'], row['payment_id']): row['embassy_cents']
+        for row in connection.execute("""
+            SELECT a.fee_id, a.payment_id, json_extract(change.result_json,'$.embassy_cents') AS embassy_cents
+              FROM revenue_idempotency_receipts change
+              JOIN revenue_independent_visa_fees f ON f.uid=change.aggregate_uid
+              JOIN revenue_independent_visa_allocations a ON a.fee_id=f.id
+              JOIN revenue_payments p ON p.id=a.payment_id
+                   AND p.uid=json_extract(change.result_json,'$.payment_uid')
+             WHERE change.command_type=? AND change.idempotency_key=?||f.uid
+               AND p.status='confirmed' AND p.payment_direction='received' AND p.counterparty_kind='client'
+               AND p.evidence_document_id=json_extract(change.result_json,'$.evidence_document_id')
+               AND p.amount_cents=json_extract(change.result_json,'$.original_amount_cents')
+               AND p.currency_code=json_extract(change.result_json,'$.original_currency')
+               AND a.allocated_base_cents=json_extract(change.result_json,'$.allocated_base_cents')
+               AND a.gst_cents=0 AND embassy_cents>0 AND embassy_cents<a.allocated_base_cents
+        """, (EMBASSY_COLLECTION_COMMAND, EMBASSY_COLLECTION_KEY_PREFIX))
+    }
+
+
 def fee_rows(connection, *, ids=None):
     if not available(connection):
         return []
@@ -143,7 +168,7 @@ def fee_rows(connection, *, ids=None):
         return []
     scope = ' AND v.id IN (' + ','.join('?' for _ in ids) + ')' if ids else ''
     rows = connection.execute(f"""SELECT v.id AS case_id,v.updated_at,v.visa_subclass,v.visa_type,v.status,v.archived_at,
-        a.name,f.uid,b.net_cents,
+        a.name,f.id AS fee_id,f.uid,b.net_cents,
         json_extract(f.rule_json,'$.milestone_code') AS milestone_code,
         COALESCE(b.received_cents,0) AS received_cents
         FROM visa_cases v JOIN visa_applicants a ON a.id=v.applicant_id
@@ -152,6 +177,7 @@ def fee_rows(connection, *, ids=None):
         WHERE v.student_id IS NULL AND v.application_cycle_id IS NULL AND (v.archived_at IS NULL OR f.id IS NOT NULL)
           AND {NOT_VOIDED}
         """ + scope + " ORDER BY v.id DESC", ids or ()).fetchall()
+    embassy_by_fee = {fee_id: amount for (fee_id, _), amount in embassy_collections(connection).items()}
     result = []
     for record in rows:
         row = dict(record)
@@ -160,6 +186,10 @@ def fee_rows(connection, *, ids=None):
             row['milestone_code'], VISA_CATEGORY_LABELS.get(subclass, '签证')
         )
         row['label'] = f'{subclass} {category}服务费'
+        row['embassy_collection_cents'] = embassy_by_fee.get(row['fee_id'], 0)
+        if row['embassy_collection_cents']:
+            row['net_cents'] -= row['embassy_collection_cents']
+            row['received_cents'] -= row['embassy_collection_cents']
         row['outstanding_base_cents'] = (row['net_cents'] - row['received_cents']
                                          if row['net_cents'] is not None else None)
         if ids is not None:  # The directory needs totals only, never receipt evidence.

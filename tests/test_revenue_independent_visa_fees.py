@@ -145,6 +145,187 @@ class IndependentVisaFeesTests(RevenueDatabaseFixture, unittest.TestCase):
         self.assertEqual(1, self.db.execute('SELECT COUNT(*) FROM revenue_payments').fetchone()[0])
         self.assertEqual(4, self.db.execute('SELECT COUNT(*) FROM revenue_ledger_entries').fetchone()[0])
 
+    def test_partial_visa_collection_uses_one_balance_in_billing_and_dashboard(self):
+        from revenue.read_models import RevenueReadModels
+
+        self.activate()
+        self.db.executescript((MIGRATIONS / '20261126_059_client_refunds.sql').read_text())
+        self.case('590')
+        fee, = fee_rows(self.db)
+        for i, date in enumerate(('2026-12-11', '2026-12-12'), 1):
+            proof = RevenueService(self.repo).register_document(
+                'client_payment_evidence', f'partial-{i}.png', str(i)*64, 'image/png', 80,
+                'upload', 1, f'partial-proof-{i}',
+            )
+            IndependentVisaPayments(self.repo).record_client_payment(
+                fee_item_uid=fee['uid'], payment_method_code='alipay', actual_currency_code='CNY',
+                actual_amount_cents=99000, allocated_base_cents=20000, received_date=date,
+                external_reference=None, evidence_document_uid=proof['uid'], actor_user_id=1,
+                actor_role='Admin', actor_has_revenue_access=False, idempotency_key=f'partial-payment-{i}',
+            )
+        model = RevenueReadModels(self.db)
+        page = model.workspace('billing', {'filter':'outstanding', 'cash_start':'2026-12-12', 'cash_end':'2026-12-12'})
+        row, = page['rows']
+        self.assertEqual(50000, row['outstanding_base_cents'])
+        self.assertEqual(50000, model.dashboard()['client_receivable_cents'])
+        self.assertEqual(1, next(card['count'] for card in page['coverage_cards'] if card['label'] == '待收收费项目'))
+        net, = page['cash_summary']['rows']
+        self.assertEqual(('CNY',99000), (net['currency_code'],net['net_actual_cents']))
+        self.assertEqual([{'currency_code':'CNY','amount_cents':99000}], row['net_actual_receipts'])
+
+    def test_embassy_collection_keeps_one_original_receipt_and_excludes_it_from_service_amount(self):
+        from revenue.approved_independent_visa_history import classify_embassy_collection
+        from revenue.independent_visa_views import render
+        from revenue.read_models import RevenueReadModels
+        from revenue.views import render_revenue_workspace_page
+        from revenue.visitor_fee_activation import activate_visitor_600
+
+        self.db.executescript((MIGRATIONS / '20261126_059_client_refunds.sql').read_text())
+        self.activate()
+        activate_visitor_600(self.db, actor_user_id=1, actor_role='Admin',
+                             effective_from='2026-01-01', idempotency_key='enable-visitor')
+        case = self.case('600')
+        self.db.execute("UPDATE visa_applicants SET name='Fixture Visa Customer'")
+        self.db.commit()
+        fee, = fee_rows(self.db)
+        proof = RevenueService(self.repo).register_document(
+            'client_payment_evidence', 'fixture.png', 'a'*64, 'image/png', 100, 'upload', 1, 'split-proof',
+        )
+        recorded = IndependentVisaPayments(self.repo).record_client_payment(
+            fee_item_uid=fee['uid'], payment_method_code='alipay', actual_currency_code='CNY',
+            actual_amount_cents=446800, allocated_base_cents=90000, received_date='2026-12-12',
+            external_reference=None, evidence_document_uid=proof['uid'], actor_user_id=1, actor_role='Admin',
+            actor_has_revenue_access=False, idempotency_key='split-payment',
+        )
+        tables = ('revenue_payments', 'revenue_independent_visa_fees', 'revenue_independent_visa_allocations',
+                  'revenue_ledger_entries', 'revenue_documents')
+        before = {table: self.db.execute('SELECT * FROM ' + table + ' ORDER BY rowid').fetchall() for table in tables}
+        request = dict(actor=1, case_id=case, fee_uid=fee['uid'], payment_uid=recorded['uid'],
+                       service_cents=70000, embassy_cents=20000, original_currency='CNY',
+                       original_amount_cents=446800, evidence_document_id=proof['id'], reason='Confirmed split')
+        with self.assertRaises(PermissionError):
+            classify_embassy_collection(self.repo, **dict(request, actor=999))
+        with self.assertRaisesRegex(ValueError, '原收款'):
+            classify_embassy_collection(self.repo, **dict(request, original_amount_cents=446799))
+        saved = classify_embassy_collection(self.repo, **request)
+        self.assertEqual(saved, classify_embassy_collection(self.repo, **request))
+        self.assertEqual(1, self.db.execute(
+            "SELECT count(*) FROM revenue_idempotency_receipts WHERE command_type='independent_visa_embassy_collection_classified'"
+        ).fetchone()[0])
+        for table, rows in before.items():
+            self.assertEqual(rows, self.db.execute('SELECT * FROM ' + table + ' ORDER BY rowid').fetchall())
+
+        fee, = fee_rows(self.db)
+        self.assertEqual((70000, 20000, 0), (fee['net_cents'], fee['embassy_collection_cents'], fee['outstanding_base_cents']))
+        self.assertEqual(446800, fee['payments'][0]['amount_cents'])
+        visa = render([fee], [], 'csrf', 'token', can_record=True)
+        for text in ('使馆代收', '$700.00', '$200.00', '¥4,468.00', proof['uid']):
+            self.assertIn(text, visa)
+        report = RevenueReadModels(self.db).workspace('billing', {'filter': 'settled',
+            'cash_start': '2026-12-12', 'cash_end': '2026-12-12'})
+        row, = report['rows']
+        self.assertEqual(('Fixture Visa Customer', 70000, 20000), (
+            row['student_name'], row['base_received_cents'], row['embassy_collection_cents'],
+        ))
+        actual, = row['actual_receipts']
+        self.assertEqual({'currency_code': 'CNY', 'amount_cents': 446800}, actual)
+        self.assertEqual([actual], row['net_actual_receipts'])
+        cash, = report['cash_summary']['rows']
+        self.assertEqual((446800, 70000, 20000), (
+            cash['received_actual_cents'], cash['net_base_cents'], cash['embassy_collection_cents'],
+        ))
+        for mobile in (False, True):
+            billing = render_revenue_workspace_page(report, 'csrf', mobile=mobile)
+            for text in ('Fixture Visa Customer', '使馆代收', '$700.00', '$200.00', '¥4,468.00'):
+                self.assertIn(text, billing)
+
+    def test_billing_lists_only_assigned_history_and_deduplicates_the_same_visa_receipt(self):
+        from revenue.read_models import RevenueReadModels
+
+        self.db.executescript((MIGRATIONS / '20261123_053_historical_client_receipts.sql').read_text())
+        self.db.executescript((MIGRATIONS / '20261126_059_client_refunds.sql').read_text())
+        self.activate()
+        self.case('500')
+        fee, = fee_rows(self.db)
+        service = RevenueService(self.repo)
+        commercial_case = service.open_case(100, 1, 'historical-fixture-case')
+        proof = service.register_document(
+            'client_payment_evidence', 'proof.png', 'c'*64, 'image/png', 100, 'upload', 1, 'shared-proof',
+        )
+        shared = IndependentVisaPayments(self.repo).record_client_payment(
+            fee_item_uid=fee['uid'], payment_method_code='alipay', actual_currency_code='CNY',
+            actual_amount_cents=446800, allocated_base_cents=90000, received_date='2026-12-12',
+            external_reference=None, evidence_document_uid=proof['uid'], actor_user_id=1, actor_role='Admin',
+            actor_has_revenue_access=False, idempotency_key='shared-visa',
+        )
+        assigned, unassigned = [
+            self.db.execute("""
+                INSERT INTO revenue_payments(uid,payment_direction,counterparty_kind,received_date,amount_cents,
+                    allocated_cents,currency_code,status,confirmed_by,confirmed_at)
+                VALUES(?,'received','client','2026-12-12',55000,0,'AUD','confirmed',1,?)
+            """, (f'history-payment-{kind}', self.stamp)).lastrowid
+            for kind in ('assigned', 'unassigned')
+        ]
+        for kind, payment, currency, amount, settled in (
+            ('student_visa', self.repo.require_by_uid('revenue_payments', shared['uid'])['id'], 'CNY', 446800, 90000),
+            ('client_service', assigned, 'AUD', 55000, 50000),
+        ):
+            self.db.execute("""
+                INSERT INTO revenue_historical_receipts(uid,student_id,application_cycle_id,service_kind,status,revision,
+                    claimed_received,agreed_aud_cents,actual_cents,currency_code,settled_aud_cents,received_date,
+                    contract_state,source_note,payment_id,commercial_case_id,created_by,created_at,updated_by,updated_at)
+                VALUES(?,'S-REVENUE',100,?,'confirmed',1,1,?,?,?,?,'2026-12-12','documented','Fixture',?,?,1,?,1,?)
+            """, (f'history-{kind}', kind, settled, amount, currency, settled, payment,
+                  commercial_case['id'], self.stamp, self.stamp))
+        self.db.commit()
+
+        page = RevenueReadModels(self.db).workspace('billing', {'filter': 'settled'})
+        self.assertEqual({fee['uid'], 'history-client_service'}, {row['uid'] for row in page['rows']})
+        cash = {row['currency_code']: row['received_actual_cents'] for row in page['cash_summary']['rows']}
+        self.assertEqual({'AUD': 50000, 'CNY': 446800}, cash)
+        self.assertEqual(1, self.db.execute('SELECT count(*) FROM revenue_payments WHERE id=?', (unassigned,)).fetchone()[0])
+
+    def test_billing_includes_paid_historical_refund_with_unknown_aud_split(self):
+        from revenue.client_refunds import ClientRefundService
+        from revenue.read_models import RevenueReadModels
+
+        self.db.executescript((MIGRATIONS / '20261123_053_historical_client_receipts.sql').read_text())
+        self.db.executescript((MIGRATIONS / '20261126_059_client_refunds.sql').read_text())
+        service = RevenueService(self.repo)
+        case = service.open_case(100, 1, 'historical-refund-case')
+        proof = service.register_document(
+            'client_refund_evidence', 'refund.png', 'f'*64, 'image/png', 100, 'upload', 1, 'history-refund-proof',
+        )
+        payment_id = self.db.execute("""
+            INSERT INTO revenue_payments(uid,payment_direction,counterparty_kind,received_date,amount_cents,
+                allocated_cents,currency_code,status,confirmed_by,confirmed_at,external_reference)
+            VALUES('history-refund-payment','received','client','2026-10-02',1137300,0,'CNY','confirmed',1,?,
+                'history-refund-receipt')
+        """, (self.stamp,)).lastrowid
+        self.db.execute("""
+            INSERT INTO revenue_historical_receipts(uid,student_id,application_cycle_id,service_kind,status,revision,
+                claimed_received,actual_cents,currency_code,received_date,
+                contract_state,source_note,payment_id,commercial_case_id,created_by,created_at,updated_by,updated_at)
+            VALUES('history-refund-receipt','S-REVENUE',100,'client_service','confirmed',1,1,1137300,'CNY','2026-10-02',
+                'documented','Fixture',?,?,1,?,1,?)
+        """, (payment_id, case['id'], self.stamp, self.stamp))
+        self.db.commit()
+        ClientRefundService(self.repo).record_historical(
+            payment_uid='history-refund-payment', case_uid=case['uid'], actual_amount_cents=1066536,
+            refunded_at='2026-11-13', reason='Fixture', evidence_document_uid=proof['uid'],
+            actor_user_id=1, actor_role='Admin', idempotency_key='history-refund',
+        )
+        model = RevenueReadModels(self.db)
+        for start, expected in (('2026-10-02', 70764), ('2026-11-13', -1066536)):
+            page = model.workspace('billing', {'cash_start': start, 'cash_end': '2026-11-13'})
+            row, = page['rows']
+            self.assertEqual('history-refund-receipt', row['uid'])
+            self.assertEqual([{'currency_code': 'CNY', 'amount_cents': expected}], row['net_actual_receipts'])
+            cash, = page['cash_summary']['rows']
+            self.assertEqual(expected, cash['net_actual_cents'])
+            self.assertTrue(cash['components_pending'])
+            self.assertEqual(0, cash['net_base_cents'])
+
     def test_directory_search_visitor_and_draft_charges(self):
         from revenue.read_models import RevenueReadModels
         from revenue.views import render_revenue_workspace_page
@@ -223,6 +404,19 @@ class IndependentVisaFeesTests(RevenueDatabaseFixture, unittest.TestCase):
         self.assertEqual({'500 学生签证续签服务费','590 陪读签证续签服务费'}, {row['label'] for row in rows})
         html = render(rows, [], 'csrf', 'token', can_record=True)
         self.assertEqual(2, html.count('已收齐'))
+        from revenue.read_models import RevenueReadModels
+
+        self.db.executescript((MIGRATIONS / '20261126_059_client_refunds.sql').read_text())
+        unpaid = self.case('590')
+        model = RevenueReadModels(self.db)
+        report = model.workspace('billing', {'filter': 'settled',
+            'cash_start': '2024-08-21', 'cash_end': '2024-08-21'})
+        self.assertEqual(2, len(report['rows']))
+        self.assertNotIn(f'/revenue/visa-fees#visa-fee-{unpaid}', {row['href'] for row in report['rows']})
+        self.assertEqual([70000, 70000], [row['actual_receipts'][0]['amount_cents'] for row in report['rows']])
+        cash, = report['cash_summary']['rows']
+        self.assertEqual(140000, cash['received_actual_cents'])
+        self.assertEqual([], model.workspace('billing', {'filter': 'outstanding'})['rows'])
         self.assertEqual(2, html.count('整笔未分配 AUD $2,900.00'))
         self.assertEqual(2, html.count('原始转账 AUD $4,300.00'))
         self.assertNotIn('添加收款记录', html)

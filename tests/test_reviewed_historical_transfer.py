@@ -108,9 +108,9 @@ class HistoricalTransferListRenderingTests(unittest.TestCase):
   from html import escape
   root=Path(__file__).resolve().parents[1]
   tree=ast.parse((root/'app.py').read_text());fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='student_management_application_row_html')
-  ns={'student_management_actions_html':lambda *a,**k:'','LIFECYCLE_LABELS':{'initial':'首次申请'},'esc':lambda x:escape(str(x)),'student_type_badge_html':lambda s:'','display_datetime':lambda s:s,'display_date_value':lambda s:s}
+  ns={'json':json,'student_management_actions_html':lambda *a,**k:'','LIFECYCLE_LABELS':{'initial':'首次申请'},'esc':lambda x:escape(str(x)),'student_type_badge_html':lambda s,**kw:'','display_datetime':lambda s:s,'display_date_value':lambda s:s}
   exec(compile(ast.fix_missing_locations(ast.Module(body=[fn],type_ignores=[])),'student-list','exec'),ns)
-  summary=SimpleNamespace(lifecycle_type='initial',stage_key='closed',stage_label='申请已结案',student_name='Example Student',final_school_name='Target School',applying_year_level='',created_at='',offer_course_start_date='',visa_grant_date='')
+  summary=SimpleNamespace(lifecycle_type='initial',stage_key='closed',stage_label='申请已结案',student_name='Example Student',final_school_name='Target School',applying_year_level='',planned_intake_display='',created_at='',offer_course_start_date='',visa_grant_date='')
   student={'student_id':'S'}
   html=ns[fn.name](student,summary,'csrf',False,historical_transfer=True)
   self.assertIn('转学</span>',html);self.assertIn('Example Student',html);self.assertIn('申请已结案',html);self.assertEqual('initial',summary.lifecycle_type)

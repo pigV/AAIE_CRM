@@ -17,9 +17,10 @@ from canonical_acceptance import active_acceptance_predicate
 from revenue.legacy_collection_correction import effective_client_base
 from revenue.client_fee_rules import CLIENT_FEE_RULES_2026
 from revenue.client_payments import CLIENT_PAYMENT_METHODS, client_payment_method_options
+from revenue.billing_cash import billing_cash_columns, cash_breakdown, ordinary_cash_records, summarize_billing_cash
+from revenue.billing_collections import additional_collections, billing_collection_rows, outstanding_collection_balances
 from revenue.client_refunds import (
-    client_cash_totals, fee_original_currency_refunds, fee_refund_totals,
-    historical_original_currency_refunds, payment_refund_details, refunds_available,
+    fee_refund_totals, payment_refund_details, refunds_available,
 )
 from revenue.operational_visibility import RevenueOperationalVisibility
 from revenue.visa_fee_policy import VISA_FEE_KINDS, signed_student_visa_package, fee_display_description
@@ -102,7 +103,8 @@ WORKSPACE_DEFINITIONS = {
         "columns": (
             ("student_name", "学生"), ("student_id", "学生编号"),
             ("fee_type", "收费项目"), ("standard_base_cents", "标准基础费"),
-            ("discount_cents", "折扣"), ("actual_receipts", "实收金额"),
+            ("discount_cents", "折扣"), ("outstanding_base_cents", "待收基础费（AUD）"),
+            ("actual_receipts", "实收金额"),
             ("gst_collected_cents", "已收 GST"), ("actual_refunds", "退款金额"),
             ("net_actual_receipts", "净实收金额"), ("status", "收费状态"),
         ),
@@ -427,7 +429,6 @@ class RevenueReadModels:
             active_filter = "all"
         loaders = {
             "cases": self._case_rows,
-            "billing": self._billing_rows,
             "direct-commission": self._direct_commission_rows,
             "master-agent": self._master_agent_rows,
             "reconciliation": self._reconciliation_rows,
@@ -454,13 +455,33 @@ class RevenueReadModels:
                 "case_href": f"/revenue/cases/{quote(str(case_scope_row['uid']), safe='')}",
                 "billing_href": f"/revenue/cases/{quote(str(case_scope_row['uid']), safe='')}/billing",
             }
-        rows = student_page["rows"] if name == "cases" else (
-            self._contract_rows(active_filter, parameters)
-            if name == "contracts" else (
-                self._billing_rows(active_filter, case_uid=case_uid)
-                if name == "billing" else loaders[name](active_filter)
-            )
+        cash_query = name == "billing" and refunds_available(self.connection)
+        start = end = error = ""
+        if cash_query:
+            start = self._student_parameter(parameters, "cash_start")
+            end = self._student_parameter(parameters, "cash_end")
+            try:
+                for raw in (start, end):
+                    if raw and date.fromisoformat(raw).isoformat() != raw:
+                        raise ValueError("noncanonical date")
+                if start and end and start > end:
+                    error = "开始日期须早于或等于结束日期。"
+            except ValueError:
+                error = "请输入有效的日期。"
+        billing_balances = self._billing_fee_balances(case_uid=case_uid) if name == "billing" else None
+        collections = (
+            additional_collections(
+                self.connection, "1" if case_uid else self.visibility.case_predicate("c"), case_uid=case_uid,
+            ) if name == "billing" else []
         )
+        if name == "billing":
+            rows = [] if error else self._billing_rows(
+                active_filter, case_uid=case_uid, balances=billing_balances, collections=collections, start=start, end=end,
+            )
+        elif name == "contracts":
+            rows = self._contract_rows(active_filter, parameters)
+        else:
+            rows = student_page["rows"] if name == "cases" else loaders[name](active_filter)
         selected = self._selection(parameters)
         if selected:
             for row in rows:
@@ -492,6 +513,7 @@ class RevenueReadModels:
                         )
                     ) + "?" + urlencode({
                         "filter": key,
+                        **{param: value for param, value in (("cash_start", start), ("cash_end", end)) if value},
                         **({"q": self._student_parameter(parameters, "q")}
                            if name == "cases" and self._student_parameter(parameters, "q") else {}),
                     }),
@@ -505,7 +527,9 @@ class RevenueReadModels:
             ],
             "rows": rows,
             "empty_message": definition["empty_message"],
-            "coverage_cards": [] if case_scope else self._workspace_coverage(name),
+            "coverage_cards": [] if case_scope else self._workspace_coverage(
+                name, billing_balances=billing_balances, collections=collections,
+            ),
             "search_controls": (
                 {"q": self._student_parameter(parameters, "q")}
                 if name == "cases" else
@@ -516,25 +540,13 @@ class RevenueReadModels:
             "cases_href": self.cases_href,
             "revenue_home_href": self.revenue_home_href,
         }
-        if name == "billing" and refunds_available(self.connection):
-            start = self._student_parameter(parameters, "cash_start")
-            end = self._student_parameter(parameters, "cash_end")
-            error = ""
-            try:
-                for raw in (start, end):
-                    if raw and date.fromisoformat(raw).isoformat() != raw:
-                        raise ValueError("noncanonical date")
-                if start and end and start > end:
-                    error = "开始日期须早于或等于结束日期。"
-            except ValueError:
-                error = "请输入有效的日期。"
+        if cash_query:
             result["cash_summary"] = {
                 "start": start, "end": end, "error": error,
-                "rows": [] if error else client_cash_totals(
-                    self.connection, start=start or None, end=end or None, case_uid=case_uid,
-                    case_predicate="1" if case_uid else self.visibility.case_predicate("c"),
-                ),
+                "rows": [] if error else summarize_billing_cash(rows),
             }
+            if start or end:
+                result["empty_message"] = error or "该时段暂无符合当前筛选的收款或退款。"
         if case_scope:
             result["student_context"] = case_scope
             result["title"] = "当前学生客户收费"
@@ -551,7 +563,7 @@ class RevenueReadModels:
             result["refreshed"] = self._student_parameter(parameters, "refresh") == "1"
         return result
 
-    def _workspace_coverage(self, name: str) -> list[dict[str, Any]]:
+    def _workspace_coverage(self, name: str, *, billing_balances=None, collections=None) -> list[dict[str, Any]]:
         visible_case = self.visibility.case_predicate("c")
         generic_commission_case = visible_case + " AND " + _GENERIC_COMMISSION_LINE
         definitions: dict[str, tuple[tuple[str, str, str | None], ...]] = {
@@ -562,7 +574,6 @@ class RevenueReadModels:
             ),
             "billing": (
                 ("收费项目", "SELECT COUNT(*) FROM revenue_fee_items f JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id WHERE f.status!='cancelled' AND " + visible_case, None),
-                ("待收收费项目", f"SELECT COUNT(*) FROM revenue_fee_items f JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id WHERE f.status!='cancelled' AND f.net_cents>COALESCE((SELECT SUM({effective_client_base('a')}) FROM revenue_client_payment_allocations a JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed' WHERE a.fee_item_id=f.id),0) AND " + visible_case, "/revenue/billing?filter=outstanding"),
                 ("客户收款", "SELECT COUNT(*) FROM revenue_client_payment_allocations a JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed' JOIN revenue_fee_items f ON f.id=a.fee_item_id JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id WHERE " + visible_case, None),
                 ("收据", "SELECT COUNT(*) FROM revenue_receipts", None),
                 ("退款", "SELECT COUNT(*) FROM revenue_refunds WHERE status='paid'", None),
@@ -605,6 +616,16 @@ class RevenueReadModels:
             {"label": label, "count": self._scalar(sql), "href": href}
             for label, sql, href in definitions[name]
         ]
+        if name == "billing":
+            balances = billing_balances if billing_balances is not None else self._billing_fee_balances()
+            if collections is None:
+                collections = additional_collections(self.connection, visible_case)
+            cards.insert(1, {
+                "label": "待收收费项目",
+                "count": (sum(row["outstanding_base_cents"] != 0 for row in balances)
+                          + len(outstanding_collection_balances(collections))),
+                "href": "/revenue/billing?filter=outstanding",
+            })
         if name == "cases":
             for card in cards:
                 if card["href"] == "/revenue/cases?filter=open":
@@ -1264,9 +1285,9 @@ class RevenueReadModels:
     def _case_rows(self, active_filter: str) -> list[dict[str, Any]]:
         return self._student_page(active_filter, {})["rows"]
 
-    def _billing_rows(
-        self, active_filter: str, *, case_uid: str = ""
-    ) -> list[dict[str, Any]]:
+    def _billing_fee_balances(self, *, case_uid: str = "") -> list[dict[str, Any]]:
+        from revenue.receipt_display import legacy_fee_receipt_totals
+
         case_predicate = (
             "c.uid=?" if case_uid else self.visibility.case_predicate("c")
         )
@@ -1287,34 +1308,45 @@ class RevenueReadModels:
                  FROM revenue_fee_items f
                  JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id
                 WHERE f.status!='cancelled' AND """ + case_predicate + """
-             ORDER BY f.created_at DESC,f.id DESC LIMIT 100""",
+             ORDER BY f.created_at DESC,f.id DESC""",
             case_parameters,
         ).fetchall()
-        projected = []
-        refunds = fee_refund_totals(self.connection, (row["id"] for row in rows))
-        from revenue.receipt_display import original_currency_receipts, legacy_fee_receipt_totals
-        legacy_totals = {}
-        for uid in {row["case_uid"] for row in rows}:
-            legacy_totals.update(legacy_fee_receipt_totals(self.connection, uid))
+
+        legacy = legacy_fee_receipt_totals(self.connection, case_uid or None)
+        balances = []
+        for row in rows:
+            legacy_base, legacy_gst, unverified = legacy.get(row["id"], (0, 0, 0))
+            received = int(row["base_received_cents"]) + legacy_base
+            balances.append({
+                **dict(row),
+                "base_received_cents": received,
+                "gst_collected_cents": None if unverified else int(row["gst_collected_cents"]) + legacy_gst,
+                "allocation_pending": bool(unverified),
+                "outstanding_base_cents": None if unverified else max(0, int(row["net_cents"]) - received),
+            })
+        return balances
+
+    def _billing_rows(
+        self, active_filter: str, *, case_uid: str = "", balances=None, collections=(), start="", end="",
+    ) -> list[dict[str, Any]]:
+        rows = balances if balances is not None else self._billing_fee_balances(case_uid=case_uid)
+        if active_filter == "outstanding":
+            rows = [row for row in rows if row["outstanding_base_cents"] != 0]
+        elif active_filter == "settled":
+            rows = [row for row in rows if row["outstanding_base_cents"] == 0]
         fee_ids = [row["id"] for row in rows]
-        actual_receipts = original_currency_receipts(self.connection, fee_ids)
-        actual_refunds = fee_original_currency_refunds(self.connection, fee_ids)
+        refunds = fee_refund_totals(self.connection, fee_ids)
+        cash_records = ordinary_cash_records(self.connection, fee_ids)
+        projected = []
         for row in rows:
             final_base = int(row["net_cents"])
-            legacy_base, legacy_gst, unverified = legacy_totals.get(row["id"], (0, 0, 0))
-            received = int(row["base_received_cents"]) + legacy_base
-            outstanding = max(0, final_base - received)
+            received = row["base_received_cents"]
+            outstanding = row["outstanding_base_cents"]
+            unverified = row["allocation_pending"]
             refunded_base, refunded_gst = refunds.get(row["id"], (0, 0))
-            if active_filter == "outstanding" and outstanding == 0 and not unverified:
+            breakdown = cash_breakdown(cash_records.get(row["id"], ()), start, end)
+            if (start or end) and not breakdown:
                 continue
-            if active_filter == "settled" and (outstanding != 0 or unverified):
-                continue
-            receipts = actual_receipts.get(row["id"], [])
-            payouts = actual_refunds.get(row["id"], [])
-            net_by_currency = {item["currency_code"]: item["amount_cents"] for item in receipts}
-            for payout in payouts:
-                currency = payout["currency_code"]
-                net_by_currency[currency] = net_by_currency.get(currency, 0) - payout["amount_cents"]
             projected.append({
                 "uid": str(row["uid"]),
                 "student_name": self._student_display_name(str(row["student_id"])),
@@ -1324,20 +1356,18 @@ class RevenueReadModels:
                 "standard_base_cents": final_base + int(row["discount_cents"]),
                 "discount_cents": int(row["discount_cents"]),
                 "final_base_cents": final_base,
-                "actual_receipts": receipts,
-                "actual_refunds": payouts,
-                "net_actual_receipts": [
-                    {"currency_code": currency, "amount_cents": amount}
-                    for currency, amount in sorted(net_by_currency.items())
-                ],
+                **billing_cash_columns(breakdown),
                 "base_received_cents": received,
-                "gst_collected_cents": None if unverified else int(row["gst_collected_cents"]) + legacy_gst,
+                "gst_collected_cents": (
+                    sum(cash["received_gst_cents"] for cash in breakdown) if start or end else
+                    row["gst_collected_cents"]
+                ),
                 "allocation_pending": bool(unverified),
                 "refunded_base_cents": refunded_base,
                 "refunded_gst_cents": refunded_gst,
                 "net_base_received_cents": None if unverified else received - refunded_base,
-                "net_gst_cents": None if unverified else int(row["gst_collected_cents"]) + legacy_gst - refunded_gst,
-                "outstanding_base_cents": None if unverified else outstanding,
+                "net_gst_cents": None if unverified else row["gst_collected_cents"] - refunded_gst,
+                "outstanding_base_cents": outstanding,
                 "status": (
                     "已有收款，GST分摊待核对" if unverified else
                     "已收清" if outstanding == 0 else
@@ -1348,28 +1378,11 @@ class RevenueReadModels:
                     if case_uid else f"/revenue/cases/{quote(str(row['case_uid']), safe='')}"
                 ) + (f"?item={quote(str(row['uid']), safe='')}" if case_uid else ""),
             })
-        if not case_uid and active_filter == "all":
-            from revenue.historical_receipts import service_label
-
-            for entry in historical_original_currency_refunds(self.connection, case_predicate):
-                currency = entry["currency_code"]
-                received = entry["effective_actual_cents"]
-                refunded = entry["refunded_actual_cents"]
-                student_id = entry["student_id"]
-                case = quote(entry["case_uid"], safe="")
-                payment = quote(entry["payment_uid"], safe="")
-                projected.append({
-                    "uid": entry["uid"],
-                    "student_id": student_id,
-                    "student_name": self._student_display_name(student_id),
-                    "student_education_label": self._student_education_label(student_id),
-                    "fee_type": "历史收款 · " + service_label(dict(entry)),
-                    "actual_receipts": [{"currency_code": currency, "amount_cents": received}],
-                    "actual_refunds": [{"currency_code": currency, "amount_cents": refunded}],
-                    "net_actual_receipts": [{"currency_code": currency, "amount_cents": received - refunded}],
-                    "status": "历史已退款",
-                    "href": f"/revenue/cases/{case}#payment-{payment}",
-                })
+        if collections:
+            projected.extend(billing_collection_rows(
+                collections, active_filter, student_name=self._student_display_name,
+                education_label=self._student_education_label, start=start, end=end,
+            ))
         return projected
 
     def _direct_commission_rows(self, active_filter: str) -> list[dict[str, Any]]:
@@ -2668,19 +2681,10 @@ class RevenueReadModels:
         }.get(status, status)
 
     def _client_receivable_cents(self) -> int:
-        return self._scalar(
-            f"""SELECT COALESCE(SUM(
-                       MAX(0,f.net_cents-COALESCE((
-                           SELECT SUM({effective_client_base('a')})
-                             FROM revenue_client_payment_allocations a
-                            JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
-                            WHERE a.fee_item_id=f.id
-                       ),0))
-                   ),0)
-                 FROM revenue_fee_items f
-                 JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id
-                WHERE f.status!='cancelled' AND """ + self.visibility.case_predicate("c")
-        )
+        # Unknown AUD allocations remain visible without a guessed balance.
+        ordinary = sum(row["outstanding_base_cents"] or 0 for row in self._billing_fee_balances())
+        collections = additional_collections(self.connection, self.visibility.case_predicate("c"))
+        return ordinary + sum(outstanding_collection_balances(collections).values())
 
     def _unmatched_statement_items(self) -> int:
         return self._scalar(

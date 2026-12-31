@@ -12359,3 +12359,26 @@ body.backup-running .backup-control-card.is-backup-running .backup-control-panel
   background: var(--surface-2, #eef1f4);
   cursor: not-allowed;
 }
+
+.final-coe-review .final-coe-review-row,
+.final-coe-review .final-coe-review-choice {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.final-coe-review .final-coe-review-row {
+  flex-wrap: wrap;
+}
+.final-coe-review .final-coe-review-choice > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.final-coe-review .final-coe-review-choice > input[type="checkbox"] {
+  appearance: auto;
+  width: 1rem;
+  height: 1rem;
+  min-height: 1rem;
+  margin: 0;
+  padding: 0;
+  flex: 0 0 1rem;
+}

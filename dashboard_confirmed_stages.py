@@ -118,12 +118,21 @@ def held_case_cycles(connection, cycle_ids):
 
 def load_offer_followups(connection):
     """Read the exact Offer records eligible for an expiry or missing-date reminder."""
-    rows = tuple(_rows(connection, """
+    has_versions = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='offer_document_version_links'"
+    ).fetchone()
+    distinct_offers = """AND NOT EXISTS (
+        SELECT 1 FROM offer_document_version_links link
+          JOIN offers primary_offer ON primary_offer.id=link.primary_offer_id
+         WHERE link.version_offer_id=offer.id AND primary_offer.student_id=offer.student_id
+           AND primary_offer.application_cycle_id=offer.application_cycle_id
+    )""" if has_versions else ""
+    rows = tuple(_rows(connection, f"""
         SELECT offer.*,student.passport_first_name,student.passport_last_name,student.consultant_id
           FROM offers offer JOIN students student ON student.student_id=offer.student_id
           JOIN application_cycles cycle ON cycle.id=offer.application_cycle_id
                                        AND cycle.student_id=offer.student_id AND cycle.status='active'
-         WHERE coalesce(student.deleted_at,'')=''
+         WHERE coalesce(student.deleted_at,'')='' {distinct_offers}
            AND lower(coalesce(offer.offer_status,'')) NOT IN (
               'accepted','offeraccepted','signed','signed_received','rejected','declined','not_proceeding',
               'withdrawn','cancelled','canceled','void','voided','superseded','invalid_record'

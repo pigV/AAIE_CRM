@@ -22,6 +22,11 @@ class CoeBoundaryTests(unittest.TestCase):
         self.row=dict(coe_id=9,acceptance_id=8,school_name_snapshot='School A',sector_key='private',state='VIC',coe_provider='School A',school_name='School A',coe_course='Secondary',coe_start_date='2027-01-01',coe_end_date='2035-12-31',file_path='/synthetic/coe.pdf',document_id=10)
         self.c.execute('BEGIN')
         self.mock=patch('final_school_coe.school_coe_rows',return_value=[self.row]);self.mock.start();self.addCleanup(self.mock.stop)
+        from current_coe_evidence import CourseEvidence
+
+        evidence = patch('current_coe_evidence.read_course_evidence', return_value=CourseEvidence(frozenset({9}), {}))
+        evidence.start()
+        self.addCleanup(evidence.stop)
 
     def confirm(self):return confirm_school_coe(self.c,'S1',8,9,1,'2026-11-19')
 

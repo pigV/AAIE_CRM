@@ -13,6 +13,7 @@ def school_coe_rows(conn, cycle_ids):
     marks = ",".join("?" for _ in cycle_ids)
     cursor = conn.execute(f"""
         SELECT acceptance.id AS acceptance_id, acceptance.application_cycle_id,
+               acceptance.offer_received_event_id AS offer_event_id,
                acceptance.student_id, acceptance.school_name_snapshot, school.id AS school_id,
                school.sector_key, school.state,
                coe.id AS coe_id, coe.coe_provider, coe.school_name, coe.coe_course,
@@ -89,7 +90,7 @@ def evidence_snapshot(row):
     )], ensure_ascii=False)
 
 
-def eligibility_reason(row, today=None, *, include_ended=False):
+def course_document_issue(row, today=None, *, include_ended=False):
     today = today or datetime.now(ZoneInfo("Australia/Melbourne")).date()
     if not row["document_id"] or not row["file_path"]:
         return "缺少有效 CoE 附件"
@@ -100,10 +101,21 @@ def eligibility_reason(row, today=None, *, include_ended=False):
         return "CoE 课程日期待核对"
     if end < start or (not include_ended and end < today):
         return "CoE 课程已结束或日期有误"
-    course = row["coe_course"] or ""
-    if not course.strip() or not (row["coe_provider"] or row["school_name"] or "").strip():
+    if not (row["coe_course"] or "").strip() or not (row["coe_provider"] or row["school_name"] or "").strip():
         return "CoE 提供方或课程待核对"
-    if re.search(r"\b(elicos|english|language|foundation|pathway|preparatory|preparation|bridging)\b|语言|预科|衔接", course, re.I):
+    return ""
+
+
+def eligibility_reason(row, today=None, *, include_ended=False):
+    from revenue.school_courses import school_coe_course_stage
+
+    issue = course_document_issue(row, today, include_ended=include_ended)
+    if issue:
+        return issue
+    course = row["coe_course"] or ""
+    if school_coe_course_stage(course) == "language" or re.search(
+        r"\b(foundation|pathway|preparatory|preparation|bridging)\b|预科|衔接", course, re.I,
+    ):
         return "这份 CoE 属于语言或衔接课程，请核对主课 CoE"
     school_name = row["school_name_snapshot"]
     provider = row["coe_provider"] or row["school_name"]
@@ -137,6 +149,14 @@ def confirm_school_coe(conn, student_id, acceptance_id, coe_id, actor_id, stamp)
     reason = eligibility_reason(row)
     if reason:
         raise ValueError(reason)
+    save_confirmation(conn, row, actor_id, stamp)
+
+    from revenue.operational_integration import process_revenue_final_acceptance
+
+    process_revenue_final_acceptance(conn, acceptance_id, actor_id, stamp)
+
+
+def save_confirmation(conn, row, actor_id, stamp):
     conn.execute("""
         INSERT INTO final_school_coe_confirmations
             (final_acceptance_id,coe_id,evidence_snapshot,confirmed_by,confirmed_at)
@@ -145,11 +165,7 @@ def confirm_school_coe(conn, student_id, acceptance_id, coe_id, actor_id, stamp)
             evidence_snapshot=excluded.evidence_snapshot,
             confirmed_by=excluded.confirmed_by, confirmed_at=excluded.confirmed_at
         WHERE evidence_snapshot<>excluded.evidence_snapshot
-    """, (acceptance_id, coe_id, evidence_snapshot(row), actor_id, stamp))
-
-    from revenue.operational_integration import process_revenue_final_acceptance
-
-    process_revenue_final_acceptance(conn, acceptance_id, actor_id, stamp)
+    """, (row["acceptance_id"], row["coe_id"], evidence_snapshot(row), actor_id, stamp))
 
 
 def school_coe_review_candidates(conn, cycle_ids, *, today=None, unambiguous_only=False, include_confirmed=False):
@@ -273,3 +289,115 @@ def confirm_historical_school_coe(conn, student_id, offer_event_id, coe_id, acto
         "coe_uploaded_at": row["coe_uploaded_at"],
     }), stamp))
     return acceptance.id
+
+
+def language_coe_rows(conn, student_id, cycle_id, acceptance_id=None):
+    """Supplementary evidence, kept out of the final-school main-course selector."""
+    from current_coe_evidence import read_course_evidence
+    from revenue.school_courses import school_coe_course_stage
+
+    current = read_course_evidence(conn, student_id=student_id, cycle_ids=(cycle_id,)).current
+    if not current:
+        return []
+    cursor = conn.execute("""
+        SELECT coe.id AS coe_id, cycle.id AS application_cycle_id,
+               coe.coe_provider, coe.school_name, coe.coe_course, coe.coe_start_date,
+               coe.coe_end_date, coe.file_path, document.id AS document_id,
+               confirmation.evidence_snapshot, acceptance.id AS acceptance_id,
+               NULL AS sector_key, NULL AS state,
+               coalesce(nullif(trim(coe.coe_provider),''), coe.school_name) AS school_name_snapshot
+          FROM application_cycles cycle
+          JOIN coe_oshc coe ON coe.student_id=cycle.student_id AND coe.application_cycle_id=cycle.id
+          JOIN student_documents document ON document.id=(
+              SELECT max(d.id) FROM student_documents d
+               WHERE d.student_id=coe.student_id AND d.file_path=coe.file_path
+                 AND upper(d.document_type) IN ('COE','COE_CAAW')
+                 AND d.is_active=1 AND d.document_status='active' AND d.voided_at IS NULL
+          )
+          LEFT JOIN cycle_final_acceptances acceptance ON acceptance.id=?
+               AND acceptance.application_cycle_id=cycle.id AND acceptance.student_id=cycle.student_id
+               AND acceptance.acceptance_status='active'
+          LEFT JOIN final_school_coe_confirmations confirmation
+               ON confirmation.final_acceptance_id=acceptance.id AND confirmation.coe_id=coe.id
+         WHERE cycle.id=? AND cycle.student_id=? AND cycle.status='active'
+           AND cycle.cycle_type='initial' AND cycle.education_stream='school_education'
+           AND upper(coe.document_kind) IN ('COE','COE_CAAW')
+           AND (? IS NULL OR acceptance.id IS NOT NULL)
+         ORDER BY coe.id
+    """, (acceptance_id, cycle_id, student_id, acceptance_id))
+    keys = [column[0] for column in cursor.description]
+    rows = (dict(zip(keys, values)) for values in cursor)
+    return [row for row in rows
+            if row["coe_id"] in current and school_coe_course_stage(row["coe_course"]) == "language"
+            and not course_document_issue(row)]
+
+
+@synchronized_coe_confirmation
+def confirm_language_coe(conn, student_id, acceptance_id, coe_id, actor_id, stamp):
+    cycle = conn.execute("""
+        SELECT application_cycle_id FROM cycle_final_acceptances
+         WHERE id=? AND student_id=? AND acceptance_status='active'
+    """, (acceptance_id, student_id)).fetchone()
+    rows = language_coe_rows(conn, student_id, cycle[0], acceptance_id) if cycle else ()
+    row = next((item for item in rows if item["coe_id"] == coe_id), None)
+    if row is None:
+        raise ValueError("语言课程 CoE 或入读依据已变化，请刷新后核对。")
+    # The language CoE is not a main-course confirmation. The separate
+    # course evidence and finance workflows still own tuition and attendance.
+    save_confirmation(conn, row, actor_id, stamp)
+
+
+def school_coe_batch_rows(conn, student_id, cycle_id, *, allow_historical, include_confirmed=False):
+    cycle = conn.execute("""
+        SELECT acceptance.id FROM application_cycles cycle
+        LEFT JOIN cycle_final_acceptances acceptance ON cycle.id=acceptance.application_cycle_id
+             AND cycle.student_id=acceptance.student_id AND acceptance.acceptance_status='active'
+        WHERE cycle.id=? AND cycle.student_id=? AND cycle.status='active'
+          AND cycle.cycle_type='initial' AND cycle.education_stream='school_education'
+    """, (cycle_id, student_id)).fetchone()
+    if cycle is None:
+        return []
+    acceptance_id = cycle[0]
+    main = current_school_coe_rows(conn, (cycle_id,)) if acceptance_id else []
+    if allow_historical and not acceptance_id:
+        main = school_coe_review_candidates(conn, (cycle_id,))
+    language = language_coe_rows(conn, student_id, cycle_id, acceptance_id)
+    rows = []
+    for row in main:
+        if include_confirmed or row.get("evidence_snapshot") != evidence_snapshot(row):
+            rows.append({**row, "course_kind": "main",
+                         "choice": f"main/{row['coe_id']}/{row['offer_event_id']}"})
+    for row in language:
+        if include_confirmed or row["evidence_snapshot"] != evidence_snapshot(row):
+            rows.append({**row, "course_kind": "language", "choice": f"language/{row['coe_id']}"})
+    return rows
+
+
+def confirm_school_coe_batch(conn, student_id, cycle_id, choices, actor, stamp, *, allow_historical):
+    """Validate the entire selection; the caller owns the write transaction."""
+    available = {row["choice"]: row for row in school_coe_batch_rows(
+        conn, student_id, cycle_id, allow_historical=allow_historical, include_confirmed=True,
+    )}
+    if not choices or any(choice not in available for choice in choices):
+        raise ValueError("请选择本轮有效 CoE。若记录已变化，请刷新后核对。")
+    selected = [available[choice] for choice in dict.fromkeys(choices)]
+    if len({row["coe_id"] for row in selected}) != len(selected):
+        raise ValueError("同一份 CoE 只能选择一个主课入读依据。")
+    main = [row for row in selected if row["course_kind"] == "main"]
+    language = [row for row in selected if row["course_kind"] == "language"]
+    acceptance_id = next((row["acceptance_id"] for row in selected if row.get("acceptance_id")), None)
+    if acceptance_id is None:
+        if not main:
+            raise ValueError("请同时选择主课 CoE 以确认本轮最终学校，或先核对主课入读依据。")
+        if len({row["offer_event_id"] for row in main}) != 1:
+            raise ValueError("所选主课匹配不同的 Offer。请先核对本轮主课的最终学校。")
+        first, *main = main
+        acceptance_id = confirm_historical_school_coe(
+            conn, student_id, first["offer_event_id"], first["coe_id"], actor, stamp,
+        )
+    for row in main:
+        if row.get("evidence_snapshot") != evidence_snapshot(row):
+            confirm_school_coe(conn, student_id, acceptance_id, row["coe_id"], actor["id"], stamp)
+    for row in language:
+        if row["evidence_snapshot"] != evidence_snapshot(row):
+            confirm_language_coe(conn, student_id, acceptance_id, row["coe_id"], actor["id"], stamp)

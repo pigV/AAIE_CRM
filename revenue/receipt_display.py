@@ -80,12 +80,14 @@ def legacy_receipt_links(connection):
                 GROUP BY a.payment_id"""
 
 
-def legacy_fee_receipt_totals(connection, case_uid):
+def legacy_fee_receipt_totals(connection, case_uid=None):
     """Use known invoice allocations; partial GST remains explicitly unresolved."""
     if not legacy_receipt_links(connection):
         return {}
     totals = defaultdict(lambda: [0, 0, 0])
-    rows = connection.execute('''SELECT f.id,il.net_cents,il.gross_cents,SUM(a.allocated_cents) received
+    scope = "c.uid=? AND " if case_uid is not None else ""
+    parameters = (case_uid,) if case_uid is not None else ()
+    rows = connection.execute(f'''SELECT f.id,il.net_cents,il.gross_cents,SUM(a.allocated_cents) received
         FROM revenue_fee_items f JOIN revenue_commercial_cases c ON c.id=f.commercial_case_id
         JOIN revenue_invoice_lines il ON il.source_kind='fee_item' AND il.source_uid=f.uid AND il.student_id=f.student_id
         JOIN revenue_invoices i ON i.id=il.invoice_id AND i.commercial_case_id=f.commercial_case_id
@@ -93,9 +95,9 @@ def legacy_fee_receipt_totals(connection, case_uid):
         JOIN revenue_payment_allocations a ON a.invoice_line_id=il.id
         JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
           AND p.payment_direction='received' AND p.counterparty_kind='client'
-        WHERE c.uid=? AND f.status!='cancelled' AND NOT EXISTS(
+        WHERE {scope}f.status!='cancelled' AND NOT EXISTS(
             SELECT 1 FROM revenue_client_payment_allocations ca WHERE ca.payment_id=p.id AND ca.fee_item_id=f.id)
-        GROUP BY f.id,il.id''', (case_uid,))
+        GROUP BY f.id,il.id''', parameters)
     for row in rows:
         base, gross, received = int(row['net_cents']), int(row['gross_cents']), int(row['received'])
         if base == gross:

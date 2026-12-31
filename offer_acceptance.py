@@ -507,6 +507,8 @@ def _accept_offer_document(connection, student_id: str, offer_id: int, actor,
     canonical final acceptance or a commission source through this operation.
     """
     actor_id, actor_name = _authorized_actor(actor)
+    from offer_versions import decision_offer_id
+    offer_id = decision_offer_id(connection, student_id, offer_id)
     offer = connection.execute("SELECT * FROM offers WHERE id=?", (int(offer_id),)).fetchone()
     if offer is None:
         raise OfferAcceptanceError("offer_not_found", "Offer 记录不存在。")
@@ -602,6 +604,8 @@ def set_accepted_offer(
     """Select one final-school Offer while retaining independent document acceptances."""
 
     actor_id, actor_name = _authorized_actor(actor)
+    from offer_versions import decision_offer_id
+    offer_id = decision_offer_id(connection, student_id, offer_id)
     offer = connection.execute("SELECT * FROM offers WHERE id=?", (int(offer_id),)).fetchone()
     if offer is None:
         raise OfferAcceptanceError("offer_not_found", "Offer 记录不存在。")
@@ -822,6 +826,8 @@ def withdraw_offer_document(connection, student_id: str, offer_id: int, actor, *
     reason = str(reason or '').strip()
     if not reason:
         raise OfferAcceptanceError('reason_required', '撤回 Offer 文件接受必须填写原因。')
+    from offer_versions import decision_offer_id
+    offer_id = decision_offer_id(connection, student_id, offer_id)
     offer = connection.execute('SELECT * FROM offers WHERE id=?', (int(offer_id),)).fetchone()
     if offer is None:
         raise OfferAcceptanceError('offer_not_found', 'Offer 记录不存在。')
@@ -888,6 +894,8 @@ def withdraw_offer_acceptance_and_selection(connection, student_id, offer_id, ac
     _authorized_actor(actor)
     reason=str(reason or '').strip()
     if not reason:raise OfferAcceptanceError('reason_required','撤回接受必须填写原因。')
+    from offer_versions import decision_offer_id
+    offer_id = decision_offer_id(connection, student_id, offer_id)
     offer=connection.execute('SELECT * FROM offers WHERE id=? AND student_id=?',(int(offer_id),str(student_id))).fetchone()
     if not offer:raise OfferAcceptanceError('student_mismatch','该 Offer 不属于当前学生。')
     _validate_offer_document_owner(connection,offer)

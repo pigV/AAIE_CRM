@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import unittest
 
 from revenue.client_fee_rules import FeeRuleAuthorityService
@@ -84,6 +86,77 @@ class RevenueWorkspaceReadModelTests(RevenueDatabaseFixture, unittest.TestCase):
             fee["uid"],
             billing["action"]["payment_options"][0]["fee_item_uid"],
         )
+
+    def test_receivable_matches_legacy_settlements_and_keeps_unverified_gst_visible(self):
+        with self.connect() as connection:
+            cash_migration = Path(__file__).resolve().parents[1] / "migrations/20261126_059_client_refunds.sql"
+            connection.executescript(cash_migration.read_text(encoding="utf-8"))
+            repository = RevenueRepository(connection)
+            FeeRuleAuthorityService(repository).initialize_2026(
+                actor_user_id=1, actor_role="Admin", idempotency_key="receivables-legacy-rules",
+            )
+            service = RevenueService(repository)
+            case = service.open_case(100, 1, "receivables-legacy-case")
+            account = service.create_billing_account("individual", "Fixture Client", 1, "receivables-legacy-account")
+            for key, method, amount in (
+                ("partial", "au_personal_account", 40000),
+                ("settled", "au_company_account", 110000),
+                ("gst-review", "au_company_account", 25000),
+            ):
+                fee, = service.create_fee_items(case["uid"], account["uid"], [{
+                    "milestone_code": key, "description": key, "net_cents": 100000, "gst_cents": 0,
+                }], 1, key + "-fee", "legacy-rule")
+                invoice = service.issue_invoice(
+                    [fee["uid"]], 1, key + "-invoice", "2026-09-01",
+                    planned_payment_allocations=[{"method_code": method}],
+                )
+                service.record_payment(
+                    amount, "received", "client", 1, key + "-payment", "2026-09-02",
+                    billing_account_uid=account["uid"],
+                    allocations=[{"invoice_line_uid": invoice["lines"][0]["uid"], "allocated_cents": amount}],
+                )
+
+            models = RevenueReadModels(connection)
+            page = models.workspace("billing", {"filter": "outstanding"})
+            self.assertEqual({"partial": 60000, "gst-review": None}, {
+                row["fee_type"]: row["outstanding_base_cents"] for row in page["rows"]
+            })
+            self.assertEqual(60000, models.dashboard()["client_receivable_cents"])
+            self.assertEqual(2, next(card["count"] for card in page["coverage_cards"] if card["label"] == "待收收费项目"))
+            html = render_revenue_workspace_page(page, "csrf")
+            self.assertIn("待收基础费（AUD）", html)
+            self.assertIn("$600.00", html)
+            self.assertIn("已有收款，GST分摊待核对", html)
+            dated = models.workspace("billing", {
+                "filter": "outstanding", "cash_start": "2026-09-02", "cash_end": "2026-09-02",
+            })
+            aud = dated["cash_summary"]["rows"][0]
+            self.assertEqual(("AUD", 65000), (aud["currency_code"], aud["net_actual_cents"]))
+            self.assertEqual(65000, sum(
+                receipt["amount_cents"] for row in dated["rows"] for receipt in row["net_actual_receipts"]
+            ))
+            self.assertEqual(60000, sum(row["outstanding_base_cents"] or 0 for row in dated["rows"]))
+
+    def test_outstanding_lists_old_unpaid_items_beyond_the_recent_list_limit(self):
+        with self.connect() as connection:
+            service = RevenueService(RevenueRepository(connection))
+            case = service.open_case(100, 1, "large-outstanding-case")
+            account = service.create_billing_account("individual", "Fixture Client", 1, "large-outstanding-account")
+            older, = service.create_fee_items(case["uid"], account["uid"], [{
+                "milestone_code": "old-balance", "description": "Old unpaid item", "net_cents": 30000, "gst_cents": 0,
+            }], 1, "old-balance", "legacy-rule")
+            connection.executemany("""
+                INSERT INTO revenue_fee_items(uid,commercial_case_id,billing_account_id,student_id,rule_snapshot_id,
+                    milestone_code,description,net_cents,gst_cents,gross_cents,currency_code,status,created_at)
+                SELECT ?,commercial_case_id,billing_account_id,student_id,rule_snapshot_id,
+                    'zero', 'New zero balance',0,0,0,'AUD','unbilled','2099-01-01'
+                  FROM revenue_fee_items WHERE id=?
+            """, [(f"newer-charge-{number}", older["id"]) for number in range(101)])
+            model = RevenueReadModels(connection)
+            page = model.workspace("billing", {"filter": "outstanding"})
+            self.assertEqual([older["uid"]], [row["uid"] for row in page["rows"]])
+            self.assertEqual(30000, model.dashboard()["client_receivable_cents"])
+            self.assertEqual(1, next(card["count"] for card in page["coverage_cards"] if card["label"] == "待收收费项目"))
 
     def test_billing_workspace_hides_payment_action_without_db_payment_authority(self):
         with self.connect() as connection:

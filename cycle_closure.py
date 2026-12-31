@@ -465,3 +465,47 @@ def closed_closure_round(connection, cycle_id, student_id):
     )
     row = cursor.fetchone()
     return dict(zip((column[0] for column in cursor.description), row)) if row else None
+
+
+def closure_archive(connection, student_id):
+    """Read each saved closure or legacy outcome and its original note."""
+    if not available(connection):
+        return []
+    cursor = connection.execute("""
+        SELECT cycle.sequence_no, cycle.cycle_type, cycle.outcome, closure.result,
+               closure.source, coalesce(closure.closed_at, withdrawal.created_at, cycle.closed_at) AS closed_at,
+               coalesce(nullif(trim(closure.note),''),
+                        json_extract(withdrawal.new_value,'$.reason')) AS note,
+               coalesce(nullif(trim(staff.display_name),''), staff.username,
+                        nullif(trim(withdrawal.username),'')) AS operator
+          FROM application_cycles cycle
+          LEFT JOIN application_cycle_closures closure ON closure.application_cycle_id=cycle.id
+          LEFT JOIN users staff ON staff.id=closure.actor_user_id
+          LEFT JOIN audit_logs withdrawal ON withdrawal.id=(
+              SELECT max(audit.id) FROM audit_logs audit
+               WHERE audit.student_id=cycle.student_id AND audit.record_id=cast(cycle.id AS TEXT)
+                 AND audit.module_name='application_cycles' AND audit.action_type='application_withdrawn'
+                 AND audit.status='success' AND json_valid(audit.new_value)
+                 AND (closure.application_cycle_id IS NULL OR trim(closure.note)='')
+          )
+         WHERE cycle.student_id=? AND cycle.status='closed'
+           AND cycle.cycle_type IN ('initial','transfer','progression')
+           AND (closure.application_cycle_id IS NOT NULL
+                OR cycle.outcome IN ('granted','refused','withdrawn','cancelled','completed'))
+         ORDER BY closed_at DESC, cycle.id DESC
+    """, (student_id,))
+    fields = [column[0] for column in cursor.description]
+    return [dict(zip(fields, row)) for row in cursor]
+
+
+def archive_result_label(record):
+    if record["result"]:
+        return CLOSURE_LABELS.get(record["result"], "已结案")
+    outcomes = {
+        "granted": CLOSURE_LABELS["visa_granted"],
+        "refused": CLOSURE_LABELS["visa_refused"],
+        "withdrawn": "本轮申请已终止",
+        "cancelled": "本轮申请已取消",
+        "completed": "成功结案",
+    }
+    return outcomes.get(record["outcome"], "已结案")

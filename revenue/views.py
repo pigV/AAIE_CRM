@@ -246,18 +246,26 @@ def _client_refund_controls(item, action, csrf, token, *, can_record, historical
 def _client_cash_summary(summary, action, active_filter):
     if not summary:
         return ""
+    show_embassy = any(row.get("embassy_collection_cents") for row in summary["rows"])
+    embassy_header = '<th scope="col">使馆代收（AUD）</th>' if show_embassy else ''
     rows = "".join(
         f'<tr><th scope="row">{escape(row["currency_code"])}</th>'
         f'<td>{_currency_money(row["currency_code"], row["received_actual_cents"])}</td>'
         f'<td>{_currency_money(row["currency_code"], row["refunded_actual_cents"])}</td>'
         f'<td>{_currency_money(row["currency_code"], row["net_actual_cents"])}</td>'
         f'<td>{_aud_money(row["net_base_cents"])}</td>'
-        f'<td>{_aud_money(row["net_gst_cents"])}</td></tr>'
+        f'<td>{_aud_money(row["net_gst_cents"])}</td>'
+        + (f'<td>{_aud_money(row.get("embassy_collection_cents", 0))}</td>' if show_embassy else '')
+        + '</tr>'
         for row in summary["rows"]
     )
     if not rows:
-        message = summary["error"] or "该时段暂无普通客户收款或退款。"
+        message = summary["error"] or "该时段暂无符合当前筛选的收款或退款。"
         rows = f'<tr><td colspan="6" class="revenue-empty">{escape(message)}</td></tr>'
+    partial_components = (
+        '<p>部分历史收退款的 AUD 分摊待核对，净基础费和净 GST 仅汇总已核对金额。</p>'
+        if any(row["components_pending"] for row in summary["rows"]) else ""
+    )
     return f"""
     <section class="revenue-panel" aria-labelledby="client-cash-summary">
       <div class="revenue-panel-heading"><h2 id="client-cash-summary">客户净收款</h2></div>
@@ -267,8 +275,10 @@ def _client_cash_summary(summary, action, active_filter):
         <label>结束日期<input name="cash_end" type="date" value="{escape(summary['end'], quote=True)}"></label>
         <button type="submit" class="secondary">查询净收款</button>
       </form>
+      <p>汇总与下方明细使用同一筛选。收款按到账日期，退款按实际退款日期。</p>
+      {partial_components}
       <div class="revenue-table-scroll"><table class="revenue-table">
-        <thead><tr><th scope="col">原收款币种</th><th scope="col">到账</th><th scope="col">实退</th><th scope="col">净到账</th><th scope="col">净基础费（AUD）</th><th scope="col">净 GST（AUD）</th></tr></thead>
+        <thead><tr><th scope="col">原收款币种</th><th scope="col">到账</th><th scope="col">实退</th><th scope="col">净到账</th><th scope="col">净基础费（AUD）</th><th scope="col">净 GST（AUD）</th>{embassy_header}</tr></thead>
         <tbody>{rows}</tbody>
       </table></div>
     </section>"""
@@ -936,6 +946,11 @@ def render_revenue_workspace_page(
             content = escape(value)
             if key == 'student_name':
                 content += _student_education_badge(row)
+            elif billing and key == "fee_type" and row.get("embassy_collection_cents"):
+                content += (
+                    f'<br><small>服务费 {_aud_money(row["collected_service_base_cents"])}'
+                    f' · 使馆代收 {_aud_money(row["embassy_collection_cents"])}</small>'
+                )
             if index == 0 and row.get("href"):
                 content = (
                     f'<a class="revenue-row-link" href="{escape(str(row["href"]), quote=True)}">'
