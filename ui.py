@@ -152,6 +152,10 @@ def _nav_items(active, user):
             ("audit_logs", "audit", "/audit-logs", "操作日志", "audit"),
         ]),
     ]
+    if "school_library" in modules:
+        from school_rankings import enabled
+        if enabled():
+            groups[0][1].insert(5, ("school_library", "school_rankings", "/school-rankings", "学校排名", "schools"))
     html = []
     for group_name, items in groups:
         links = [

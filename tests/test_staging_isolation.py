@@ -1,9 +1,10 @@
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from staging_environment import Staging, SOURCE, PRODUCTION_DB, PROTECTED_STORAGE, IsolationError
+from staging_environment import ManagedRuntime, Staging, SOURCE, PRODUCTION_DB, PROTECTED_STORAGE, IsolationError
 
 class StagingContract(unittest.TestCase):
     def setUp(self):
@@ -46,5 +47,34 @@ class StagingContract(unittest.TestCase):
             with tempfile.NamedTemporaryFile(mode='w',dir=self.c.root,suffix='.json') as f:
                 json.dump(d,f);f.flush()
                 with self.assertRaises(IsolationError):Staging.load(f.name)
+
+
+class TopbarEnvironmentTest(unittest.TestCase):
+    def test_headline_tracks_runtime_and_both_services_must_match(self):
+        from types import SimpleNamespace
+        root = Path("/synthetic")
+        staging = Staging(root, 26860, 26861, "test")
+        production = ManagedRuntime.from_configuration(SimpleNamespace(
+            mode="production", root=root, db=root/"production.db",
+            admin_port=26860, parent_port=26861, namespace="test"))
+        for runtime, mode, label in [(staging, "staging", "Staging"),
+                                     (production, "production", "生产环境")]:
+            for healthy in [True, False]:
+                with self.subTest(mode=mode, healthy=healthy):
+                    def response(service, port, environment):
+                        return io.BytesIO(json.dumps(dict(
+                            status="ok", environment=environment, service=service,
+                            port=port, database_path=str(runtime.db),
+                            storage_path=str(runtime.storage))).encode())
+                    replies = [response("admin", 26860, mode),
+                               response("parent", 26861, mode if healthy else "wrong")]
+                    with patch("urllib.request.urlopen", side_effect=replies) as get:
+                        status = runtime.health_snapshot()
+                    self.assertEqual(get.call_count, 2)
+                    self.assertEqual(status["overall_ok"], healthy)
+                    self.assertEqual(status["data_mode"]["key"], mode.upper())
+                    self.assertEqual(status["state"], "ok" if healthy else "warning")
+                    self.assertEqual(status["headline"], label + (" 双服务正常" if healthy else " 服务未就绪"))
+
 
 if __name__=='__main__':unittest.main()

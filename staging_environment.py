@@ -164,21 +164,23 @@ class Staging:
 
     def health_snapshot(self):
         import urllib.request
+        mode = getattr(self, 'mode', 'staging')
+        label = '生产环境' if mode == 'production' else 'Staging'
         healthy = True
         for role, port in [('admin', self.admin_port), ('parent', self.parent_port)]:
             try:
                 with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=2) as response:
                     data = json.load(response)
                 healthy = healthy and all(data.get(k) == v for k, v in {
-                    'status': 'ok', 'environment': getattr(self, 'mode', 'staging'), 'service': role,
+                    'status': 'ok', 'environment': mode, 'service': role,
                     'port': port, 'database_path': str(self.db),
                     'storage_path': str(self.storage)}.items())
             except (OSError, ValueError):
                 healthy = False
-        return {'headline': 'Staging 双服务正常' if healthy else 'Staging 服务未就绪',
+        return {'headline': f'{label} 双服务正常' if healthy else f'{label} 服务未就绪',
                 'overall_ok': healthy, 'core_ok': healthy, 'services_ok': healthy,
                 'monitor_ok': False, 'external_link_ok': False,
-                'data_mode': {'key': 'STAGING'},
+                'data_mode': {'key': mode.upper()},
                 'state': 'ok' if healthy else 'warning', 'symbol': 'OK' if healthy else '!'}
 
     def assert_sandbox(self):

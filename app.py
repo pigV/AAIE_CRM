@@ -9,6 +9,7 @@ from agent_reach_controller import handle_agent_reach
 from business_changes.contracts import BusinessPermissionError
 import argparse
 import atar_results
+import school_rankings
 import atar_views
 import base64
 import copy
@@ -28042,6 +28043,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/schools/library$", self.schools),
                 (r"^/schools/radius-search$", self.school_radius_search),
                 (r"^/schools/radius-search/export$", self.school_radius_search_export),
+                (r"^/school-rankings(?:/compare|/manage)?$", self.academic_rankings_page),
                 (r"^/schools/rankings$", self.school_ranking_imports),
                 (r"^/schools/rankings/upload$", self.school_ranking_upload),
                 (r"^/schools/rankings/rows/(\d+)/confirm$", self.school_ranking_row_confirm),
@@ -28572,6 +28574,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if path == "/reminders" or path.startswith("/reminders/"):
             return "reminders"
         if path.startswith("/schools/collection/state-fee-schedules"):
+            return "school_library"
+        if path == "/school-rankings" or path.startswith("/school-rankings/"):
             return "school_library"
         if path == "/schools" or path.startswith("/schools/"):
             return "school_library"
@@ -43854,6 +43858,32 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           {self.school_area_third_party_cross_check_panel(school)}
         </section>"""
 
+    def academic_rankings_page(self, method):
+        if not school_rankings.enabled():
+            return self.error_page("页面不存在", HTTPStatus.NOT_FOUND)
+        if not self.require_school_action("view_rankings"):
+            return
+        from school_rankings import views
+        admin = self.user.get("role_name") == "Admin" and can_school_action(self.user, "review_ranking_matches")
+        try:
+            content = views.request(self, method, admin)
+        except PermissionError:
+            return self.error_page("无权执行该排名操作", HTTPStatus.FORBIDDEN)
+        except (OSError, sqlite3.Error, RuntimeError):
+            return self.error_page("排名暂不可用", HTTPStatus.SERVICE_UNAVAILABLE)
+        except (ValueError, KeyError, TypeError, OverflowError, csv.Error, zipfile.BadZipFile) as exc:
+            return self.error_page(esc(str(exc)), HTTPStatus.BAD_REQUEST)
+        if content is not None:
+            message, kind = self.message()
+            self.send_html(page("学校排名", content, self.user, self.csrf, "school_rankings",
+                                nas.status(), message, kind), headers=[("Cache-Control","no-store")])
+
+    def academic_rankings_panel(self, school):
+        if not school_rankings.enabled() or not can_school_action(self.user, "view_rankings"):
+            return ""
+        from school_rankings.views import panel
+        return panel(school["id"], self.query, self.user.get("role_name") == "Admin", school)
+
     def school_atar_review(self, method):
         if not self.require_school_action("view_collection_center") or not self.require_school_action("view_rankings"):
             return
@@ -47196,6 +47226,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         {self.school_profile_data_panel(school)}
         {self.school_living_cost_panel(school)}
         {self.school_ranking_history_panel(school)}
+        {self.academic_rankings_panel(school)}
         {atar_views.panel(atar_results.snapshot(db, school["id"])) if school["state"] == "VIC" and can_school_action(self.user, "view_rankings") else ""}
         {self.school_fee_collection_tools(school) if self.school_is_private_school(school) else ""}
         <div class="school-management-grid school-detail-grid">
