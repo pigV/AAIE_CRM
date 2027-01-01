@@ -28348,7 +28348,6 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/students/(\d+)/offer/(\d+)/withdraw-acceptance$", self.offer_acceptance_withdraw),
                 (r"^/students/(\d+)/offer/resume-selection$", self.offer_selection_resume),
                 (r"^/students/(\d+)/coe/(\d+)/deferral/(coe|caaw)$", self.coe_deferral_upload),
-                (r"^/students/(\d+)/commission-tuition$", self.student_commission_tuition),
                 (r"^/students/(\d+)/coe$", self.coe_create),
                 (r"^/students/(\d+)/coe/(\d+)/update$", self.coe_update),
                 (r"^/students/(\d+)/offer/final-school-submission$", self.confirm_final_school_submission),

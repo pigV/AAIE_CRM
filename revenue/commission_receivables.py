@@ -103,7 +103,8 @@ def unique_selection(rows):
 def legacy_forecast_row(forecast, school_id):
     return {"student_id": forecast["student_id"], "school_id": school_id,
             "component_uid": forecast["component_uid"], "course_kind": "main",
-            "commission_year": int(forecast["commencement"]["actual_commencement_date"][:4]),
+            "commission_year": int((forecast.get("commission_start")
+                                    or forecast["commencement"]["actual_commencement_date"])[:4]),
             "academic_period": forecast["tuition"].get("academic_period", "year_1")}
 
 
@@ -132,6 +133,10 @@ def change_review(workflow, terms, line, gross):
     from revenue.act_invoice import TARGET as ACT
     from revenue.k12_annual import annual_amount, instalment_amount
 
+    component_uid = line.get("component_uid")
+    deferred_start = workflow._deferral_start(component_uid) if component_uid and hasattr(workflow, "_deferral_start") else None
+    if deferred_start and deferred_start != line.get("commission_start"):
+        return {"reason": "CoE 已延期，请保留原财务记录并人工核对计佣期间及差额。"}
     old = line.get("tuition_review")
     if not old:
         return {}
