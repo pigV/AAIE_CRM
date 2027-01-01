@@ -406,6 +406,10 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
             saved, = workflow.invoice_history(draft_uid=invoice["uid"])
             settlement_status = saved["settlement_status"]
         invoice_status = INVOICE_STATUS_LABELS[settlement_status]
+        deferral_notice = (
+            '<p role="status">CoE 已延期，请保留原财务记录并人工核对计佣期间及差额。</p>'
+            if workflow.invoice_deferral_review_required(invoice) else ''
+        )
         gst_control = ""
         if workflow.target[0] in {"school", "provider"}:
             mode = invoice.get("gst_mode", terms["gst"])
@@ -424,7 +428,7 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
             draft_preview = (f'<p><a href="{url}?invoice={quote(invoice["uid"],safe="")}&amp;pdf=1&amp;view=html">'
                              '预览发票草稿 PDF</a></p>')
         return (header + f'<h3>发票状态：{invoice_status}</h3><p>付款主体 {escape(invoice["payer"])}</p><ul>{lines}</ul>'
-                + gst_control + f'<p>含税合计 {_aud(invoice["gross_cents"])}</p>' + draft_preview
+                + deferral_notice + gst_control + f'<p>含税合计 {_aud(invoice["gross_cents"])}</p>' + draft_preview
                 + _settlement_panel(invoice, settlement, f'{url}?invoice={quote(invoice["uid"], safe="")}', csrf)
                 + _formal_authority_panel(formal_authority, f'{url}?invoice={quote(invoice["uid"], safe="")}', csrf)
                 + '</section>')

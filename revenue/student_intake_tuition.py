@@ -166,6 +166,22 @@ def validate_tuition_update(connection, context, values):
         raise ValueError("该学费已有减免或调整，请先核对再更改金额。")
 
 
+def _deferred_intake_start(connection, context, coe_id):
+    from coe_deferral import commission_start
+
+    start = commission_start(connection, coe_id)
+    if not start:
+        return None
+    owned = connection.execute(
+        """SELECT 1 FROM revenue_enrolment_components component
+             JOIN revenue_commercial_cases commercial ON commercial.id=component.commercial_case_id
+            WHERE component.id=? AND component.coe_oshc_id=? AND component.final_acceptance_id=?
+              AND component.status='active' AND commercial.application_cycle_id=?""",
+        (context["component_id"], coe_id, context["acceptance_id"], context["application_cycle_id"]),
+    ).fetchone()
+    return start if owned else None
+
+
 def coe_first_year_reason(connection, context, coe_id, values=None):
     """Keep later course evidence separate from the confirmed first intake."""
     if connection.execute(
@@ -182,6 +198,11 @@ def coe_first_year_reason(connection, context, coe_id, values=None):
             str(row["coe_id"]) for row in eligible if row["coe_start_date"] == first_start
         }:
             return "首年学费须使用当前的首个主课 CoE。"
+    deferred_start = _deferred_intake_start(connection, context, coe_id)
+    if deferred_start:
+        if values is not None and int(values["year"]) != int(deferred_start[:4]):
+            return "首年学费年份须与延期新版 CoE 的课程开始年份一致。"
+        return ""
     rows = first_year_records(connection, context["component_id"])
     years = [values["year"]] if values is not None else []
     columns = {row[1] for row in connection.execute("PRAGMA table_info(coe_oshc)")}
@@ -230,12 +251,14 @@ def sync_tuition(connection, context, source, actor, *, keep_existing=False, coe
                 return {**payload, "uid":prior_rows[0]["uid"], "preserved":True}
             raise ValueError("该入学已有多笔或非 AUD 首年学费，请先核对。")
         prior = prior_rows[0] if prior_rows else None
+        deferred = (source["kind"] == "coe" and source_coe_id is not None
+                    and _deferred_intake_start(connection, context, source_coe_id))
         source_label = f"{'Offer' if source['kind']=='offer' else 'CoE'} #{source['uid']} · {source['filename']}"
         if prior and prior["evidence_document_id"] == source["document_id"] and prior["tuition_cents"] == values["cents"]:
             fact = repository.require_by_uid("revenue_tuition_facts", prior["uid"])
         elif prior and keep_existing and prior["evidence_document_id"]:
             return {**payload, "uid":prior["uid"], "preserved":True}
-        elif prior and prior["tuition_cents"] == values["cents"]:
+        elif prior and prior["tuition_cents"] == values["cents"] and not deferred:
             connection.execute(
                 """UPDATE revenue_tuition_facts SET evidence_document_id=?,authority_level='official',
                           confirmed_by=? WHERE id=?""", (source["document_id"],actor,prior["id"]),

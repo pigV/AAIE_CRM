@@ -92,7 +92,7 @@ def evidence_current(connection,course_id,document_id):
     evidence=connection.execute('''SELECT e.evidence_snapshot,c.* FROM revenue_school_course_evidence e
         JOIN coe_oshc c ON c.id=e.coe_oshc_id
         WHERE e.course_id=? AND e.document_id=? ORDER BY e.id DESC LIMIT 1''',(course_id,document_id)).fetchone()
-    if not evidence:
+    if not evidence or ("superseded_by_coe_id" in evidence.keys() and evidence["superseded_by_coe_id"]):
         return False
     snapshot=json.loads(evidence['evidence_snapshot'])
     if snapshot.get('coe')!=coe_snapshot(evidence):
@@ -165,12 +165,16 @@ def language_candidates(workflow,terms,facts,*,excluding_draft=None):
             yield {**base,'reason':'同一入学已有主课IEC或英语奖励计佣凭证，请先核对，避免语言学费重复计佣。'};continue
         fact=facts.get(component['component_uid'])
         commencement=workflow.db.execute("SELECT * FROM revenue_commencement_facts WHERE enrolment_component_id=? AND status='confirmed'",(component['component_id'],)).fetchone()
-        if not commencement or not terms['start']<=commencement['actual_commencement_date']<=min(today,terms['end']):
-            yield {**base,'reason':'缺少语言课程已确认的实际开学日，或不在合同有效期内。'};continue
+        deferred_start = workflow._deferral_start(component["component_uid"]) if hasattr(workflow, "_deferral_start") else None
+        actual_start = commencement["actual_commencement_date"] if commencement else ""
+        commission_day = deferred_start or actual_start
+        if (not actual_start or actual_start > today or (deferred_start and actual_start < deferred_start)
+                or not terms["start"] <= commission_day <= min(today, terms["end"])):
+            yield {**base,'reason':'缺少语言课程已确认的实际开学日，或当前计佣日期不在合同有效期内。'};continue
         if workflow.target[0]=='authority':
             from revenue.state_school_commission import authority_version_starts
             later=[start for start in authority_version_starts(workflow.db,workflow.target[1],workflow.pilot.simulation) if start>terms['start']]
-            if later and commencement['actual_commencement_date']>=min(later):
+            if later and commission_day>=min(later):
                 yield {**base,'reason':'语言课程实际开学日适用该教育局新版合同。'};continue
         if component['component_uid'] in reserved or workflow.db.execute('''SELECT 1 FROM revenue_commission_lines l
             JOIN revenue_commission_instalments i ON i.commission_line_id=l.id
@@ -190,6 +194,13 @@ def language_candidates(workflow,terms,facts,*,excluding_draft=None):
             yield {**base,'reason':'缺少有效语言学费原件，或CoE课程证据已变化。'};continue
         tuition=rows[0]
         cents=tuition['tuition_cents']-tuition['reduction']
+        basis = None
+        if deferred_start:
+            basis = workflow.deferral_tuition(terms, component["component_uid"], deferred_start, "whole_course")
+            if not basis:
+                yield {**base, "reason": "请根据延期新版语言 CoE 重新核对计佣学费。"}
+                continue
+            cents = basis["cents"]
         if cents<=0:
             yield {**base,'reason':'扣除调整后语言学费为零。'};continue
         points=rule['rates']['standard']
@@ -198,5 +209,7 @@ def language_candidates(workflow,terms,facts,*,excluding_draft=None):
             yield {**base,'reason':'计算后的语言佣金为零。'};continue
         row={**base,'uid':component['component_uid']+':whole_course','academic_period':'whole_course',
              'tier':'standard','tuition_cents':cents,'rate_basis_points':points,'evidence':fact['reference'],**amounts}
+        if deferred_start:
+            row.update(commission_start=deferred_start, tuition_review=basis)
         row['revision']=_digest([terms['revision'],rule,dict(commencement),dict(tuition),row])
         yield row

@@ -67,6 +67,12 @@ class ToorakForecast:
         day = date.fromisoformat(commencement["actual_commencement_date"]).isoformat()
         if day > date.today().isoformat():
             raise ValueError("实际开学日尚未到达。")
+        from coe_deferral import commission_start
+
+        deferred_start = commission_start(self.connection, component["coe_oshc_id"])
+        if deferred_start and day < deferred_start:
+            raise ValueError("请按延期新版 CoE 核对实际开学记录。")
+        commission_day = deferred_start or day
 
         rows = self.connection.execute(
             """SELECT r.uid AS rule_uid,r.id AS rule_id,v.uid AS contract_uid,v.version_no,
@@ -88,10 +94,11 @@ class ToorakForecast:
                   AND json_extract(s.canonical_json,'$.toorak_tier_package')=1
                   AND json_extract(s.canonical_json,'$.school_id')=l.school_id
                   AND (?=0 OR json_extract(s.canonical_json,'$.pilot_simulation')=?)""",
-            (school["id"],day,day,self.formal,contracts.contract_kind,self.entity_id,self.entity_id,day,day,self.formal,self.simulation),
+            (school["id"], commission_day, commission_day, self.formal, contracts.contract_kind,
+             self.entity_id, self.entity_id, commission_day, commission_day, self.formal, self.simulation),
         ).fetchall()
         if len(rows) != 1:
-            raise ValueError("实际开学日须匹配唯一已激活的学校佣金合同。")
+            raise ValueError("计佣开课日须匹配唯一已激活的学校佣金合同。")
         rule = dict(rows[0])
         config = json.loads(rule.pop("canonical_json"))
         configurable = self.formal and config.get("school_commission_configurable") is True
@@ -99,6 +106,17 @@ class ToorakForecast:
             tier, tuition, visa = self._configurable_tier(config,component["id"],cycle,day)
         else:
             tier, tuition, visa = self._toorak_tier(config,component,cycle,day,confirm_other)
+        basis = None
+        if deferred_start:
+            from revenue.commission_tuition import confirmed_basis
+
+            period = self._academic_period(config)
+            period = {"first_year": "year_1"}.get(period, period)
+            basis = confirmed_basis(self.connection, component_uid, int(deferred_start[:4]), period,
+                                    rule["rule_uid"], rule["rule_uid"], self.simulation)
+            if not basis:
+                raise ValueError("请根据延期新版 CoE 重新核对计佣学费。")
+            tuition = {**dict(tuition), "tuition_cents": basis["cents"]}
         amount = apply_basis_points(tuition["tuition_cents"], tier["rate_basis_points"])
         mode = config["gst_mode"]
         if mode == "inclusive":
@@ -117,6 +135,8 @@ class ToorakForecast:
             "tuition": dict(tuition), "gst_mode": mode,
             "net_cents": net, "gst_cents": gst, "gross_cents": net + gst,
         }
+        if deferred_start:
+            result.update(commission_start=deferred_start, tuition_review=basis)
         if (period := self._academic_period(config)) != "year_1":
             result["tuition"]["academic_period"] = period
         if self.formal:

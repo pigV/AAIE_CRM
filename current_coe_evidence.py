@@ -92,6 +92,7 @@ def read_course_evidence(connection, *, student_id=None, cycle_ids=()):
         if "education_stream" in cycle_columns or "cycle_type" in cycle_columns else ""
     )
     successor = "coe.superseded_by_coe_id" if "superseded_by_coe_id" in columns else "NULL"
+    explicit = "EXISTS (SELECT 1 FROM coe_document_deferrals v WHERE v.replacement_id=coe.id AND v.document_role='COE')" if _columns(connection, "coe_document_deferrals") else "0"
     name = "coe.student_name_on_coe" if "student_name_on_coe" in columns else "NULL"
     names = {"student_id", "passport_first_name", "passport_last_name"} <= _columns(connection, "students")
     student_join = "JOIN students student ON student.student_id=coe.student_id" if names else ""
@@ -109,7 +110,7 @@ def read_course_evidence(connection, *, student_id=None, cycle_ids=()):
         SELECT coe.id, coe.student_id, coe.application_cycle_id, coe.coe_provider, coe.school_name,
                coe.coe_course, coe.coe_start_date, {stream} AS education_stream, {he_fields},
                {cycle_type} AS cycle_type, {successor} AS superseded_by_coe_id, {name} AS student_name_on_coe, {student_fields}, doc.id AS document_id,
-               ({' AND '.join(active)}) AS is_active
+               ({' AND '.join(active)}) AS is_active, {explicit} AS explicit_replacement
           FROM coe_oshc coe
           {cycle_join} {student_join} {he_join}
           JOIN student_documents doc ON doc.id=(
@@ -125,6 +126,10 @@ def read_course_evidence(connection, *, student_id=None, cycle_ids=()):
         row = dict(zip(fields, values))
         if row["superseded_by_coe_id"] is not None:
             replacements[row["id"]] = row["superseded_by_coe_id"]
+            continue
+        if row["explicit_replacement"]:
+            if row["is_active"]:
+                current.add(row["id"])
             continue
         if row["cycle_type"] not in {"initial", None}:
             # Transfer and progression already own explicit Branch/pathway links.

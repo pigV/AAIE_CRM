@@ -680,12 +680,36 @@ class InstitutionCommissionDraft:
         commission = apply_basis_points(line["tuition_cents"], line["rate_basis_points"])
         return {**line, **commission_gst_amounts(commission, gst_mode)}
 
+    def _deferral_start(self, component_uid):
+        from coe_deferral import commission_start
+
+        row = self.db.execute("SELECT coe_oshc_id FROM revenue_enrolment_components WHERE uid=?",
+                              (component_uid,)).fetchone()
+        return commission_start(self.db, row[0]) if row else None
+
+    def deferral_tuition(self, terms, component_uid, start, period, *, year=None, grade=None):
+        from revenue.commission_tuition import confirmed_basis
+
+        return confirmed_basis(self.db, component_uid, year or int(start[:4]),
+                               {"first_year": "year_1"}.get(period, period), self.uid,
+                               terms["revision"], self.pilot.simulation, grade=grade)
+
+    def invoice_deferral_review_required(self, invoice):
+        if not self.invoice_issued(invoice["uid"]):
+            return False
+        for line in invoice["lines"]:
+            deferred_start = self._deferral_start(line.get("component_uid"))
+            if deferred_start and line.get("commission_start") != deferred_start:
+                return True
+        return False
+
     def draft_needs_repreview(self, invoice, terms):
         if not terms or self.invoice_issued(invoice["uid"]):
             return False
         if invoice["terms_revision"] != terms["revision"]:
             return True
-        annual = [line for line in invoice["lines"] if line.get("commission_year")]
+        annual = [line for line in invoice["lines"] if line.get("commission_year")
+                  or self._deferral_start(line["component_uid"])]
         if not annual:
             return False
         current = {row["uid"]: row["revision"] for row in self.candidates(terms, excluding_draft=invoice["uid"])
@@ -702,7 +726,7 @@ class InstitutionCommissionDraft:
             for old in invoice["lines"]:
                 choices = [row for row in available if row["component_uid"] == old["component_uid"]]
                 exact = next((row for row in choices if row["academic_period"] == old["academic_period"]), None)
-                if not exact and (old.get("commission_year") or len(choices) != 1):
+                if not exact and (len(choices) != 1 or (old.get("commission_year") and not self._deferral_start(old["component_uid"]))):
                     raise ValueError("学生学费或申领条件已变更，请先核对学生资料，再重新预览。")
                 lines.append(exact or choices[0])
             if len({line["uid"] for line in lines}) != len(lines):
@@ -878,10 +902,14 @@ class InstitutionCommissionDraft:
                 """SELECT uid,actual_commencement_date FROM revenue_commencement_facts
                     WHERE enrolment_component_id=? AND status='confirmed'""", (student["component_id"],),
             ).fetchone()
-            if not commencement or not terms["start"] <= commencement["actual_commencement_date"] <= min(today,terms["end"]):
-                yield {**base, "reason":"缺少已确认的实际开学日，或开学日不在合同有效期内。"}
+            deferred_start = self._deferral_start(component)
+            actual_start = commencement["actual_commencement_date"] if commencement else ""
+            commission_day = deferred_start or actual_start
+            if (not actual_start or actual_start > today or (deferred_start and actual_start < deferred_start)
+                    or not terms["start"] <= commission_day <= min(today, terms["end"])):
+                yield {**base, "reason":"缺少已确认的实际开学日，或当前计佣日期不在合同有效期内。"}
                 continue
-            if next_start and commencement["actual_commencement_date"] >= next_start:
+            if next_start and commission_day >= next_start:
                 yield {**base, "reason":"实际开学日适用该教育局的新版合同。"}
                 continue
             previous = self.db.execute(
@@ -935,6 +963,23 @@ class InstitutionCommissionDraft:
                     continue
                 tuition = rows[0]
                 base_cents = tuition["tuition_cents"] - tuition["reduction"]
+                if deferred_start:
+                    if nsw:
+                        # NSW uses its separately reviewed claims process and a
+                        # tuition source attached to the reissued CoE.
+                        from coe_deferral import tuition_source_is_current
+
+                        if not tuition_source_is_current(self.db, component, tuition["id"]):
+                            yield {**row, "reason": "请根据延期新版 CoE 重新核对学费。"}
+                            continue
+                    else:
+                        basis = self.deferral_tuition(terms, component, deferred_start, period_mode)
+                        if not basis:
+                            yield {**row, "reason": "请根据延期新版 CoE 重新核对计佣学费。"}
+                            continue
+                        base_cents = basis["cents"]
+                        row["tuition_review"] = basis
+                    row["commission_start"] = deferred_start
                 if base_cents <= 0:
                     yield {**row,"reason":"扣除已确认减免后，计佣学费为零。"}
                     continue
@@ -973,9 +1018,22 @@ class InstitutionCommissionDraft:
                     WHERE enrolment_component_id=? AND status='confirmed'""", (student["component_id"],),
             ).fetchone()
             fact = facts.get(component)
-            result = vic_rcti.estimate(terms, fact, commenced[0] if commenced else "", today, next_start=next_start)
+            actual_start = commenced[0] if commenced else ""
+            deferred_start = self._deferral_start(component)
+            eligible_on = (date.fromisoformat(actual_start) + timedelta(weeks=4)).isoformat() if actual_start else ""
+            if deferred_start and fact:
+                basis = self.deferral_tuition(terms, component, deferred_start, terms["period"])
+                if not basis:
+                    yield {**row, "reason": "请根据延期新版 CoE 重新核对学校实收学费。"}
+                    continue
+                if actual_start < deferred_start or eligible_on > today:
+                    yield {**row, "reason": "请核对延期后的实际就读及四周等待期。"}
+                    continue
+                fact = {**fact, "paid_tuition_cents": basis["cents"]}
+                row.update(commission_start=deferred_start, tuition_review=basis)
+            result = vic_rcti.estimate(terms, fact, deferred_start or actual_start, today, next_start=next_start)
             if "gross_cents" in result:
-                result["eligible_on"] = (date.fromisoformat(commenced[0]) + timedelta(weeks=4)).isoformat()
+                result["eligible_on"] = eligible_on
             yield {**row, **result, "evidence": fact["reference"] if fact else ""}
 
     def create_invoice_draft(self, selection, revision, terms, key, *, customer_note=""):

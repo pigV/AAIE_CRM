@@ -28320,6 +28320,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/students/(\d+)/offer/(\d+)/withdraw-document-acceptance$", self.offer_document_acceptance_withdraw),
                 (r"^/students/(\d+)/offer/(\d+)/withdraw-acceptance$", self.offer_acceptance_withdraw),
                 (r"^/students/(\d+)/offer/resume-selection$", self.offer_selection_resume),
+                (r"^/students/(\d+)/coe/(\d+)/deferral/(coe|caaw)$", self.coe_deferral_upload),
+                (r"^/students/(\d+)/commission-tuition$", self.student_commission_tuition),
                 (r"^/students/(\d+)/coe$", self.coe_create),
                 (r"^/students/(\d+)/coe/(\d+)/update$", self.coe_update),
                 (r"^/students/(\d+)/offer/final-school-submission$", self.confirm_final_school_submission),
@@ -63569,6 +63571,34 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         return (can_workflow_module_save(self.user, "Offer")
                 and can_perform_revenue_action(self.user, "cases/tuition"))
 
+    def student_commission_tuition(self, method, student_id):
+        from revenue.commission_tuition import can_confirm_tuition, save_review
+        from revenue.commission_tuition_views import render_review
+        from revenue.repository import IdempotencyConflict
+
+        pilot = school_commission_authority(self.user, "contract-intake")
+        if not pilot or not self._can_correct_student_tuition() or not allowed(self.user, "coe.manage"):
+            return self.error_page("无权限核对学生计佣学费。", HTTPStatus.FORBIDDEN)
+        path = f"/students/{student_id}/commission-tuition"
+        if method == "POST":
+            try:
+                with db.transaction() as connection:
+                    save_review(connection, student_id, pilot.simulation, int(self.user["id"]), self.form)
+            except (ValueError, PermissionError, IdempotencyConflict) as error:
+                return self.error_page(str(error), HTTPStatus.BAD_REQUEST)
+            return self.flash_redirect(path + "?" + urlencode({key:self.form.get(key,"") for key in
+                ("component","fee_year","grade","period","contract")}), "计佣学费核对已保存。")
+        if method != "GET":
+            return self.error_page("不支持此请求方式。", HTTPStatus.METHOD_NOT_ALLOWED)
+        connection = db.connect()
+        try:
+            body = render_review(connection, student_id, self.query, self.csrf, new_token(), pilot.simulation,
+                                 can_edit=can_confirm_tuition(connection,int(self.user["id"])))
+        finally:
+            db._release_connection(connection)
+        message, kind = self.message()
+        return self.send_html(page("学生计佣学费", body, self.user, self.csrf, "students", nas.status(), message, kind))
+
     def student_intake_tuition_panel(self, student_id):
         if not self._can_correct_student_tuition():
             return ""
@@ -64402,6 +64432,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         lifecycle_contexts = getattr(self, "_student_lifecycle_record_contexts", {})
         from business_changes.snapshots import read_scope
         from current_coe_evidence import read_course_evidence
+        from coe_deferral import available as deferral_available, replacements as deferral_replacements
         from cycle_closure import available as cycle_closure_available, reviewed_transfer_letters
 
         transfer_cycle_ids = tuple(dict.fromkeys(
@@ -64411,6 +64442,13 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         ))
         with read_scope(db) as connection:
             evidence = read_course_evidence(connection, student_id=student_id)
+            deferrals = deferral_replacements(connection, student_id)
+            from business_changes.runtime import enabled as review_enabled
+            can_defer = (deferral_available(connection) and review_enabled(connection)
+                         and can_review_module_action(self.user, "COE + OSHC", "upload") and allowed(self.user, "coe.manage"))
+            active_cycles = {row[0] for row in connection.execute(
+                "SELECT id FROM application_cycles WHERE student_id=? AND status='active'", (student_id,)
+            )} if can_defer else set()
             inactive_files = inactive_material_paths(connection, student_id)
             transfer_reviews = (
                 reviewed_transfer_letters(connection, transfer_cycle_ids)
@@ -64441,9 +64479,17 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             for record in selected:
                 form_id = f"coe-edit-{record['id']}-{re.sub(r'[^a-z0-9]+', '-', title.lower())}"
                 inactive = record["file_path"] in inactive_files
-                historical = inactive or record["id"] in evidence.historical
+                part = {"COE Section": "COE", "CAAW Section": "CAAW"}.get(title)
+                deferred = (record["id"], part) in deferrals
+                historical = inactive or deferred or (part == "COE" and record["id"] in evidence.historical)
+                defer_link = (
+                    f'<a class="secondary button-link" href="/students/{student_id}/coe/{int(record["id"])}/deferral/{part.lower()}">延期入学</a>'
+                    if (part and not historical and record["file_path"] and "application_cycle_id" in record.keys()
+                        and record["application_cycle_id"] in active_cycles) else ""
+                )
+                read_only = historical or any((record["id"], role) in deferrals for role in ("COE", "CAAW"))
                 controls = []
-                if not historical:
+                if not read_only:
                     controls = [
                         f'<input type="hidden" name="csrf" value="{esc(self.csrf)}">',
                         getattr(self,'business_change_record_hidden_fields',lambda *args:'')('COE + OSHC',student_id,int(record['id'])),
@@ -64454,7 +64500,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     controls.append(f'<div><small>CoE 签发日期</small><div>{esc(issue_date)}</div></div>')
                 for label, name, kind, fallback in fields:
                     value = record[name] or (record[fallback] if fallback and fallback in record.keys() else "")
-                    if historical:
+                    if read_only:
                         shown = display_date_value(value) if kind == "date" else value
                         controls.append(f'<div><small>{esc(label)}</small><div>{esc(shown or "")}</div></div>')
                     elif kind == "date":
@@ -64463,12 +64509,15 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     else:
                         controls.append(f'<label>{esc(label)}<input type="{esc(kind)}" name="{esc(name)}" value="{esc(value or "")}"></label>')
                 if historical:
-                    status = '<span class="status">不可用版本</span>' if inactive else '<span class="status">历史 CoE</span>'
+                    status = '<span class="status">不可用版本</span>' if inactive else (
+                        '<span class="status">延期前版本</span>' if deferred else '<span class="status">历史 CoE</span>'
+                    )
                     details = f'<div class="coe-fields">{"".join(controls)}</div>'
                 else:
-                    status = ('<span class="status ok">当前 CoE</span>' if record["id"] in evidence.current
+                    status = ('<span class="status ok">当前 CoE</span>' if part == "COE" and record["id"] in evidence.current
+                              else '<span class="status ok">当前 CAAW</span>' if part == "CAAW"
                               else '<span class="status ok">已上传</span>')
-                    details = f'<form id="{form_id}" class="coe-fields" data-ajax-student-tab-form data-refresh-tab="coe" data-refresh-panel="false" method="post" action="/students/{student_id}/coe/{record["id"]}/update">{"".join(controls)}<div class="coe-save-row"><button class="secondary">保存修改</button><small class="inline-save-status" data-save-status></small></div></form>'
+                    details = f'<div class="coe-fields">{"".join(controls)}</div>' if read_only else f'<form id="{form_id}" class="coe-fields" data-ajax-student-tab-form data-refresh-tab="coe" data-refresh-panel="false" method="post" action="/students/{student_id}/coe/{record["id"]}/update">{"".join(controls)}<div class="coe-save-row"><button class="secondary">保存修改</button><small class="inline-save-status" data-save-status></small></div></form>'
                 transfer_review = (
                     transfer_reviews.get(record["application_cycle_id"])
                     if record["document_kind"] == "ConfirmationOfTransfer"
@@ -64476,6 +64525,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 )
                 if transfer_review and transfer_review["reviewed_file_path"] == record["file_path"]:
                     details += self.transfer_confirmation_review_summary(transfer_review)
+                if part == "COE" and record["id"] in deferrals.values() and not historical:
+                    details += (f'<p>延期新版。<a href="/students/{student_id}/coe/{int(record["id"])}/course-tuition">'
+                                f'核对课程金额</a> · <a href="/students/{student_id}/commission-tuition">核对计佣学费</a></p>')
                 cards.append(
                     f"""<article class="coe-record-card">
                       {lifecycle_context_badge_html(lifecycle_contexts.get(int(record["id"])))}
@@ -64483,6 +64535,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         <div class="coe-record-main">
                           <div class="coe-record-head"><div>{status}<strong>{esc(record["document_kind"])}</strong></div><small>{esc(display_datetime(record["created_at"]) if "created_at" in record.keys() else "")}</small></div>
                           {details}
+                          {defer_link}
                           {(f'<a class="secondary button-link" href="/students/{student_id}/coe/{int(record["id"])}/course-tuition">核对 / 补充课程学费</a>' if not historical and record['document_kind'] in {'COE','COE_CAAW'} and self._can_correct_student_tuition() and allowed(self.user,'coe.manage') else '')}
                         </div>
                         <aside class="coe-record-file">{file_cell(record)}</aside>
@@ -68294,6 +68347,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         case = self.visa_material_case_or_404(student_id, case_id)
         if not case:
             return
+        from coe_deferral import visa_file_is_current
+
+        deferral_versions = self.visa_deferral_versions(student_id, case["id"])
         student_name = self.visa_case_zip_student_name(student_id)
         package_stamp = display_datetime(now_iso()).replace("-", "").replace(":", "").replace(" ", "_")[:13]
         visa_type_slug = re.sub(r"[^A-Za-z0-9]+", "_", str(case["visa_type"] or case["visa_subclass"] or "Visa")).strip("_") or "Visa"
@@ -68338,6 +68394,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     (student_id, folder_category),
                 )
                 for document in docs:
+                    if not visa_file_is_current(deferral_versions, document["file_path"]):
+                        continue
                     self.visa_case_zip_add_file(
                         archive,
                         state,
@@ -68364,7 +68422,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
 
             coe_rows = db.all("SELECT * FROM coe_oshc WHERE student_id=? ORDER BY created_at,id", (student_id,))
             for row in coe_rows:
-                if "file_path" in row.keys() and str(row["file_path"] or "").strip():
+                if row["file_path"] and visa_file_is_current(deferral_versions, row["file_path"]):
                     self.visa_case_zip_add_file(
                         archive,
                         state,
@@ -68389,6 +68447,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             )
             visa_material_count_before = len(state["included"])
             for document in linked_docs:
+                if not visa_file_is_current(deferral_versions, document["file_path"]):
+                    continue
                 self.visa_case_zip_add_file(
                     archive,
                     state,
@@ -70167,7 +70227,24 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             (student_id,),
         )
 
+    def visa_deferral_versions(self, student_id, visa_case_id):
+        from business_changes.snapshots import read_scope
+        from coe_deferral import visa_versions
+
+        with read_scope(db) as connection:
+            case = connection.execute(
+                "SELECT application_cycle_id FROM visa_cases WHERE id=? AND student_id=?",
+                (visa_case_id, student_id),
+            ).fetchone()
+            return visa_versions(connection, student_id, case[0] if case else None)
+
+    def visa_deferral_material_role(self, item):
+        name = self.visa_material_record_value(item, "material_name") or self.visa_material_record_value(item, "title")
+        return {"coe": "COE", "caawwelfareaccommodation": "CAAW"}.get(self.visa_material_normalized_text(name))
+
     def get_visa_required_files_for_material(self, student_id, visa_case_id, material_item):
+        from coe_deferral import visa_file_is_current
+
         student = self.student_detail_row(student_id)
         if not student:
             return []
@@ -70197,8 +70274,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 results.append(record)
                 seen_document_ids.add(document_id)
 
+        role = self.visa_deferral_material_role(material_item)
+        revisions = self.visa_deferral_versions(student_id, visa_case_id) if role else {}
         for document in self.visa_material_application_candidate_documents(student_id):
             document_id = int(document["id"])
+            if not visa_file_is_current(revisions, document["file_path"], role):
+                continue
             if document_id in seen_document_ids:
                 continue
             match_info = self.visa_material_document_match_info(document, material_item, student)
@@ -70223,12 +70304,17 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             seen_document_ids.add(document_id)
         return sorted(results, key=lambda row: (-int(row.get("confidence") or 0), str(row.get("uploaded_at") or "")), reverse=False)
 
-    def visa_material_find_application_document(self, student_id, item):
+    def visa_material_find_application_document(self, student_id, item, visa_case_id=None):
+        from coe_deferral import visa_file_is_current
+
         student = self.student_detail_row(student_id)
         if not student:
             return None
+        role = self.visa_deferral_material_role(item)
+        revisions = self.visa_deferral_versions(student_id, visa_case_id) if role and visa_case_id else {}
         for document in self.visa_material_application_candidate_documents(student_id):
-            if self.visa_material_document_matches_item(document, item, student):
+            if (visa_file_is_current(revisions, document["file_path"], role)
+                    and self.visa_material_document_matches_item(document, item, student)):
                 return document
         return None
 
@@ -70320,9 +70406,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         )
 
     def visa_material_auto_link_application_documents(self, student_id, case, rows):
+        from coe_deferral import visa_file_is_current
+
         student = self.student_detail_row(student_id)
         if not student:
             return
+        versions = self.visa_deferral_versions(student_id, case["id"])
         for item in rows:
             item_id = item.get("id") if isinstance(item, dict) else item["id"]
             if not item_id:
@@ -70332,12 +70421,13 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 row
                 for row in linked_rows
                 if self.visa_material_file_source_kind(row) == "visa"
-                or self.visa_material_document_matches_item(row, item, student)
+                or (visa_file_is_current(versions, row["file_path"], self.visa_deferral_material_role(item))
+                    and self.visa_material_document_matches_item(row, item, student))
             ]
             if valid_linked_rows:
                 self.visa_material_mark_item_uploaded_if_missing(case["id"], item_id)
                 continue
-            document = self.visa_material_find_application_document(student_id, item)
+            document = self.visa_material_find_application_document(student_id, item, case["id"])
             if not document:
                 continue
             before_count = db.one(
@@ -70509,15 +70599,28 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             f'<div class="visa-material-file-group"><h4>VISA 补充上传文件</h4>{render_file_rows(visa_upload_files)}</div>'
             if visa_upload_files else ""
         )
+        history_html = ""
+        role = self.visa_deferral_material_role(item)
+        if role:
+            versions = self.visa_deferral_versions(student_id, case_id)
+            history = {path for path, state in versions.items() if state["in_case"] and role in state["history"]}
+            if history:
+                links = [
+                    f'<li><a href="/documents/{int(document["id"])}/download">{esc(document["original_name"] or document["stored_name"])}</a></li>'
+                    for document in self.visa_material_application_candidate_documents(student_id)
+                    if document["file_path"] in history
+                ]
+                history_html = ('<details><summary>延期前版本</summary><ul>' + "".join(links) + "</ul></details>"
+                                '<p>如旧版已递交，请核对新版是否需要补交。</p>')
         if not files:
             files_html = '<p class="visa-material-file-empty">未找到对应文件。可先到 Application / Offer / COE+OSHC 等来源模块上传，或使用 Smart Batch Upload / 智能批量上传补充。</p>'
         else:
-            files_html = auto_html + visa_upload_html
+            files_html = auto_html + visa_upload_html + history_html
         return f"""
         <div class="visa-material-files">
           <div class="visa-material-files-head"><span>材料文件</span><strong>{len(files)} 个文件</strong></div>
           {receipt_scope_note}
-          <div class="visa-material-file-list">{files_html}</div>
+          <div class="visa-material-file-list">{files_html if files else files_html + history_html}</div>
         </div>"""
 
     def visa_material_row_excluded_from_material_tab(self, row, excluded_categories):
@@ -73635,6 +73738,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
     def upload_review(self, method, student_id, token):
         from business_changes.snapshots import read_scope
         folder, metadata = load_upload_review(token)
+        if (metadata.get("form") or {}).get("coe_deferral_source"):
+            if method != "GET":
+                return self.error_page("Method not allowed", 405)
+            return self.coe_deferral_review(method, student_id, token, folder, metadata)
         module = metadata["module"]
         config = MODULE_REVIEW_CONFIG[module]
         if method != "GET":
@@ -74443,6 +74550,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     f'/students/{student_id}?tab=coe', '本批材料已处理完成。'
                 )
             raise
+        if (metadata.get("form") or {}).get("coe_deferral_source"):
+            if method != "POST":
+                return self.error_page("Method not allowed", 405)
+            return self.coe_deferral_review(method, student_id, token, folder, metadata)
         module = metadata["module"]
         config = MODULE_REVIEW_CONFIG[module]
         review_target = f"/students/{student_id}/upload-review/{quote(token)}"
@@ -75624,6 +75735,207 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return self.flash_redirect(f"/students/{student_id}?tab=offer", str(exc), "error")
         return self.flash_redirect(f"/students/{student_id}?tab=offer", "已确认递交给最终学校")
 
+    def coe_deferral_upload(self, method, student_id, record_id, part):
+        from coe_deferral import require_source
+        from business_changes.snapshots import read_scope
+
+        if not can_review_module_action(self.user, "COE + OSHC", "upload") or not allowed(self.user, "coe.manage"):
+            return self.deny_module_access("coe_oshc")
+        kind = part.upper()
+        if method == "POST":
+            selected = self.form.get("deferral_kind", kind)
+            if selected not in {kind, "COE_CAAW"}:
+                return self.error_page("请选择对应的原件类型。", 400)
+            kind = selected
+        try:
+            with read_scope(db) as connection:
+                source = require_source(connection, student_id, int(record_id), kind)
+        except (ValueError, OSError) as error:
+            return self.error_page(str(error), 409)
+        if not self.business_changes_enabled():
+            return self.error_page("延期入学需要启用统一材料审核。", 409)
+        back = f"/students/{student_id}?tab=coe"
+        if method == "GET":
+            combined = ""
+            if source["document_kind"] == "COE_CAAW":
+                try:
+                    with read_scope(db) as connection:
+                        require_source(connection, student_id, int(record_id), "COE_CAAW")
+                except ValueError:
+                    pass
+                else:
+                    combined = (f'<label>替换范围<select name="deferral_kind"><option value="{kind}">'
+                                f'仅更新 {kind}</option><option value="COE_CAAW">同时更新 CoE 和 CAAW</option></select></label>')
+            message, message_kind = self.message()
+            body = f"""<section class="panel"><h2>延期入学 · {esc(kind)}</h2>
+                <p>{esc(source["coe_provider"] or source["school_name"] or "")} {esc(source["coe_course"] or "")}</p>
+                <a href="/coe-oshc/{int(record_id)}/download">下载原件</a>
+                <form method="post" class="stack-form" enctype="multipart/form-data">
+                    <input type="hidden" name="csrf" value="{esc(self.csrf)}">{combined}
+                    <label>新版文件<input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg" required></label>
+                    <button>上传并核对</button><a href="{back}">返回 CoE / CAAW</a>
+                </form></section>"""
+            return self.send_html(page("延期入学", body, self.user, self.csrf, "students", nas.status(), message, message_kind))
+        if method != "POST":
+            return self.error_page("Method not allowed", 405)
+        files = [file for file in self.files if file.field_name == "file" and file.filename]
+        if len(files) != 1:
+            return self.error_page("请选择一份新版文件。", 422)
+        upload = files[0]
+        prefix = {".pdf": b"%PDF-", ".png": b"\x89PNG\r\n\x1a\n", ".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff"}
+        signature = prefix.get(Path(upload.filename).suffix.lower())
+        if not signature or not upload.data.startswith(signature):
+            return self.error_page("请上传有效的 PDF、PNG 或 JPEG 文件。", 422)
+        try:
+            if hashlib.sha256(upload.data).digest() == hashlib.sha256(Path(source["file_path"]).read_bytes()).digest():
+                return self.error_page("新版文件和原件相同，请选择学校重新签发的文件。", 422)
+            token = create_upload_review(student_id, "COE + OSHC", files, self.user,
+                                         {"coe_deferral_source": int(record_id), "document_kind": kind})
+        except (ValueError, OSError) as error:
+            return self.error_page(str(error), 422)
+        return self.redirect(f"/students/{student_id}/upload-review/{quote(token)}")
+
+    def sync_coe_deferral_visa(self, connection, student_id, replacement_id, kind, document_id):
+        from coe_deferral import PARTS
+
+        cases = connection.execute(
+            """SELECT visa.* FROM visa_cases visa JOIN coe_oshc coe
+                 ON coe.student_id=visa.student_id AND coe.application_cycle_id=visa.application_cycle_id
+                WHERE coe.id=? AND visa.student_id=? AND visa.archived_at IS NULL""", (replacement_id, student_id),
+        ).fetchall()
+        for case in cases:
+            for item in self.visa_material_checklist_rows(case):
+                if item["id"] and self.visa_deferral_material_role(item) in PARTS[kind]:
+                    self.visa_material_insert_document_link(
+                        case, item, document_id, source="COE + OSHC", notes="延期入学新版", connection=connection,
+                    )
+                    self.visa_material_mark_item_uploaded_if_missing(case["id"], item["id"], connection=connection)
+
+    def coe_deferral_review(self, method, student_id, token, folder, metadata):
+        from business_changes.snapshots import read_scope
+        from coe_deferral import DATES, PARTS, replace, require_source, reviewed_fields
+        from dashboard_business_time import business_date_iso
+
+        target = f"/students/{student_id}/upload-review/{quote(token)}"
+        back = f"/students/{student_id}?tab=coe"
+        action = "confirm" if method == "POST" else "view"
+        if (str(metadata["student_id"]) != str(student_id) or metadata["module"] != "COE + OSHC"
+                or not can_review_module_action(self.user, "COE + OSHC", action)
+                or not allowed(self.user, "coe.manage")):
+            return self.deny_module_access("coe_oshc")
+        if not self.business_changes_enabled():
+            return self.error_page("延期入学需要启用统一材料审核。", 409)
+        context = metadata["form"]
+        pending = unresolved_upload_review_files(metadata)
+        if not pending:
+            return self.flash_redirect(back, "本次新版材料已处理。")
+        if len(pending) != 1:
+            return self.error_page("延期入学审核只能确认一份文件。", 409)
+        item = pending[0]
+        kind = context["document_kind"]
+        previous_id = context["coe_deferral_source"]
+        try:
+            with read_scope(db) as connection:
+                source = require_source(connection, student_id, previous_id, kind)
+            upload = upload_from_review(folder, item)
+        except (ValueError, OSError) as error:
+            return self.error_page(str(error), 409)
+        is_coe = "COE" in PARTS[kind]
+        if method == "POST":
+            if self.form.get("checked_source") != "1":
+                return self.flash_redirect(target, "请确认新版原件属于本学生及所选课程或福利安排。", "error")
+            fields = {}
+            try:
+                fields = reviewed_fields(source, kind, self.form)
+            except ValueError as error:
+                return self.flash_redirect(target, str(error), "error")
+
+            try:
+                def persist(connection, document_id, destination):
+                    if not allowed(self.user, "coe.manage"):
+                        raise PermissionError("你没有办理延期入学的权限。")
+                    replacement = replace(connection, student_id=student_id, previous_id=previous_id,
+                                          kind=kind, document_id=document_id, form=fields,
+                                          actor=int(self.user["id"]), stamp=now_iso())
+                    self.sync_coe_deferral_visa(connection, student_id, replacement, kind, document_id)
+                    db.audit(self.user, "coe_deferral_confirmed", "coe_oshc", replacement, str(destination),
+                             student_id=student_id, old_value=str(previous_id),
+                             new_value=json.dumps({"kind": kind, "fields": fields}, ensure_ascii=False),
+                             connection=connection)
+                    return replacement
+
+                self.business_change_confirm_upload_review(
+                    db.one("SELECT * FROM students WHERE student_id=?", (student_id,)),
+                    upload, item["item_id"], kind, "", "延期入学新版", context,
+                    module_key="COE + OSHC", business_after=persist,
+                    request_context={"source": context, "confirmed_fields": fields},
+                )
+            except PermissionError:
+                return self.deny_module_access("coe_oshc")
+            except (ValueError, OSError, RuntimeError, sqlite3.DatabaseError) as error:
+                return self.business_change_review_failure(student_id, "COE + OSHC", token, error)
+            delete_upload_review(token)
+            message = "新版已生效，延期前原件仍可查阅。"
+            if is_coe:
+                message += "请核对新 CoE 的课程学费及后续计佣金额。"
+            return self.flash_redirect(back, message)
+        proposal = extraction_review_data(upload, "COE + OSHC", kind)["fields"]
+        fields = [("coe_provider", "新版签发机构", "text")]
+        if is_coe:
+            fields.extend((("coe_course", "新版课程", "text"), ("coe_issued_date", "新版签发日期", "date")))
+        for part in PARTS[kind]:
+            start, end = DATES[part]
+            fields.extend(((start, f"{part} 开始日期", "date"), (end, f"{part} 结束日期", "date")))
+        controls = []
+        for key, label, field_type in fields:
+            raw = proposal.get(key) or (source[key] if field_type == "text" else "")
+            value = raw.get("value", "") if isinstance(raw, dict) else raw
+            if field_type == "date":
+                value = business_date_iso(value) or ""
+            previous = display_date_value(source[key]) if field_type == "date" else source[key]
+            required = "" if key == "coe_issued_date" else " required"
+            controls.append(f'<label>{esc(label)}<input name="{key}" type="{field_type}" value="{esc(value or "")}"{required}>'
+                            f'<small>原件：{esc(previous or "未登记")}</small></label>')
+        index = int(item["index"])
+        preview = f"{target}/{index}/preview"
+        preview_panel = student_file_preview_panel(
+            preview_src=f"{preview}?size=large", thumb_src=preview,
+            download_url=f"{preview}/download", title=upload.filename,
+        )
+        tuition = ""
+        if is_coe:
+            tuition = "<p>确认新版后，到课程学费和计佣学费页面重新核对金额。</p>"
+            if self._can_correct_student_tuition():
+                previous_amounts = db.all(
+                    """SELECT t.academic_period,t.tuition_cents,t.currency_code
+                         FROM revenue_tuition_facts t
+                         JOIN revenue_enrolment_components component ON component.id=t.enrolment_component_id
+                         JOIN revenue_commercial_cases commercial ON commercial.id=component.commercial_case_id
+                        WHERE component.coe_oshc_id=? AND commercial.student_id=?
+                          AND commercial.application_cycle_id=? AND t.status='active'
+                          AND t.fee_component IN ('tuition','tuition_local','tuition_international','language_tuition')
+                        ORDER BY component.id,t.id""",
+                    (previous_id, student_id, source["application_cycle_id"]),
+                )
+                if previous_amounts:
+                    amounts = "".join(f'<li>{esc(row["academic_period"])}：{esc(row["currency_code"])} '
+                                      f'{row["tuition_cents"] / 100:,.2f}</li>' for row in previous_amounts)
+                    tuition += f"<p>原 CoE 已确认学费</p><ul>{amounts}</ul>"
+        message, message_kind = self.message()
+        body = f"""<section class="panel"><h2>核对延期入学新版 · {esc(kind)}</h2>
+            <p><a href="/coe-oshc/{int(previous_id)}/download">下载延期前原件</a></p>
+            {preview_panel}
+            <form class="stack-form" method="post" action="{target}/confirm">
+                <input type="hidden" name="csrf" value="{esc(self.csrf)}">{"".join(controls)}
+                {tuition}
+                <label><input type="checkbox" name="checked_source" value="1" required>已核对学生、课程或福利安排</label>
+                <button>确认新版并同步签证</button>
+            </form>
+            <form method="post" action="{target}/cancel"><input type="hidden" name="csrf" value="{esc(self.csrf)}">
+                <button class="secondary">取消本次上传</button>
+            </form></section>"""
+        return self.send_html(page("核对延期入学新版", body, self.user, self.csrf, "students", nas.status(), message, message_kind))
+
     def coe_create(self, method, student_id):
         if method != "POST":
             return
@@ -75771,7 +76083,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         oshc_expiry = fv("oshc_expiry_date", "oshc_expiry_date") or fv("oshc_end_date", "oshc_end_date")
         def persist_record(connection):
             from current_coe_evidence import COE_KINDS, preserve_course_replacements, read_course_evidence
+            from coe_deferral import replacements as deferral_replacements
 
+            history = deferral_replacements(connection, student_id)
+            if (int(record_id), "CAAW") in history or (int(record_id), "COE") in history:
+                raise ValueError("原文件已有延期新版，历史材料仅供查阅。")
             course_document = record["document_kind"] in COE_KINDS
             before = preserve_course_replacements(connection, student_id, record_id) if course_document else None
             if before is not None and int(record_id) in before.historical:

@@ -127,6 +127,9 @@ def _active_documents(conn, case_id):
                 ) latest ON latest.id=audit.id
             """, (case_id,))}
 
+    from coe_deferral import visa_file_is_current, visa_versions
+
+    revisions = visa_versions(conn, case.get("student_id"), case.get("application_cycle_id"))
     result = []
     for doc in candidates:
         sid = doc.get('student_document_id')
@@ -134,6 +137,8 @@ def _active_documents(conn, case_id):
         if sid and (not source or source['student_id'] != case.get('student_id')
                     or not source.get('is_active') or source.get('voided_at')
                     or str(source.get('document_status') or 'active').lower() in INACTIVE):
+            continue
+        if source and not visa_file_is_current(revisions, source.get("file_path")):
             continue
         category = LEGACY.get(source.get('document_type'), 'other') if source else 'other'
         linked = links.get(sid, [])

@@ -197,7 +197,11 @@ def save_review(workflow, form, terms, key):
     first = _commencement(workflow, component)
     if day > today or len(matches) != 1 or not first:
         raise ValueError("请先核对该年度正式在读记录与实际开学日。")
-    began = date.fromisoformat(first["actual_commencement_date"])
+    actual_start = date.fromisoformat(first["actual_commencement_date"])
+    deferred_start = workflow._deferral_start(component["component_uid"]) if hasattr(workflow, "_deferral_start") else None
+    began = date.fromisoformat(deferred_start) if deferred_start else actual_start
+    if deferred_start and (day < began or actual_start < began):
+        raise ValueError("请按延期新版 CoE 重新核对入学及实际到校记录。")
     split = split_instalments(workflow, terms)
     instalment_no = None
     year = day.year
@@ -244,6 +248,8 @@ def save_review(workflow, form, terms, key):
              "contract_reviewed":form.get("contract_reviewed") == "1"}
     if terms.get("registration_required"):
         value["registration_reference"] = registration_reference.strip()
+    if deferred_start:
+        value["commission_start"] = deferred_start
 
     if split:
         value.update(instalment_no=instalment_no, claimable_on=claimable_on.isoformat())
@@ -284,7 +290,8 @@ def candidates_for_component(workflow, terms, student, base, drafts, *, excludin
              if bool(fact.get("instalment_no")) == split]
     today = today_local()
     first = _commencement(workflow, student)
-    if not split and not any(fact["year"] == today.year for fact in saved):
+    deferred_start = workflow._deferral_start(student["component_uid"]) if hasattr(workflow, "_deferral_start") else None
+    if not deferred_start and not split and not any(fact["year"] == today.year for fact in saved):
         inferred = automatic_review(workflow, terms, student, rows, today, first)
         if inferred:
             saved.append(inferred)
@@ -305,8 +312,11 @@ def candidates_for_component(workflow, terms, student, base, drafts, *, excludin
         prior_portion = 0
         if not first or len(matching) != 1 or matching[0][3] != fact["enrolment_id"] or first["uid"] != fact["commencement_uid"]:
             reason = "在读或实际开学记录有变化，请重新核对。"
+        elif deferred_start and (fact.get("commission_start") != deferred_start
+                                 or first["actual_commencement_date"] < deferred_start):
+            reason = "请按延期新版 CoE 重新核对入学及申领条件。"
         else:
-            began = date.fromisoformat(first["actual_commencement_date"])
+            began = date.fromisoformat(deferred_start or first["actual_commencement_date"])
             day = date.fromisoformat(fact["day"])
             covered = (_split_term_covers(terms, began, day) and _within_first_twelve_months(began, claimable_on)
                        if split else term_covers(terms, began, day, fact["year"]))
@@ -346,7 +356,16 @@ def candidates_for_component(workflow, terms, student, base, drafts, *, excludin
         if reason:
             output.append({**row,"reason":reason})
             continue
-        fee = resolve_annual_tuition(workflow.db, school, fact["year"], fact["grade"])
+        if deferred_start:
+            basis = workflow.deferral_tuition(terms, student["component_uid"], deferred_start, terms["period"],
+                                             year=fact["year"], grade=fact["grade"])
+            if not basis:
+                output.append({**row, "reason": "请根据延期新版 CoE 重新核对该年度计佣学费。"})
+                continue
+            fee = {**basis, "status": "resolved"}
+            row.update(commission_start=deferred_start, tuition_review=basis)
+        else:
+            fee = resolve_annual_tuition(workflow.db, school, fact["year"], fact["grade"])
         if fee["status"] != "resolved":
             output.append({**row, "reason":"该年度年级学费待核对或补充。"})
             continue
