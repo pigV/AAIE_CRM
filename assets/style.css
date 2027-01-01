@@ -12291,6 +12291,17 @@ body.backup-running .backup-control-card.is-backup-running .backup-control-panel
   height: 18px;
   color: var(--muted);
 }
+.material-upload-row--with-controls {
+  grid-template-columns: 18px minmax(0, 1fr) minmax(10rem, 15rem) 108px;
+  align-items: end;
+}
+.material-upload-row--with-controls > .icon { align-self: center; }
+.offer-channel-select { min-width: 0; }
+.offer-channel-select > select { width: 100%; min-width: 0; }
+.upload-review-file-meta > .offer-channel-select {
+  grid-column: 1 / -1;
+  align-self: start;
+}
 .material-upload-row.is-dragover {
   border-color: var(--upload-accent, var(--primary));
   box-shadow: 0 0 0 2px var(--ring);
@@ -12342,6 +12353,14 @@ body.backup-running .backup-control-card.is-backup-running .backup-control-panel
 .contract-history-table td:has(.material-upload-row) { min-width: 260px; }
 .material-cycle-group { display: grid; min-width: 0; gap: 14px; margin-top: 14px; }
 .material-cycle-group > h3, .material-cycle-group > h4 { margin: 0; }
+
+@media (max-width: 640px) {
+  .material-upload-row--with-controls {
+    grid-template-columns: 18px minmax(0, 1fr) 108px;
+  }
+  .material-upload-row--with-controls > input[type="file"] { grid-column: 2 / -1; }
+  .material-upload-row--with-controls > .offer-channel-select { grid-column: 2; }
+}
 
 @media (max-width: 520px) {
   .material-upload-row { gap: 6px; padding: 8px; }

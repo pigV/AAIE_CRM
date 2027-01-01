@@ -600,7 +600,7 @@ class RevenueReadModels:
             "contracts": (
                 ("学校 / 机构合同", "SELECT COUNT(*) FROM revenue_contract_groups g JOIN revenue_entities e ON e.id=g.revenue_entity_id WHERE e.entity_type IN ('school','higher_education_provider') AND NOT EXISTS (SELECT 1 FROM revenue_contract_versions v JOIN revenue_documents d ON d.id=v.document_id WHERE v.contract_group_id=g.id AND d.document_kind='school_commission_signed_contract')", None),
                 ("一级代理合同", "SELECT COUNT(*) FROM revenue_contract_groups g JOIN revenue_entities e ON e.id=g.revenue_entity_id WHERE e.entity_type='master_agent'", None),
-                ("当前有效", "SELECT COUNT(*) FROM revenue_contract_versions v JOIN revenue_documents d ON d.id=v.document_id WHERE v.status='active' AND d.document_kind!='school_commission_signed_contract'", "/revenue/contracts?filter=active"),
+                ("当前有效", "SELECT COUNT(*) FROM revenue_contract_versions v JOIN revenue_documents d ON d.id=v.document_id WHERE v.status='active' AND d.document_kind NOT IN ('school_commission_signed_contract','master_agent_contract_private')", "/revenue/contracts?filter=active"),
                 ("智能提取待审核", "SELECT COUNT(*) FROM revenue_contract_parse_runs WHERE status IN ('pending','suggested')", "/revenue/contracts?filter=under_review"),
             ),
             "reconciliation": (
@@ -750,7 +750,7 @@ class RevenueReadModels:
                      JOIN revenue_entities e ON e.id=g.revenue_entity_id
                     JOIN revenue_documents d ON d.id=v.document_id
                     WHERE v.status IN ('draft','under_review')
-                      AND d.document_kind NOT IN ('school_commission_contract','school_commission_signed_contract')
+                      AND d.document_kind NOT IN ('school_commission_contract','school_commission_signed_contract','master_agent_contract_private')
                  ORDER BY v.created_at DESC,v.id DESC"""
             )]
             activatable_contracts = [dict(row) for row in self.connection.execute(
@@ -760,7 +760,7 @@ class RevenueReadModels:
                      JOIN revenue_entities e ON e.id=g.revenue_entity_id
                     JOIN revenue_documents d ON d.id=v.document_id
                     WHERE v.status='under_review'
-                      AND d.document_kind NOT IN ('school_commission_contract','school_commission_signed_contract')
+                      AND d.document_kind NOT IN ('school_commission_contract','school_commission_signed_contract','master_agent_contract_private')
                       AND EXISTS(
                           SELECT 1 FROM revenue_contract_extractions x
                           JOIN revenue_contract_parse_runs p ON p.id=x.parse_run_id
@@ -1580,7 +1580,7 @@ class RevenueReadModels:
                  JOIN revenue_contract_groups g ON g.id=v.contract_group_id
                  JOIN revenue_entities e ON e.id=g.revenue_entity_id
                  LEFT JOIN revenue_documents d ON d.id=v.document_id
-                WHERE COALESCE(d.document_kind,'')!='school_commission_signed_contract'
+                WHERE COALESCE(d.document_kind,'') NOT IN ('school_commission_signed_contract','master_agent_contract_private')
              ORDER BY v.created_at DESC,v.id DESC LIMIT 100"""
         ).fetchall()
         contract_labels = {

@@ -2263,16 +2263,17 @@ def render_revenue_workspace(
         else f'<div class="revenue-table-scroll"><table><thead><tr><th>学生</th><th>学生编号</th><th>客户分类</th><th>业务类型</th><th>院校</th><th>入学期</th>{financial_headers}<th>最后更新</th></tr></thead><tbody>{desktop_rows}</tbody></table></div>'
     )
     access_badge = "仅限管理员" if data.get("can_administer", True) else "已授权用户"
-    school_contract_href = data.get("school_contract_href")
-    school_contract_button = (
-        f'<a class="revenue-secondary-link" href="{escape(school_contract_href, quote=True)}">学校佣金合同</a>'
-        if school_contract_href and not mobile else ""
+    heading_links = []
+    if not mobile:
+        heading_links.extend(data.get("school_contract_links") or ())
+        if not heading_links and (school_contract_href := data.get("school_contract_href")):
+            heading_links.append(("学校佣金合同", school_contract_href))
+    if kokos_href := data.get("kokos_href"):
+        heading_links.insert(1, ("Master Agent 工作台", kokos_href))
+    heading_buttons = "".join(
+        f'<a class="revenue-secondary-link" href="{escape(href, quote=True)}">{escape(label)}</a>'
+        for label, href in heading_links
     )
-    if data.get("school_contract_links") and not mobile:
-        school_contract_button = "".join(
-            f'<a class="revenue-secondary-link" href="{escape(href, quote=True)}">{escape(label)}</a>'
-            for label, href in data["school_contract_links"]
-        )
     template_href = data.get("commission_invoice_template_href")
     template_button = (
         f'<a class="revenue-secondary-link" href="{escape(template_href, quote=True)}">佣金发票模板</a>'
@@ -2298,7 +2299,7 @@ def render_revenue_workspace(
         <p>统一查看收费与佣金档案、客户收费、直接佣金、一级代理、合同与对账。</p></div>
         <div class="revenue-dashboard-actions">
           <a class="revenue-primary-link" href="{escape(cases_href, quote=True)}">查看收费与佣金档案</a>
-          {invoice_button}{school_contract_button}{template_button}
+          {invoice_button}{heading_buttons}{template_button}
         </div>
       </header>
       <section class="revenue-metrics" aria-label="收入与佣金摘要">{metrics}</section>

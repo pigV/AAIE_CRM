@@ -1,4 +1,4 @@
-.revenue-workspace {
+:is(.revenue-workspace, .master-agent-overview) {
   --revenue-bg: #f3f5fa;
   --revenue-card: #fff;
   --revenue-text: #202a3c;
@@ -9,6 +9,9 @@
   --revenue-success: #20a66a;
   --revenue-warning: #e7a52b;
   --revenue-danger: #d85a62;
+}
+
+.revenue-workspace {
   color: var(--revenue-text);
   display: grid;
   gap: 20px;
@@ -1615,4 +1618,239 @@ a.revenue-student-card:hover { border-color: #cbd6ff; }
 .revenue-cash-filters { grid-template-columns: repeat(2, minmax(0, 12rem)) auto; justify-content: start; }
 @media (max-width: 620px) {
   .revenue-cash-filters { grid-template-columns: 1fr; justify-content: stretch; }
+}
+
+/* Master Agent detail and contract upload. */
+.main:has(> .master-agent-overview) > .topbar .topbar-title h1 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.master-agent-overview.revenue-panel {
+  max-width: 1120px;
+  margin-inline: auto;
+  padding: clamp(0px, 2vw, 28px) 0 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.master-agent-heading h2 {
+  margin: 20px 0 0;
+  color: var(--revenue-text);
+  font-size: clamp(21px, 2vw, 30px);
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.master-agent-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 20px 0;
+}
+
+.master-agent-metrics > div {
+  min-width: 0;
+  padding: 17px 18px;
+  border: 1px solid var(--revenue-line);
+  border-radius: 14px;
+  background: var(--revenue-card);
+}
+
+.master-agent-metrics dt {
+  color: #536078;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.master-agent-metrics dd {
+  margin: 7px 0 0;
+  color: var(--revenue-text);
+  font-size: 18px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.master-agent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.master-agent-actions > details[open] {
+  min-width: 0;
+  flex: 1 0 100%;
+}
+
+.master-agent-disclosure > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.master-agent-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.master-agent-return,
+.master-agent-primary > summary,
+.master-agent-toggle,
+.master-agent-form-actions > button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--revenue-line);
+  border-radius: 8px;
+  background: var(--revenue-card);
+  color: var(--revenue-text);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.3;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+#master-agent-students > summary {
+  border-color: var(--revenue-primary);
+  color: var(--revenue-primary);
+}
+
+#master-agent-management:not([open]) > summary,
+.master-agent-form-actions > button {
+  border-color: var(--revenue-primary);
+  background: var(--revenue-primary);
+  color: #fff;
+}
+
+.master-agent-secondary {
+  display: grid;
+  gap: 18px;
+  margin-top: 18px;
+}
+
+.master-agent-secondary > details,
+#master-agent-management[open],
+#master-agent-students[open] .master-agent-disclosure-body {
+  min-width: 0;
+  border: 1px solid var(--revenue-line);
+  border-radius: 14px;
+  background: var(--revenue-card);
+}
+
+.master-agent-secondary > details > summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+  padding: 15px 16px;
+  color: var(--revenue-text);
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.master-agent-toggle::after { content: "展开"; }
+.master-agent-secondary > details[open] > summary .master-agent-toggle::after { content: "收起"; }
+
+.master-agent-disclosure-body { padding: 16px; }
+.master-agent-secondary .master-agent-disclosure-body { padding-top: 0; }
+#master-agent-students[open] .master-agent-disclosure-body { margin-top: 12px; }
+
+.master-agent-disclosure-body > form,
+.master-agent-disclosure-body details > form {
+  max-width: 640px;
+}
+
+#master-agent-management[open] > summary {
+  display: flex;
+  padding: 18px 20px 0;
+  border: 0;
+  background: transparent;
+  font-size: 19px;
+}
+
+.master-agent-overview:has(#master-agent-management[open]) :is(#master-agent-students, .master-agent-secondary) {
+  display: none;
+}
+
+.master-agent-upload {
+  padding: 12px 20px 20px;
+}
+
+.master-agent-upload > form {
+  max-width: none;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.master-agent-upload-file { max-width: 32rem; }
+
+.master-agent-upload-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.master-agent-upload-basis {
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.8fr) minmax(0, 1fr);
+}
+
+.master-agent-upload input[type="file"] {
+  font-weight: 500;
+}
+
+.master-agent-upload input[type="file"]::file-selector-button {
+  margin-inline-end: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--revenue-line);
+  border-radius: 5px;
+  background: var(--revenue-card);
+  color: var(--revenue-text);
+  cursor: pointer;
+  font: inherit;
+}
+
+.master-agent-optional > summary {
+  width: fit-content;
+  color: #536078;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.master-agent-optional[open] > .master-agent-upload-row {
+  margin-top: 10px;
+}
+
+.master-agent-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.revenue-report-agent {
+  display: inline-block;
+  padding: 3px 8px;
+  border: 1px solid #d9b9f5;
+  border-radius: 6px;
+  background: #f2e8ff;
+  color: #5b218a;
+  font-weight: 600;
+}
+
+.revenue-report-fixed {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 850px) {
+  .master-agent-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 640px) {
+  .master-agent-metrics > div { padding: 12px; }
+  .master-agent-upload-row { grid-template-columns: minmax(0, 1fr); }
 }

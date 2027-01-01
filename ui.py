@@ -77,10 +77,11 @@ def icon(name):
     return f'<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">{ICONS.get(name, "")}</svg>'
 
 
-def material_upload_row(file_input, button_label, *, button_attributes=""):
+def material_upload_row(file_input, button_label, *, button_attributes="", extra_controls=""):
     """Render a shared upload row using the caller's existing file control and form."""
     return (
-        f'<div class="material-upload-row">{icon("files")}{file_input}'
+        f'<div class="material-upload-row{" material-upload-row--with-controls" if extra_controls else ""}">'
+        f'{icon("files")}{file_input}{extra_controls}'
         f'<button class="primary" type="submit"{button_attributes}>'
         f'{esc(button_label)}</button></div>'
     )

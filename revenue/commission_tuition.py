@@ -8,8 +8,10 @@ from revenue.k12_tuition import resolve_annual_tuition
 from revenue.money import aud_cents
 from revenue.operational_visibility import RevenueOperationalVisibility
 from revenue.repository import RevenueRepository, canonical_json, new_uid
+from revenue.school_commencement import can_confirm_coe
 
 ACTION = "school_commission_tuition_basis_reviewed"
+PENDING = "请先在学生计佣学费页核对金额及适用合同。"
 PERIODS = {"year_1": "首年", "first_half_year": "首半年", "each_year": "当年", "whole_course": "全课程"}
 GRADE_OPTIONS = ("Prep / Foundation", *(f"Year {n}" for n in range(1, 13)))
 BASES = {"catalog": "官网或已核对的手录费表", "offer": "Offer 所列学费", "coe": "CoE 所列学费",
@@ -282,15 +284,8 @@ def _select_amount(basis, sources, payable, paid, form):
     raise ValueError("所选依据缺少已核实金额、原件或学校付款凭证。")
 
 
-def can_confirm_tuition(connection, actor_id):
-    return connection.execute(
-        "SELECT 1 FROM users WHERE id=? AND lower(username)='sonnyz' AND is_active=1 AND deleted_at IS NULL",
-        (actor_id,),
-    ).fetchone() is not None
-
-
 def save_review(db, student_id, simulation, actor, form):
-    if not can_confirm_tuition(db, actor):
+    if not can_confirm_coe(db, actor):
         raise PermissionError("仅佣金核对负责人可以确认计佣学费。")
     if not isinstance(simulation, bool):
         raise ValueError("当前计佣环境无效。")

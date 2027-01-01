@@ -1210,6 +1210,16 @@ class BusinessChangeSyncMixin:
                             confirmed_upload=coordinator.ConfirmedUpload(module_key,document_id,business_record_id),
                             actor_user_id=int(self.user['id']),actor_permissions=g['get_permissions'](self.user),
                             flags=self.transfer_case_flags(),caller_transaction=view)
+                        if module_key == "Offer" and business_record_id:
+                            fields = (request_context or {}).get("confirmed_fields", {})
+                            suffixes = [name.removeprefix("submission_agent") for name in fields
+                                        if name.startswith("submission_agent_")]
+                            if len(suffixes) > 1:
+                                raise ValueError("当前上传文件有多组 Offer 递交渠道。")
+                            if suffixes:
+                                from revenue.offer_agent_routing import save as save_offer_submission
+                                save_offer_submission(view,business_record_id,student_id,fields,
+                                                      int(self.user["id"]),g["now_iso"](),suffix=suffixes[0])
                 finally:
                     self.user=previous_actor
                 return business_record_id

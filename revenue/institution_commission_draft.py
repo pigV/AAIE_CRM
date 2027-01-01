@@ -560,11 +560,12 @@ class InstitutionCommissionDraft:
             ])
         rows = self.db.execute(
             """SELECT a.id AS application_id,a.course_name,a.course_type,a.submission_channel,
-                      x.student_id,c.id AS case_id,c.uid AS case_uid,
+                      p.provider_name,x.id AS application_cycle_id,x.student_id,c.id AS case_id,c.uid AS case_uid,
                       ec.id AS component_id,ec.uid AS component_uid,ec.status AS component_status,
                       EXISTS(SELECT 1 FROM higher_education_offers o
                                WHERE o.application_id=a.id AND o.status='Accepted') AS accepted
                  FROM higher_education_applications a
+                 JOIN higher_education_providers p ON p.id=a.provider_id
                  JOIN application_cycles x ON x.id=a.application_cycle_id
                  JOIN students s ON s.student_id=x.student_id
                  LEFT JOIN revenue_commercial_cases c ON c.application_cycle_id=x.id AND c.student_id=x.student_id
@@ -575,15 +576,38 @@ class InstitutionCommissionDraft:
             + model.visibility.student_predicate("s") + " ORDER BY x.student_id,a.id",
             (target_id,),
         )
-        return [{**dict(row), "student_name": model._student_display_name(row["student_id"])} for row in rows]
+        from revenue.offer_agent_routing import agency_routes
+
+        results = []
+        for row in rows:
+            item = {**dict(row), "student_name": model._student_display_name(row["student_id"])}
+            manual = agency_routes(self.db,item["student_id"],item["application_cycle_id"])
+            if any(route["institution"].casefold()==item["provider_name"].casefold()
+                   and route["course"].casefold()==item["course_name"].casefold() for route in manual):
+                item["submission_channel"] = "Master Agent"
+            results.append(item)
+        return results
 
     def _school_commission_candidates(self, rows):
+        from revenue.offer_agent_routing import agency_routes
         from revenue.school_commission_ownership import school_commission_claim_block
 
         for row in rows:
             reason = school_commission_claim_block(self.db, row["application_cycle_id"], row["student_id"])
             if reason:
                 row["assignment_reason"] = reason
+                continue
+            routes = agency_routes(self.db,row["student_id"],row["application_cycle_id"])
+            if routes:
+                evidence = self.db.execute(
+                    """SELECT e.legacy_offer_id FROM revenue_enrolment_components c
+                         JOIN cycle_final_acceptances a ON a.id=c.final_acceptance_id
+                         JOIN offer_received_events e ON e.id=a.offer_received_event_id
+                        WHERE c.id=? AND a.student_id=? AND a.application_cycle_id=?""",
+                    (row["component_id"],row["student_id"],row["application_cycle_id"]),
+                ).fetchone()
+                if evidence and evidence[0] in {item["offer_id"] for item in routes}:
+                    row["assignment_reason"] = "已确认此 Offer 由 Master Agent 递交，请从代理佣金核对。"
         return rows
 
     def _drafts_for_target(self, *, all_targets=False):

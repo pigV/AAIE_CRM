@@ -168,7 +168,7 @@ def discard_unregistered_upload(staged: StagedRevenueUpload) -> None:
     del staged
 
 
-def parse_statement_csv(payload: bytes, *, max_rows: int = 5000) -> list[dict]:
+def parse_statement_csv(payload: bytes, *, max_rows: int = 5000, include_provider: bool = False) -> list[dict]:
     try:
         text = payload.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
@@ -190,6 +190,8 @@ def parse_statement_csv(payload: bytes, *, max_rows: int = 5000) -> list[dict]:
             "program_text": str(raw.get("program_text") or "").strip() or None,
             "gross_commission_cents": int(cents_text),
         })
+        if include_provider:
+            rows[-1]["provider_text"] = str(raw.get("provider_text") or "").strip() or None
     if not rows:
         raise ValueError("Statement CSV 没有数据行。")
     return rows

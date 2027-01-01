@@ -1390,6 +1390,13 @@ class RevenueService:
             contract = self.repository.require_by_uid(
                 "revenue_contract_versions", contract_version_uid
             )
+            from revenue.master_agent_contracts import DOCUMENT as MASTER_AGENT_PRIVATE
+
+            if self.connection.execute(
+                "SELECT 1 FROM revenue_documents WHERE id=? AND document_kind=?",
+                (contract["document_id"], MASTER_AGENT_PRIVATE),
+            ).fetchone():
+                raise ValueError("请到 Master Agent 管理核对该合同。")
             if contract["status"] not in ("draft", "under_review"):
                 raise ValueError("contract parsing requires draft or under review status")
             if contract["status"] == "draft":
@@ -1524,6 +1531,10 @@ class RevenueService:
             document = self.connection.execute(
                 "SELECT document_kind FROM revenue_documents WHERE id=?", (contract["document_id"],)
             ).fetchone()
+            from revenue.master_agent_contracts import DOCUMENT as MASTER_AGENT_PRIVATE
+
+            if document and document["document_kind"] == MASTER_AGENT_PRIVATE:
+                raise ValueError("请在 Master Agent 管理中核对签署版并激活合同。")
             if bool(document and document["document_kind"]==FORMAL_CONTRACT) != school_commission_formal:
                 raise ValueError("signed school commission contract requires pilot workflow")
             if contract["status"] != "under_review":

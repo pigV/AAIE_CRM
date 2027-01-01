@@ -27932,16 +27932,20 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/revenue/contracts/upload-school$", self.revenue_school_contract_upload),
                 (r"^/revenue/institution-commission-drafts/([^/]+)$", self.revenue_institution_commission_draft),
                 (r"^/revenue/vic-rcti/([a-z0-9-]+)(?:/([a-z0-9-]+))?$", self.revenue_vic_rcti),
+                (r"^/revenue/school-commission-settlement$", self.revenue_school_commission_settlement),
+                (r"^/revenue/school-commission-batch$", self.revenue_school_commission_batch),
+                (r"^/revenue/school-commission-corrections$", self.revenue_school_invoice_corrections),
                 (r"^/revenue/documents/([^/]+)/(view|download|preview)$", self.revenue_document),
                 (r"^/revenue/school-commission-candidates(?:/(review|confirm))?$",
                  self.revenue_school_claim_candidates),
-                (r"^/revenue/school-commission-invoices(?:/(account|services|preview|edit|pdf|issue|delivery|payment|reconcile|reminder|reminder-send|reminder-retry|reminder-sent|mail-settings|mail-retry|mail-history))?$",
+                (r"^/revenue/school-commission-invoices(?:/(account|services|preview|edit|pdf|issue|delivery|payment|reconcile|reminder|reminder-send|reminder-retry|reminder-sent|mail-settings|mail-retry|mail-history|mail-preview|mail-send|review))?$",
                  self.revenue_school_commission_invoices),
                 (r"^/revenue/commission-invoice-templates(?:/(save|rename|publish|rollback|profile|preview))?$", self.revenue_commission_invoice_templates),
                 (r"^/revenue/cases/([^/]+)/toorak-settlement/(delivery|payment|reconcile)$", self.revenue_case_toorak_settlement),
                 (r"^/revenue/cases/([^/]+)/toorak-claim/(evidence|preview|issue|invoice)$", self.revenue_case_toorak_claim),
                 (r"^/revenue/cases/([^/]+)/toorak-forecast/(preview|save)$", self.revenue_case_toorak_forecast),
                 (r"^/(?:mobile/)?revenue/historical-receipts$", self.revenue_historical_receipts),
+                (r"^/revenue/school-commission-history$", self.revenue_school_commission_history),
                 (r"^/revenue/visa-fees$", self.revenue_independent_visa_fees),
                 (r"^/revenue/(visa-fees/payment)$", self.revenue_action),
                 (r"^/revenue/cases/([^/]+)/billing/(payment|receipt|refund|correct-service-fee)$", self.revenue_case_billing_action),
@@ -28306,6 +28310,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/students/(\d+)/prior/(offer|coe|visa)/(upload|review|void|preview|download)(?:/(\d+))?$", self.prior_material_action),
                 (r"^/students/(\d+)/offer$", self.offer_create),
                 (r"^/students/(\d+)/offer/first-year-tuition$", self.student_first_year_tuition_update),
+                (r"^/students/(\d+)/commission-tuition$", self.student_commission_tuition),
                 (r"^/students/(\d+)/coe/course-tuition/([A-Za-z0-9_-]+)$", self.student_course_tuition_update),
                 (r"^/students/(\d+)/coe/course-tuition/([A-Za-z0-9_-]+)/profile$", self.student_course_profile_update),
                 (r"^/students/(\d+)/coe/enrolment/(\d+)/withdraw$", self.student_coe_enrolment_withdraw),
@@ -29192,6 +29197,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             workbench = RevenueWorkbench(connection)
             data = workbench.load(case_uid)
             data["can_record_client_payment"] = can_perform_revenue_action(self.user, "billing/payment")
+            from revenue.school_commencement import can_confirm_coe
+            data["operations"]["can_confirm_coe"] = can_confirm_coe(connection, int(self.user["id"]))
             data["can_administer"] = is_revenue_admin(self.user)
             data["can_correct_university_fee"] = (
                 is_revenue_admin(self.user)
@@ -29261,6 +29268,14 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             data["workspace_links"] = [*data["workspace_links"], {
                 "label": "学校佣金申领清单", "href": "/revenue/school-commission-candidates",
             }]
+        data["workspace_links"] = [link for link in data["workspace_links"] if link.get("key") != "master-agent"]
+        if self._kokos_request_owner():
+            from revenue.kokos_intake import ROOT as KOKOS_ROOT
+            from revenue.school_commencement import can_confirm_coe
+
+            with db.read_snapshot() as connection:
+                if can_confirm_coe(connection, int(self.user["id"])):
+                    data["kokos_href"] = KOKOS_ROOT
         body = render_revenue_workspace(
             data, csrf=self.csrf, recent_sort=(self.query.get("sort") or [""])[0],
         )
@@ -29272,6 +29287,17 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
     def revenue_workspace_page(self, method, workspace_name):
         if not can_access_revenue(self.user):
             return self.error_page("无权限访问该功能。", HTTPStatus.FORBIDDEN)
+        if workspace_name == "master-agent":
+            if self.query.get("kokos") == ["1"]:
+                return self._revenue_kokos_intake(method)
+            if not self._kokos_request_owner():
+                return self.error_page("仅指定财务账号可访问。", HTTPStatus.FORBIDDEN)
+        if workspace_name=="reconciliation" and self.query.get("school_forecast")==["1"]:
+            return self._revenue_school_commission_forecast(method)
+        if workspace_name=="reconciliation" and self.query.get("school_report")==["1"]:
+            return self._revenue_school_commission_report(method)
+        if workspace_name=="reconciliation" and self.query.get("school")==["1"]:
+            return self._revenue_school_reconciliation(method)
         commission_edit = workspace_name == "contracts" and "edit_commission" in self.query
         billing_edit = workspace_name == "contracts" and self.query.get("step") == ["billing"]
         if method != "GET" and not (method == "POST" and (commission_edit or billing_edit)):
@@ -29306,6 +29332,25 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 else self.request_view_mode() == MOBILE_MODE
             ),
         )
+        if workspace_name == "master-agent" and self._kokos_request_owner():
+            from revenue.kokos_intake import ROOT as KOKOS_ROOT
+            from revenue.school_commencement import can_confirm_coe
+
+            with db.read_snapshot() as connection:
+                if can_confirm_coe(connection, int(self.user["id"])):
+                    body = f'<p><a href="{html.escape(KOKOS_ROOT, quote=True)}">Master Agent 工作台</a></p>' + body
+        if workspace_name=="reconciliation" and school_commission_authority(self.user,"contract-intake"):
+            from revenue.school_commencement import can_confirm_coe
+            from revenue.school_commission_reconciliation import href
+
+            connection=db.connect()
+            try:
+                if can_confirm_coe(connection,int(self.user["id"])):
+                    body=(f'<p><a href="{html.escape(href(),quote=True)}">学校佣金对账与异常</a> · '
+                          '<a href="/revenue/reconciliation?school_report=1">学校佣金报表</a> · '
+                          '<a href="/revenue/reconciliation?school_forecast=1">学校佣金收入预测</a></p>'+body)
+            finally:
+                db._release_connection(connection)
         message, message_kind = self.message()
         document = page(
             f"收入与佣金 · {data['title']}",
@@ -29321,6 +29366,305 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return self.send_html(document, headers=[("Cache-Control", "private, no-store")], presentation_surface="desktop")
         return self.send_html(document)
 
+    def _kokos_request_owner(self):
+        return is_revenue_admin(self.user) and str(self.user.get("username") or "").lower() == "sonnyz"
+
+    def _revenue_kokos_intake(self, method):
+        from revenue.kokos_intake import ENTITY, KokosIntake, ROOT as KOKOS_ROOT, href
+        from revenue.kokos_course_reviews import KokosCourseReviews
+        from revenue.kokos_intake_views import render
+        from revenue.master_agent_contracts import MasterAgentContracts
+        from revenue.master_agent_receivables import MasterAgentReceivables
+        from revenue.school_contract_storage import configured_contract_store
+
+        if not self._kokos_request_owner():
+            return self.error_page("无权限访问该功能。", HTTPStatus.FORBIDDEN)
+        if method not in {"GET", "POST"}:
+            return self.error_page("不支持此请求方式。", HTTPStatus.METHOD_NOT_ALLOWED)
+        actor = int(self.user["id"])
+        simulation = getattr(STAGING, "mode", None) != "production"
+        legacy_root = Path(db.path).parent / "revenue_documents"
+        def value(key, limit):
+            return (self.query.get(key) or [""])[0][:limit]
+
+        agent_uid = value("agent",100)
+        preview, student = value("preview",120), value("student",32)
+        raw_line = value("line",5)
+        line = int(raw_line) if raw_line.isascii() and raw_line.isdecimal() else 0
+        error, status = "", HTTPStatus.OK
+        try:
+            if method == "POST":
+                if self.request_view_mode() == MOBILE_MODE:
+                    return self.error_page("移动端仅提供查看与筛选。", HTTPStatus.FORBIDDEN)
+                connection = db.connect()
+                try:
+                    workspace = KokosIntake(RevenueRepository(connection), actor, legacy_root)
+                    operation = self.form.get("operation")
+                    if agent_uid and agent_uid != ENTITY and operation in {
+                        "contract", "preview", "register", "course-evidence", "course-review", "share", "match",
+                    }:
+                        raise PermissionError("此操作仅适用于 KOKOS。")
+                    if operation in {"contract", "preview", "agent-contract", "agent-activate"}:
+                        uploads = [item for item in self.files if item.field_name == "upload" and item.filename]
+                        if len(uploads) != 1:
+                            raise ValueError("请选择一份原件。")
+                        if operation in {"agent-contract", "agent-activate"}:
+                            registry = MasterAgentContracts(workspace)
+                            if operation == "agent-contract":
+                                if agent_uid and self.form.get("agent_uid") != agent_uid:
+                                    raise ValueError("合同代理与当前页面不一致。")
+                                saved = registry.save_draft(self.form, uploads[0], configured_contract_store())
+                            else:
+                                saved = registry.activate(self.form, uploads[0], configured_contract_store(),
+                                                          agent_uid=agent_uid)
+                                MasterAgentReceivables(workspace.repo, actor, simulation=simulation).recheck(
+                                    agent_uid=saved["agent_uid"])
+                            return self.redirect(href(agent=saved["agent_uid"], section="history") + "#master-agent-history")
+                        if operation == "contract":
+                            workspace.save_contract(self.form, uploads[0])
+                        else:
+                            saved = workspace.save_preview(self.form, uploads[0])
+                            return self.redirect(href(agent=ENTITY, preview=saved["uid"]))
+                    elif operation == "agent-register":
+                        MasterAgentContracts(workspace).register(self.form)
+                        return self.redirect(KOKOS_ROOT)
+                    elif operation == "agent-commission-evidence" and agent_uid:
+                        MasterAgentReceivables(workspace.repo, actor, simulation=simulation).confirm_evidence(
+                            agent_uid, self.form)
+                        return self.redirect(href(agent=agent_uid, section="receivables") + "#master-agent-receivables")
+                    elif operation == "register":
+                        workspace.register(self.form)
+                    elif operation == "course-evidence":
+                        KokosCourseReviews(workspace).save(self.form)
+                        return self.redirect(href(agent=ENTITY, section="more") + "#kokos-course-reviews")
+                    elif operation == "course-review":
+                        KokosCourseReviews(workspace).decide(self.form)
+                        return self.redirect(href(agent=ENTITY, section="more") + "#kokos-course-reviews")
+                    elif operation == "share":
+                        workspace.review_share(self.form)
+                    elif operation == "match":
+                        workspace.review_match(self.form)
+                        return self.redirect(href(agent=ENTITY, preview=preview, line=line, student=student))
+                    else:
+                        raise ValueError("不支持此操作。")
+                    return self.redirect(href(agent=ENTITY, section="more"))
+                except ValueError as problem:
+                    detail = str(problem)
+                    error = detail if re.search(r"[一-鿿]",detail) else "资料无效或已变更，请刷新后重试。"
+                    status = HTTPStatus.BAD_REQUEST
+                finally:
+                    db._release_connection(connection)
+
+            with db.read_snapshot() as connection:
+                workspace = KokosIntake(RevenueRepository(connection), actor, legacy_root)
+                registry = MasterAgentContracts(workspace)
+                agent_document = value("agent_document",120)
+                if method == "GET" and (document := agent_document or value("document",120)):
+                    if agent_document:
+                        payload, mime = registry.download(agent_document, configured_contract_store(),
+                                                          agent_uid=agent_uid), "application/pdf"
+                    else:
+                        if agent_uid and agent_uid != ENTITY:
+                            raise LookupError("找不到该代理的原件。")
+                        payload, mime = workspace.download(document)
+                    suffix = ".pdf" if mime == "application/pdf" else ".csv"
+                    self.send_response(HTTPStatus.OK)
+                    for key, item in (("Content-Type", mime), ("Content-Length", str(len(payload))),
+                                      ("Content-Disposition", f'attachment; filename="kokos-{document}{suffix}"'),
+                                      ("Cache-Control", "private, no-store"), ("X-Content-Type-Options", "nosniff")):
+                        self.send_header(key,item)
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if method == "GET" and value("settlement",1) == "1":
+                    if agent_uid == ENTITY:
+                        return self.redirect(href(agent=ENTITY, section="more") + "#kokos-settlement")
+                    if agent_uid:
+                        raise LookupError("找不到该代理的 KOKOS 专区。")
+                    operations = RevenueReadModels(connection).workspace("master-agent", {})
+                    operations["can_administer"] = True
+                    return self.send_html(page("一级代理对账、开票与收款",
+                        '<p><a href="/revenue/master-agent?kokos=1">返回 Master Agent 工作台</a></p>'
+                        + render_revenue_workspace_page(operations,csrf=self.csrf,action_token=new_token()),
+                        self.user,self.csrf,REVENUE_MODULE_KEY,nas.status()),
+                        headers=[("Cache-Control","private, no-store")],presentation_surface="desktop")
+                from revenue.master_agent_contracts import agent_directory
+                from revenue.offer_agent_routing import agent_student_search
+
+                agents = {item["uid"]:item for item in agent_directory(connection)}
+                agents.setdefault(ENTITY, {"uid":ENTITY, "legal_name":"KOKOS", "registered":False})
+                if not agent_uid and preview:
+                    agent_uid = ENTITY
+                agent = agents.get(agent_uid)
+                if agent_uid and agent is None:
+                    raise LookupError("找不到该 Master Agent。")
+
+                data = workspace.data(preview, student) if agent_uid == ENTITY else {}
+                if agent_uid == ENTITY:
+                    data["course_reviews"] = KokosCourseReviews(workspace).rows()
+                data.update(agents=list(agents.values()), agent=agent, open_section=value("section",16))
+                if agent:
+                    data["agent_contracts"] = registry.data(agent_uid)["contracts"]
+                    data["agent_receivables"] = MasterAgentReceivables(
+                        workspace.repo, actor, simulation=simulation).data(agent_uid)
+                    data["agent_students"] = agent_student_search(
+                        connection, list(agents.values()), agent_uid, value("student_search",120).strip(),
+                    )
+                if method == "GET" and (claim_offer := value("claim_offer",12)):
+                    from revenue.master_agent_contracts import iso_date
+                    from revenue.offer_agent_routing import offer_claim_basis
+
+                    claim_student, claim_day = value("claim_student",32), value("claim_date",10)
+                    data["offer_claim"] = {"student":claim_student,"offer":claim_offer,"date":claim_day}
+                    try:
+                        if not re.fullmatch(r"[1-9][0-9]{0,11}", claim_offer) or not claim_student:
+                            raise ValueError("请输入学生编号、Offer 编号和合同适用日期。")
+                        iso_date(claim_day,"合同适用日期")
+                        data["offer_claim"]["rule"] = offer_claim_basis(
+                            connection,int(claim_offer),claim_student,claim_day,agent_uid=agent_uid)
+                    except ValueError as problem:
+                        error, status = str(problem), HTTPStatus.BAD_REQUEST
+            body = render(data, self.csrf, new_token(), line, error)
+            title = agent["legal_name"] if agent else "Master Agent 工作台"
+            return self.send_html(page(title, body,self.user,self.csrf,REVENUE_MODULE_KEY,nas.status()),
+                                  status,headers=[("Cache-Control","private, no-store")],presentation_surface="desktop")
+        except PermissionError:
+            return self.error_page("无权限访问该功能。", HTTPStatus.FORBIDDEN)
+        except LookupError:
+            return self.error_page("找不到该代理或相关资料。", HTTPStatus.NOT_FOUND)
+        except StorageUnavailable:
+            return self.error_page(StorageUnavailable.message, HTTPStatus.SERVICE_UNAVAILABLE)
+
+    def _school_commission_reconciliation_model(self, connection, pilot, actor, *, include_pending=False):
+        from revenue.school_commission_reconciliation import SchoolCommissionReconciliation
+
+        bound = {}
+        for school_id, _ in school_configuration_data(connection, pilot, None, "")["schools"]:
+            school = school_configuration_data(connection, pilot, school_id, "")
+            if school["scope"]:
+                bound[school_id] = school
+        return SchoolCommissionReconciliation(
+            RevenueRepository(connection), pilot, actor, active_schools=bound, include_pending=include_pending,
+            formal_candidates=lambda school: self._school_commission_formal_overview(connection, school),
+        )
+
+    def _revenue_school_commission_forecast(self, method):
+        from datetime import date
+        from revenue.school_commencement import can_confirm_coe
+        from revenue.school_commission_forecast import TITLE, SchoolCommissionForecast, render
+        from revenue.toorak_settlement import _today
+
+        if method != "GET":
+            return self.error_page("只支持查看。", HTTPStatus.METHOD_NOT_ALLOWED)
+        pilot = school_commission_authority(self.user, "contract-intake")
+        if not pilot:
+            return self.error_page("仅指定佣金核对账号可访问。", HTTPStatus.FORBIDDEN)
+        with db.read_snapshot() as connection:
+            actor = int(self.user["id"])
+            if not can_confirm_coe(connection, actor):
+                return self.error_page("仅指定佣金核对账号可访问。", HTTPStatus.FORBIDDEN)
+            months = (self.query.get("months") or ["3"])[0]
+            if months not in {"3", "6", "12"}:
+                return self.error_page("请选择未来 3、6 或 12 个月。", HTTPStatus.BAD_REQUEST)
+            months = int(months)
+            today = date.fromisoformat(_today())
+            model = self._school_commission_reconciliation_model(connection, pilot, actor, include_pending=True)
+            data = SchoolCommissionForecast(model, today, months).data()
+        return self.send_html(page(TITLE, render(today, months, data), self.user, self.csrf,
+                                   REVENUE_MODULE_KEY, nas.status()),
+                              headers=[("Cache-Control", "private, no-store")], presentation_surface="desktop")
+
+    def _revenue_school_commission_report(self, method):
+        from revenue.school_commencement import can_confirm_coe
+        from revenue.school_commission_report import Filters, SchoolCommissionReport
+        from revenue.school_commission_report_views import TITLE, render, workbook
+        from revenue.toorak_settlement import _today
+
+        if method != "GET":
+            return self.error_page("只支持查看和下载。", HTTPStatus.METHOD_NOT_ALLOWED)
+        pilot = school_commission_authority(self.user, "contract-intake")
+        if not pilot:
+            return self.error_page("仅指定佣金核对账号可访问。", HTTPStatus.FORBIDDEN)
+        with db.read_snapshot() as connection:
+            actor = int(self.user["id"])
+            if not can_confirm_coe(connection, actor):
+                return self.error_page("仅指定佣金核对账号可访问。", HTTPStatus.FORBIDDEN)
+            try:
+                filters = Filters.parse(self.query, _today())
+                output = (self.query.get("format") or [""])[0]
+                if output not in {"", "xlsx"}:
+                    raise ValueError("不支持此导出格式。")
+            except ValueError as error:
+                return self.error_page(str(error), HTTPStatus.BAD_REQUEST)
+            model = self._school_commission_reconciliation_model(connection, pilot, actor, include_pending=True)
+            data = SchoolCommissionReport(model, filters).data()
+        if output == "xlsx":
+            payload = workbook(filters, data)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Disposition", f'attachment; filename="school-commission-{filters.end}.xlsx"')
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        body = ('<p><a href="/revenue/reconciliation?school_forecast=1">学校佣金收入预测</a></p>'
+                + render(filters, data))
+        return self.send_html(page(TITLE, body, self.user, self.csrf, REVENUE_MODULE_KEY, nas.status()),
+                              headers=[("Cache-Control", "private, no-store")],presentation_surface="desktop")
+
+    def _revenue_school_reconciliation(self, method):
+        from revenue.school_commencement import can_confirm_coe
+        from revenue.school_commission_reconciliation import FILTERS, href
+        from revenue.school_commission_reconciliation_views import render
+
+        if method not in {"GET","POST"}:
+            return self.error_page("不支持此请求方式。", HTTPStatus.METHOD_NOT_ALLOWED)
+        pilot = school_commission_authority(self.user,"contract-intake")
+        if not pilot:
+            return self.error_page("仅指定佣金核对账号可访问。",HTTPStatus.FORBIDDEN)
+        def parameter(key, maximum):
+            return (self.query.get(key) or [""])[0][:maximum]
+        active=parameter("filter",20)
+        active=active if active in FILTERS else "all"
+        search,record=parameter("q",120).strip(),parameter("record",700)
+        raw_page=parameter("page",6)
+        page_number=max(1,int(raw_page)) if raw_page.isdigit() else 1
+        connection=db.connect()
+        error=""
+        try:
+            actor=int(self.user["id"])
+            if not can_confirm_coe(connection,actor):
+                raise PermissionError()
+            service = self._school_commission_reconciliation_model(connection, pilot, actor)
+            if method=="POST":
+                if pilot.stage!="settlement":
+                    raise PermissionError()
+                self._begin_school_commission_write(connection,pilot,"contract-intake")
+                try:
+                    if self.form.get("reviewed")!="1" or not record:
+                        raise ValueError("请先打开异常明细并核对原记录。")
+                    service.review(record,self.form.get("basis"),self.form.get("note"),self.form.get("idempotency_key"))
+                    connection.commit()
+                    return self.redirect(href(filter=active,q=search,record=record))
+                except ValueError as problem:
+                    connection.rollback()
+                    error=str(problem) if re.search(r"[一-鿿]",str(problem)) else "核对记录已变更，请刷新页面。"
+            batch_link = (' · <a href="/revenue/school-commission-batch">银行流水和结算单批量对账</a>'
+                          if pilot.stage == "settlement" else "")
+            body=('<p><a href="/revenue/reconciliation?school_report=1">学校佣金报表</a>' + batch_link + '</p>'
+                  +render(service.rows(),(active,search,record,page_number),self.csrf,new_token(),error))
+            return self.send_html(page("学校佣金对账与异常",body,self.user,self.csrf,REVENUE_MODULE_KEY,nas.status()),
+                                  HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK,
+                                  headers=[("Cache-Control","private, no-store")],presentation_surface="desktop")
+        except PermissionError:
+            return self.error_page("仅指定佣金核对账号可访问。",HTTPStatus.FORBIDDEN)
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            db._release_connection(connection)
+
     def _upload_school_contract_post(self):
         pilot = school_commission_authority(self.user, "contract-intake")
         if not pilot or self.request_view_mode() == MOBILE_MODE:
@@ -29329,12 +29673,14 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         try:
             self._begin_school_commission_write(connection, pilot, "contract-intake")
             kind, sep, value = str(self.form.get("institution") or "").partition(":")
-            if not sep or kind not in TARGET_FIELDS:
+            valid_value = (value in STATE_AUTHORITIES if kind == "authority"
+                           else bool(re.fullmatch(r"[1-9][0-9]{0,17}", value)))
+            if not sep or kind not in TARGET_FIELDS or not valid_value:
                 raise ValueError("请选择学校或教育局。")
             target = (kind, value if kind == "authority" else int(value))
             renewal = self.form.get("renewal") == "1"
-            if renewal and kind != "authority":
-                raise ValueError("请从已确认的教育局合同发起续约。")
+            if renewal and not self.form.get("renewal_of"):
+                raise ValueError("请从机构合同详情发起续约。")
             if not renewal and target in uploaded_contract_targets(connection, pilot.simulation):
                 raise ValueError("该机构已上传佣金合同，请打开原合同。")
             upload = next((item for item in self.files if item.field_name == "contract_file" and item.filename), None)
@@ -29345,12 +29691,16 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                                        if kind == "school" else pilot)
             form = {TARGET_FIELDS[kind]: str(target[1]), "signed_confirmed": "1",
                     "idempotency_key": self.form.get("idempotency_key"), "renewal": self.form.get("renewal")}
-            if kind == "authority":
-                draft = actions.upload_authority_commission_draft(form, upload)
+            if renewal:
+                draft = actions.upload_institution_renewal(
+                    target, {**form, "renewal_of": self.form.get("renewal_of")}, upload,
+                )
+            elif kind == "authority":
+                draft = actions.upload_authority_commission_draft(form, upload, review_required=True)
             elif kind == "provider":
-                draft = actions.upload_provider_commission_draft(form, upload, register=True)
+                draft = actions.upload_provider_commission_draft(form, upload, register=True, review_required=True)
             else:
-                draft = actions.upload_configurable_school_draft(form, upload, register=True)
+                draft = actions.upload_configurable_school_draft(form, upload, register=True, review_required=True)
             connection.commit()
             return self.flash_redirect(
                 f"{DRAFT_ROOT}/{quote(draft['uid'], safe='')}?contract_only=1",
@@ -29444,15 +29794,31 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     if info["scope"]:
                         bound[key] = info
             if upload:
-                renewal = (self.query.get("education_authority") or [""])[0]
+                from revenue.institution_contract_versions import period, versions
+
+                legacy_authority = (self.query.get("education_authority") or [""])[0]
+                renewal = (self.query.get("renewal") or [""])[0] or (
+                    f"authority:{legacy_authority}" if legacy_authority else "")
+                renewal_target, predecessor = None, ""
                 if renewal:
-                    if renewal not in intake.education_authorities:
-                        return self.error_page("州／领地教育局尚未开放。", HTTPStatus.FORBIDDEN)
-                    versions = authority_contracts(connection, renewal, intake.simulation)
-                    if not any(payload for _, payload in versions):
-                        return self.error_page("找不到可续约的教育局合同。", HTTPStatus.NOT_FOUND)
-                    if pending := next((uid for uid, payload in versions if not payload), None):
+                    kind, sep, value = renewal.partition(":")
+                    if not sep or kind not in TARGET_FIELDS:
+                        return self.error_page("请选择有效的续约机构。", HTTPStatus.BAD_REQUEST)
+                    if kind == "authority":
+                        if value not in intake.education_authorities:
+                            return self.error_page("州／领地教育局尚未开放。", HTTPStatus.FORBIDDEN)
+                        renewal_target = (kind, value)
+                    elif re.fullmatch(r"[1-9][0-9]{0,17}", value):
+                        renewal_target = (kind, int(value))
+                    else:
+                        return self.error_page("请选择有效的续约机构。", HTTPStatus.BAD_REQUEST)
+                    history = versions(connection, renewal_target, intake.simulation)
+                    approved = [item for item in history if period(item)[0]]
+                    if not approved:
+                        return self.error_page("找不到可续约的已确认合同。", HTTPStatus.NOT_FOUND)
+                    if pending := next((item["uid"] for item in history if not period(item)[0]), None):
                         return self.redirect(f"{DRAFT_ROOT}/{quote(pending, safe='')}?contract_only=1")
+                    predecessor = max(approved, key=lambda item: period(item)[0])["document_uid"]
                 catalog = school_configuration_data(connection, intake, None, "", add_school=True)
                 schools = dict(catalog["available_schools"])
                 schools.update((key, name) for key, name in catalog["schools"] if key != intake.school_id)
@@ -29481,18 +29847,32 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     uploaded = uploaded_contract_targets(connection, intake.simulation)
                     public_schools = {key for key, (sector, state) in school_commission_assignment(connection).items()
                                       if sector == "public" and state in intake.education_authorities}
-                    authority_choices = ((renewal, STATE_AUTHORITIES[renewal]),) if renewal else (
-                        (key, STATE_AUTHORITIES[key]) for key in intake.education_authorities
-                        if ("authority", key) not in uploaded
-                    )
                     pending = pending_contracts(connection, intake, int(self.user["id"]))
+                    if renewal_target:
+                        kind, identity = renewal_target
+                        if kind == "authority":
+                            label = STATE_AUTHORITIES[identity]
+                        else:
+                            sql = ("SELECT school_name FROM schools WHERE id=?" if kind == "school"
+                                   else "SELECT provider_name FROM higher_education_providers WHERE id=?")
+                            row = connection.execute(sql, (identity,)).fetchone()
+                            if not row:
+                                return self.error_page("找不到续约机构。", HTTPStatus.NOT_FOUND)
+                            label = row[0]
+                        choices = {kind: [(identity, label)]}
+                    else:
+                        choices = {
+                            "school": [(key, name) for key, name in schools.items()
+                                       if key not in public_schools and ("school", key) not in uploaded],
+                            "provider": [(key, name) for key, name in provider_choices.items()
+                                         if ("provider", key) not in uploaded],
+                            "authority": [(key, STATE_AUTHORITIES[key]) for key in intake.education_authorities
+                                          if ("authority", key) not in uploaded],
+                        }
                     body = render_contract_upload(
-                        () if renewal else ((key, name) for key, name in schools.items()
-                                            if key not in public_schools and ("school", key) not in uploaded),
-                        () if renewal else ((key, name) for key, name in provider_choices.items()
-                                            if ("provider", key) not in uploaded),
-                        self.csrf, token, authorities=authority_choices, renewal=bool(renewal),
-                        pending=pending,
+                        choices.get("school", ()), choices.get("provider", ()), self.csrf, token,
+                        authorities=choices.get("authority", ()), renewal=bool(renewal_target),
+                        renewal_of=predecessor, pending=pending,
                     )
             else:
                 target = next(((kind, self.query[key][0] if kind == "authority"
@@ -29626,12 +30006,16 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     except (LookupError, PermissionError, ValueError, sqlite3.Error):
                         # Keep the contract readable when the addressee cannot be resolved.
                         pass
+                from revenue.school_contract_pages import render_contract_history
+
+                history = render_contract_history(connection, target, intake.simulation, can_review=can_edit) if target else ""
+                renewal_href = UPLOAD_ROOT + "?" + urlencode({"renewal": f"{target[0]}:{target[1]}"}) if target else ""
                 body = render_confirmed_contracts(schools, target, authority_finance=authority_finance,
                                                   claim_href=claim_href, reviewed_nsw=reviewed_nsw,
                                                   can_edit=can_edit, billing_href=billing_url(target) if target and can_edit else "",
                                                   billing_settings=billing_settings, summaries=summaries,
                                                   expanded_authority=expand, expanded_schools=expanded_schools,
-                                                  include_empty=include_empty)
+                                                  include_empty=include_empty, contract_history=history, renewal_href=renewal_href)
         finally:
             db._release_connection(connection)
         message, message_kind = self.message()
@@ -29749,6 +30133,65 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         return self.send_html(page("编辑佣金条款", body, self.user, self.csrf, REVENUE_MODULE_KEY, nas.status()),
                               HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK,
                               headers=[("Cache-Control", "private, no-store")], presentation_surface="desktop")
+
+    def revenue_school_commission_history(self, method):
+        from revenue.repository import IdempotencyConflict
+        from revenue.school_commencement import can_confirm_coe
+        from revenue.school_commission_history import ROOT, SchoolCommissionHistory
+        from revenue.school_commission_history_views import render_history
+        from revenue.secure_storage import StorageUnavailable, configured_write_root
+
+        pilot = school_commission_authority(self.user,"contract-intake")
+        if not pilot:
+            return self.error_page("无权查看历史学校佣金凭证。",HTTPStatus.FORBIDDEN)
+        if method not in {"GET","POST"}:
+            return self.error_page("不支持此请求方式。",HTTPStatus.METHOD_NOT_ALLOWED)
+        connection = db.connect()
+        try:
+            actor = int(self.user["id"])
+            service = SchoolCommissionHistory(RevenueRepository(connection),actor,pilot.simulation)
+            can_edit = can_confirm_coe(connection,actor)
+            uid = (self.query.get("batch") or [""])[0]
+            error = ""
+            if method == "POST":
+                if not can_edit:
+                    return self.error_page("仅指定佣金核对账号可以操作。",HTTPStatus.FORBIDDEN)
+                uid = self.form.get("batch_uid","")
+                action = self.form.get("operation")
+                token = self.form.get("idempotency_key","")
+                try:
+                    self._begin_school_commission_write(connection,pilot,"contract-intake")
+                    if action in {"batch","attach"}:
+                        files = [item for item in self.files if item.field_name=="source" and item.filename]
+                        if len(files)!=1:
+                            raise ValueError("请选择一份原件。")
+                        root = configured_write_root(Path(db.path).parent/"revenue_documents")
+                        if action=="batch":
+                            uid = service.register(root,files[0],self.form,token)["uid"]
+                        else:
+                            service.attach(root,uid,files[0],self.form,token)
+                    elif action=="review":
+                        service.save_period(uid,self.form,token)
+                    else:
+                        raise ValueError("请选择有效的历史核对操作。")
+                    connection.commit()
+                    return self.flash_redirect(ROOT+"?"+urlencode({"batch":uid}),"历史核对资料已保存。")
+                except (ValueError,IdempotencyConflict,StorageUnavailable) as exc:
+                    connection.rollback()
+                    error = str(exc)
+            body = render_history(service,self.csrf,new_token(),uid=uid,
+                                  selected=(self.query.get("review") or [""])[0],error=error,can_edit=can_edit)
+            return self.send_html(page("历史学校佣金核对",body,self.user,self.csrf,REVENUE_MODULE_KEY,nas.status()),
+                                  HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK,
+                                  headers=[("Cache-Control","private, no-store")],presentation_surface="desktop")
+        except LookupError:
+            return self.error_page("找不到本核对批次。",HTTPStatus.NOT_FOUND)
+        except PermissionError:
+            return self.error_page("无权核对历史学校佣金凭证。",HTTPStatus.FORBIDDEN)
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            db._release_connection(connection)
 
     def revenue_historical_receipts(self, method):
         if not can_access_revenue(self.user):
@@ -29915,8 +30358,15 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
     def _confirmed_authority_terms(self, connection, intake, state):
         if not intake or state not in intake.education_authorities:
             return None
-        return next((json.loads(value) for _, value in authority_contracts(connection, state, intake.simulation)
-                     if value), None)
+        from revenue.institution_contract_versions import today
+
+        versions = [json.loads(value) for _, value in authority_contracts(connection, state, intake.simulation) if value]
+        day = today()
+        candidates = [terms for terms in versions if terms.get("start", "") <= day <= (terms.get("end") or "9999-12-31")]
+        if candidates:
+            return max(candidates, key=lambda terms: terms.get("start", ""))
+        begun = [terms for terms in versions if terms.get("start", "") <= day]
+        return max(begun, key=lambda terms: terms.get("start", ""), default=None)
 
     def _commission_invoice_template_scope(self, entity_id=None):
         stage = "invoicing"
@@ -30327,6 +30777,32 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             mail_release = school_invoice_release_for(connection,pilot)
             payer_mail = bool(pilot and (school_invoice_payer_mail_mode() == "mock"
                                         or not pilot.simulation and school_invoice_payer_mail_live()))
+            if operation in {"mail-preview", "mail-send"}:
+                from revenue.school_commencement import can_confirm_coe
+                from revenue.school_invoice_mail import preview_invoice_mail, queue_invoice_mail
+                from revenue.school_invoice_views import render_invoice_mail_preview
+
+                actor = int(self.user["id"])
+                if not payer_mail or not can_confirm_coe(connection, actor):
+                    return self.error_page("当前环境或账号未开放发票投递。", HTTPStatus.FORBIDDEN)
+                actions = RevenueUIActions(connection,None,actor,self.user["role_name"],
+                                           legacy_document_root=Path(db.path).parent/"revenue_documents",school_pilot=pilot)
+                details = actions._toorak_settlement().detail(invoice_uid)
+                back = SCHOOL_INVOICE_URL + "?invoice=" + quote(invoice_uid, safe="")
+                if operation == "mail-preview":
+                    draft = preview_invoice_mail(connection, invoice_uid, pilot.simulation)
+                    body = render_invoice_mail_preview(draft, self.csrf, new_token(), back,
+                        submit=SCHOOL_INVOICE_URL + "/mail-send", attachment=details.get("pdf_href") or
+                        "/revenue/documents/" + quote(draft["document_uid"], safe="") + "/view")
+                    return self.send_html(page("学校发票邮件预览",body,self.user,self.csrf,REVENUE_MODULE_KEY,nas.status()),
+                                          headers=[("Cache-Control", "no-store")], presentation_surface="desktop")
+                if self.form.get("reviewed") != "1":
+                    raise ValueError("请先核对收件地址和签发原件。")
+                self._begin_school_commission_write(connection,pilot,"invoicing",invoice_workspace=True)
+                queue_invoice_mail(actions.repository, invoice_uid, actor, pilot.simulation,
+                                   self.form.get("digest"), self.form.get("idempotency_key"))
+                connection.commit()
+                return self.redirect(back)
             if operation in {"mail-settings","mail-retry"} and not (mail_enabled or mail_release or payer_mail):
                 return self.error_page("发票邮件阶段未开放。",HTTPStatus.FORBIDDEN)
             actions = RevenueUIActions(connection,None,int(self.user["id"]),self.user["role_name"],
@@ -30405,11 +30881,18 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 if invoice_uid and operation is None:
                     details = settlement.detail(invoice_uid)
                     allow_settlement = school_commission_authority(self.user,"settlement",invoice_uid=invoice_uid,invoice_workspace=True) is not False
+                    if pilot and str(self.user.get("username") or "").casefold() == "sonnyz":
+                        from revenue.school_invoice_corrections import href as correction_href
+
+                        details["correction_href"] = correction_href(invoice_uid)
                     body = render_school_invoice_detail(details,self.csrf,new_token(),allow_settlement=allow_settlement,
                                                         simulation=simulation,
                                                         reminder_records=reminder_history(connection,invoice_uid),
                                                         auto_mail=mail_status(connection,invoice_uid) if pilot else None,
                                                         show_mail=bool(pilot), reminder_direct=payer_mail and allow_settlement,
+                                                        managed_cash=bool(pilot),
+                                                        manual_send=payer_mail and not mail_status(connection,invoice_uid)
+                                                        and self.user["username"].casefold() == "sonnyz",
                                                         reminder_mails=reminder_mail_history(connection, invoice_uid),
                                                         allow_mail_retry=(mail_enabled or mail_release or payer_mail) and
                                                         school_commission_authority(self.user,"invoicing",invoice_uid=invoice_uid,invoice_workspace=True) is not False)
@@ -30518,16 +31001,31 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 digest = str(self.form.get("preview_digest") or "")
                 if operation == "issue":
                     self._begin_school_commission_write(connection,pilot,"invoicing", invoice_workspace=True)
+                    if pilot:
+                        from revenue.school_commencement import can_confirm_coe
+
+                        if not can_confirm_coe(connection, int(self.user["id"])):
+                            raise ValueError("仅指定佣金核对账号可以签发。")
+                        if manual_lines:
+                            raise ValueError("学校佣金须选择已核对的申领期次，不能使用缺乏课程及期次依据的手工明细。")
                     if issuer.mail_release == "payer" and not school_invoice_payer_mail_live():
                         issuer.mail_release = None
                     issued = issuer.issue_school_invoice(
                         entity_id, claim_uids, digest, **invoice_fields,
                         draft_token=str(self.form.get("draft_token") or ""),
-                        send=self.form.get("send_invoice") == "1",
+                        send=False if pilot else self.form.get("send_invoice") == "1",
+                        audited_review=bool(pilot),
                     )
                     connection.commit()
                     return self.redirect(SCHOOL_INVOICE_URL+"?invoice="+quote(issued["uid"],safe=""))
-                connection.execute("BEGIN")
+                if operation == "review":
+                    if not pilot or manual_lines or self.form.get("reviewed") != "1":
+                        raise ValueError("请从已核对的申领期次审核发票。")
+                    self._begin_school_commission_write(connection,pilot,"invoicing", invoice_workspace=True)
+                    issuer.review_school_invoice(entity_id, claim_uids, digest, self.form.get("idempotency_key"),
+                                                 customer_note=invoice_fields["customer_note"])
+                else:
+                    connection.execute("BEGIN")
                 intent = str(self.form.get("preview_action") or "") if operation == "preview" else ""
                 if operation == "pdf" or intent == "pdf":
                     draft = issuer.invoice_preview(entity_id, claim_uids, **invoice_fields)
@@ -30572,16 +31070,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 preview = issuer.invoice_preview(entity_id, claim_uids, **invoice_fields)
                 if manual_lines:
                     preview.update(manual_lines=manual_lines, manual_terms=invoice_fields["manual_terms"])
-                allow_send = False
-                if pilot and (payer_mail or simulation):
-                    from revenue.invoice_billing_details import billing_details
-
-                    billing = billing_details(connection, entity_id, simulation)
-                    allow_send = bool(billing["recipient"] and billing["verified"] and billing["enabled"])
                 connection.commit()
-                body = render_school_invoice_preview(preview,self.csrf,new_token(),simulation=simulation, allow_send=allow_send, intent=intent,
-                                                     allow_issue=school_commission_authority(self.user,"invoicing",
-                                                                                             entity_id=selected_entity,invoice_workspace=True) is not False)
+                body = render_school_invoice_preview(preview,self.csrf,new_token(),simulation=simulation, allow_send=False,
+                    intent=intent, managed_review=bool(pilot),
+                    approval=issuer.school_invoice_approval(entity_id, preview["digest"]) if pilot else None,
+                    allow_issue=(not pilot or self.user["username"].casefold() == "sonnyz") and
+                    school_commission_authority(self.user,"invoicing",entity_id=entity_id,invoice_workspace=True) is not False)
             return self.send_html(page("学校佣金开票",body,self.user,self.csrf,REVENUE_MODULE_KEY,nas.status()),
                                   headers=[("Cache-Control","no-store")],presentation_surface="desktop")
         except (LookupError,TypeError,ValueError,sqlite3.Error,OSError) as error:
@@ -30602,6 +31096,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 or pilot is False
                 or self.request_view_mode()==MOBILE_MODE):
             return self.error_page("学校佣金试点阶段未开放或无权限。",HTTPStatus.FORBIDDEN)
+        if pilot and operation in {"payment","reconcile"}:
+            from revenue.school_commission_settlement_views import href
+
+            return self.redirect(href("invoice",str(self.form.get("invoice_uid") or "")))
         upload = None
         if operation in {"delivery","payment"}:
             upload = next((item for item in self.files
@@ -30671,6 +31169,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             elif operation=="issue":
                 actions.issue_toorak_claim(case_uid,self.form)
             else:
+                if pilot:
+                    connection.rollback()
+                    return self.redirect(SCHOOL_INVOICE_URL + "?" + urlencode({
+                        "entity_id":pilot.entity_id, "claims":str(self.form.get("claim_uid") or ""),
+                    }))
                 if not {"template_revision","finance_revision"}.issubset(self.form):
                     raise ValueError("请刷新并确认当前发票模板和财务资料版本。")
                 actions.issue_toorak_invoice(case_uid,self.form)
@@ -30735,6 +31238,18 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             return self.error_page("移动端仅提供查看与筛选。", HTTPStatus.FORBIDDEN)
         if not can_perform_revenue_action(self.user, action_name):
             return self.error_page("无权限执行该操作。", HTTPStatus.FORBIDDEN)
+        if action_name.startswith("master-agent/"):
+            if not self._kokos_request_owner():
+                return self.error_page("仅指定财务账号可操作。", HTTPStatus.FORBIDDEN)
+            from revenue.school_commencement import can_confirm_coe
+
+            with db.read_snapshot() as connection:
+                if not can_confirm_coe(connection,int(self.user["id"])):
+                    return self.error_page("仅指定财务账号可操作。", HTTPStatus.FORBIDDEN)
+        if action_name == "contracts/upload" and self.form.get("entity_uid"):
+            if db.one("SELECT 1 FROM revenue_entities WHERE uid=? AND entity_type='master_agent'",
+                      (self.form["entity_uid"],)):
+                return self.error_page("请在 Master Agent 工作台打开对应代理的页面登记合同。", HTTPStatus.FORBIDDEN)
         if action_name == "contracts/school/configurable-draft" and "institution" in self.form:
             intake = school_commission_authority(self.user, "contract-intake")
             if not intake or not intake.education_authorities:
@@ -30744,11 +31259,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                             else kind in {"school", "provider"} and re.fullmatch(r"[1-9][0-9]{0,17}", key))
             if not valid_target or any(field in self.form for field in (*TARGET_FIELDS.values(), "onboarding")):
                 return self.error_page("请选择有效的学校或教育局。", HTTPStatus.BAD_REQUEST)
-            self.form[TARGET_FIELDS[kind]] = key
-            # This intake form asks for a signed PDF. Terms are confirmed separately after analysis.
-            self.form["signed_confirmed"] = "1"
-            if kind == "school" and not school_commission_authority(self.user, "contracts", school_id=int(key)):
-                self.form["onboarding"] = "1"
+            return self._upload_school_contract_post()
         if action_name.startswith("contracts/school/"):
             pilot,_ = self._school_contract_authority(action_name.rsplit("/",1)[-1])
             if pilot is False:
@@ -30815,6 +31326,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             if action_name == "cases/tuition" and "tuition_aud" in self.form:
                 message = detail if any("\u4e00" <= char <= "\u9fff" for char in detail) else "请检查首年学费和凭证后重试。"
                 return self.error_page(message, HTTPStatus.BAD_REQUEST)
+            if action_name == "cases/commencement" and any("\u4e00" <= char <= "\u9fff" for char in detail):
+                return self.error_page(detail, HTTPStatus.BAD_REQUEST)
             if action_name.startswith("contracts/school/"):
                 message = detail if any("\u4e00" <= char <= "\u9fff" for char in detail) else "请检查学校、日期和规则输入。"
                 return self.error_page(f"需要处理：{message}", HTTPStatus.BAD_REQUEST)
@@ -31105,7 +31618,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 destination, message = "/revenue/contracts?filter=active", "合同版本已由管理员确认激活。"
             elif action_name == "master-agent/import":
                 actions.import_master_agent_statement(self.form, upload)
-                destination, message = "/revenue/master-agent", "对账单已导入，匹配建议仍需确认。"
+                destination, message = "/revenue/master-agent?kokos=1&settlement=1", "对账单已导入，匹配建议仍需确认。"
             elif action_name == "direct-commission/claim":
                 claim_result = actions.issue_direct_claim(self.form)
                 destination = "/revenue/direct-commission"
@@ -31134,13 +31647,13 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 destination, message = "/revenue/direct-commission", "机构佣金收款已确认并对账。"
             elif action_name == "master-agent/match/confirm":
                 actions.confirm_master_agent_match(self.form)
-                destination, message = "/revenue/master-agent", "一级代理匹配已确认。"
+                destination, message = "/revenue/master-agent?kokos=1&settlement=1", "一级代理匹配已确认。"
             elif action_name == "master-agent/invoice":
                 actions.issue_master_agent_invoice(self.form)
-                destination, message = "/revenue/master-agent", "一级代理发票已签发。"
+                destination, message = "/revenue/master-agent?kokos=1&settlement=1", "一级代理发票已签发。"
             elif action_name == "master-agent/payment":
                 actions.record_master_agent_payment(self.form)
-                destination, message = "/revenue/master-agent", "一级代理收款已确认并对账。"
+                destination, message = "/revenue/master-agent?kokos=1&settlement=1", "一级代理收款已确认并对账。"
             elif action_name.startswith("historical/"):
                 result = actions.historical_collection(action_name.split("/")[1], self.form, upload)
                 sid = result.get("student_id")
@@ -31357,6 +31870,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         from revenue.authority_formal import AuthorityInvoice, authority_payer, register_authority_payer
         from revenue.institution_commission_draft import NSW_BLOCK_INVOICE, NSW_CLAIMS_ONLY
         from revenue.institution_invoice import InstitutionInvoice
+        from revenue import commission_invoice_review
+        from revenue.school_commencement import can_confirm_coe
         from revenue.data_invoice_storage import configured_invoice_store
         from revenue.authority_settlement import AuthoritySettlement
         from revenue.money import aud_cents
@@ -31376,6 +31891,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         formal_authority = None
         reminder_direct = False
         act_archive_stale = False
+        can_review = can_confirm_coe(connection, int(self.user["id"]))
         requested = (self.query.get("invoice") or [""])[0]
         rehearsal = bool(STAGING and getattr(STAGING, "mode", "staging") == "staging" and pilot.simulation
                          and os.environ.get("AAIE_SCHOOL_COMMISSION_FORMAL_REHEARSAL") == "1")
@@ -31394,7 +31910,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
 
         def nsw_invoice_blocked(current_terms):
             return (current_terms or {}).get("payment_mode") == NSW_CLAIMS_ONLY and (
-                requested or operation not in {None, "evidence", "nsw-enable"}
+                requested or operation not in {None, "evidence", "nsw-enable", "contract-payer-review"}
             )
 
         try:
@@ -31413,13 +31929,30 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 invoice = workflow.invoice(requested)
                 if not invoice:
                     return self.error_page("找不到该合同的发票草稿。", HTTPStatus.NOT_FOUND)
+                if invoice.get("withdrawal"):
+                    if method == "POST" or self.query.get("pdf"):
+                        return self.error_page("此发票草稿已撤回。", HTTPStatus.CONFLICT)
+                    body = render_workflow(workflow, self.csrf, new_token(), terms=terms, invoice=invoice)
+                    return self.send_html(page("已撤回发票草稿", body, self.user, self.csrf, REVENUE_MODULE_KEY, nas.status()),
+                                          headers=[("Cache-Control","private, no-store")], presentation_surface="desktop")
+                if operation == "invoice-withdraw":
+                    self._begin_school_commission_write(connection, pilot, "contract-intake")
+                    commission_invoice_review.withdraw(workflow, requested, self.form.get("withdraw_reason"),
+                                                       self.form.get("idempotency_key"))
+                    connection.commit()
+                    return self.redirect(url + "?invoice=" + quote(requested, safe=""))
                 if (invoice["target"] == ["authority", "ACT"] and (rehearsal or production_preview)
                         and authority_payer(connection, "ACT")):
                     formal_authority = AuthorityInvoice(workflow, invoice, rehearsal=rehearsal,
                                                         production=production_preview, payer_mail=False)
                 stale = workflow.draft_needs_repreview(invoice, terms)
                 act_archive_stale = bool(stale and formal_authority and formal_authority.act_stage()["initial"])
-                if act_archive_stale and (method == "POST" or (self.query.get("pdf") and self.query.get("pdf") != ["act-initial"])):
+                initial_mail = (method == "POST" and self.form.get("act_initial") == "1" and operation in {
+                    "authority-formal-invoice-mail-preview", "authority-formal-invoice-mail-send",
+                    "authority-formal-dispatch", "authority-formal-initial-mail-retry",
+                })
+                if act_archive_stale and ((method == "POST" and not initial_mail)
+                                          or (self.query.get("pdf") and self.query.get("pdf") != ["act-initial"])):
                     return self.error_page("初始发票已归档，申领资料有变更，请人工核对。",
                                            HTTPStatus.CONFLICT)
                 if stale and not act_archive_stale:
@@ -31431,7 +31964,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         return self.redirect(url + "?invoice=" + quote(requested, safe=""))
                     if method == "POST" or self.query.get("pdf"):
                         return self.error_page("合同条款、学费或申领资料已变更，请返回草稿重新预览。", HTTPStatus.CONFLICT)
-                    body = render_workflow(workflow, self.csrf, new_token(), terms=terms, invoice=invoice)
+                    body = render_workflow(workflow, self.csrf, new_token(), terms=terms, invoice=invoice,
+                                           can_withdraw=can_review)
                     return self.send_html(page("重新预览佣金发票草稿", body, self.user, self.csrf,
                                                REVENUE_MODULE_KEY, nas.status()),
                                           headers=[("Cache-Control", "private, no-store")], presentation_surface="desktop")
@@ -31461,18 +31995,24 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             reminder_direct = (getattr(pilot, "stage", None) == "settlement" and (
                 rehearsal and payer_mail_mode == "mock" or formal_production and school_invoice_payer_mail_live()
             ))
+            def mail_document():
+                if not formal_authority or not can_review or not can_send_original:
+                    raise PermissionError("当前环境或账号未开放发票投递。")
+                if self.form.get("act_initial") == "1":
+                    initial = ((formal_authority.act_stage() or {}).get("initial")
+                               if isinstance(formal_authority, AuthorityInvoice) else None)
+                    if initial:
+                        return initial["document_uid"]
+                elif issued := formal_authority.issued_uid():
+                    formal_authority.detail(issued)
+                    return issued
+                raise ValueError("请先签发相应的发票。")
+
             if operation == "authority-formal-invoice-mail-preview":
-                if (not can_send_original or workflow.target[0] != "school"
-                        or not isinstance(formal_authority, InstitutionInvoice)):
-                    raise PermissionError("当前环境未开放学校发票投递。")
-                issued = formal_authority.issued_uid()
-                if not issued:
-                    raise ValueError("请先核对并签发学校发票。")
                 from revenue.school_invoice_mail import preview_invoice_mail
                 from revenue.school_invoice_views import render_invoice_mail_preview
 
-                formal_authority.detail(issued)
-                draft = preview_invoice_mail(connection, issued, pilot.simulation)
+                draft = preview_invoice_mail(connection, mail_document(), pilot.simulation)
                 back = url + "?invoice=" + quote(invoice["uid"], safe="")
                 body = render_invoice_mail_preview(draft, self.csrf, new_token(), back)
                 return self.send_html(page("学校发票邮件预览", body, self.user, self.csrf, REVENUE_MODULE_KEY,
@@ -31491,11 +32031,13 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                                            nas.status()), headers=[("Cache-Control", "no-store")],
                                       presentation_surface="desktop")
             if method == "POST" and operation == "authority-formal-dispatch":
-                if not rehearsal or not formal_authority or not formal_authority.issued_uid():
+                if not rehearsal:
                     raise PermissionError("请选择已签发的隔离发票。")
+                mail_uid = mail_document()
                 if school_commission_authority(self.user, "contract-intake") != pilot:
                     raise PermissionError("当前州教育局的权限已变更。")
-                formal_authority.dispatch_mock_mail(formal_authority.issued_uid(), STAGING.root)
+                formal_authority.dispatch_mock_mail(mail_uid, STAGING.root,
+                                                    act_initial=self.form.get("act_initial") == "1")
                 return self.redirect(url + "?invoice=" + quote(invoice["uid"], safe=""))
             if method == "POST":
                 self._begin_school_commission_write(connection, pilot, "contract-intake")
@@ -31507,6 +32049,14 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 if (terms or {}).get("payment_mode") == vic_rcti.PAYMENT and operation in {"invoice", "payer-billing-details"}:
                     return self.error_page(vic_rcti.BLOCK_INVOICE, HTTPStatus.FORBIDDEN)
                 key = str(self.form.get("idempotency_key") or "")
+                if operation == "contract-payer-review":
+                    from revenue.institution_contract_versions import confirm_payer
+
+                    if requested or not terms:
+                        raise PermissionError("请从本合同版本核对付款主体。")
+                    confirm_payer(workflow, self.form, key)
+                    connection.commit()
+                    return self.flash_redirect(confirmed_url(workflow.target), "本版本付款主体已核对。", "success")
                 if operation == "authority-payer":
                     if (not terms or requested or workflow.target[0] != "authority"
                             or self.form.get("reviewed") != "1"
@@ -31549,13 +32099,19 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                         raise PermissionError("当前环境未开放教育局正式单据验收。")
                     action = operation.removeprefix("authority-formal-")
                     issued = formal_authority.issued_uid()
-                    if action in {"act-initial", "act-confirm"}:
+                    if action == "review":
+                        if self.form.get("reviewed") != "1":
+                            raise ValueError("请核对正式版式及学生期次明细。")
+                        commission_invoice_review.review(formal_authority, self.form.get("preview_token"), key)
+                    elif action in {"act-initial", "act-confirm"}:
+                        if not can_review:
+                            raise PermissionError("仅指定佣金核对账号可以操作。")
                         if not isinstance(formal_authority, AuthorityInvoice) or formal_authority.state != "ACT":
                             raise PermissionError("此操作仅用于 ACT 教育局发票。")
                         if action == "act-initial":
                             if self.form.get("reviewed") != "1":
                                 raise ValueError("请先核对并确认初始发票。")
-                            formal_authority.issue_act_initial(self.form.get("preview_token"), key)
+                            formal_authority.issue_act_initial(self.form.get("preview_token"), key, audited_review=True)
                         else:
                             amounts = {line["uid"]: aud_cents(self.form.get(f"act_gross_{index}"))
                                        for index, line in enumerate(invoice["lines"])}
@@ -31566,30 +32122,25 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                                 self.form.get("act_agreed") == "1", key,
                             )
                     elif action == "issue" and self.form.get("reviewed") == "1":
-                        if formal_production and workflow.target != ("authority", "ACT"):
-                            formal_authority.payer_mail = school_invoice_payer_mail_live()
-                        if isinstance(formal_authority, InstitutionInvoice) and any(
-                            line.get("commission_year") for line in invoice["lines"]
-                        ):
-                            if self.form.get("send_invoice") == "1":
-                                if not formal_authority.view()["auto_mail"]:
-                                    raise PermissionError("请先核对学校收票邮箱及发信权限。")
-                            else:
-                                formal_authority.payer_mail = False
-                        formal_authority.issue(self.form.get("preview_token"))
-                    elif not issued:
-                        raise ValueError("请先核对并签发隔离测试发票。")
+                        formal_authority.payer_mail = False
+                        formal_authority.issue(self.form.get("preview_token"), audited_review=True)
                     elif action == "invoice-mail-send":
-                        if (not can_send_original or workflow.target[0] != "school"
-                                or not isinstance(formal_authority, InstitutionInvoice)):
-                            raise PermissionError("当前环境未开放学校发票投递。")
+                        mail_uid = mail_document()
                         if self.form.get("reviewed") != "1":
                             raise ValueError("请先核对实际收件地址和原版发票附件。")
                         from revenue.school_invoice_mail import queue_invoice_mail
 
-                        formal_authority.detail(issued)
-                        queue_invoice_mail(repository, issued, int(self.user["id"]), pilot.simulation,
+                        queue_invoice_mail(repository, mail_uid, int(self.user["id"]), pilot.simulation,
                                            self.form.get("digest"), key)
+                    elif action == "initial-mail-retry":
+                        from revenue.school_invoice_mail import retry_mail
+
+                        if self.form.get("act_initial") != "1":
+                            raise ValueError("请选择已归档的 ACT 初始发票。")
+                        retry_mail(repository, mail_document(), formal_authority.entity_id, int(self.user["id"]),
+                                   key, int(self.form.get("attempt_count", "-1")))
+                    elif not issued:
+                        raise ValueError("请先核对并签发发票。")
                     elif action in {"reminder-send", "reminder-retry"}:
                         if not reminder_direct:
                             raise PermissionError("当前环境未开启学校催款邮件。")
@@ -31597,34 +32148,22 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                                                          pilot.simulation, action)
                     elif action == "retry" and (payer_mail_mode == "mock" or school_invoice_payer_mail_live()):
                         formal_authority.retry_mock_mail(issued, int(self.form.get("attempt_count", "-1")))
-                    elif action == "reconcile" and (rehearsal or pilot.stage == "settlement"):
-                        formal_authority.reconcile(None, issued, self.form.get("reviewed") == "1")
-                    elif action in {"delivery", "payment"} and (rehearsal or pilot.stage == "settlement"):
+                    elif action in {"payment","reconcile"} and (rehearsal or pilot.stage == "settlement"):
+                        from revenue.school_commission_settlement_views import href
+
+                        connection.rollback()
+                        return self.redirect(href("invoice",issued))
+                    elif action == "delivery" and (rehearsal or pilot.stage == "settlement"):
                         proof = next((file for file in self.files if file.field_name == "bank_proof" and file.filename), None)
                         if proof is None:
-                            raise ValueError("请上传隔离测试 PDF 凭证。")
+                            raise ValueError("请上传有效发票收件的 PDF 凭证。")
                         store = configured_invoice_store()
                         if store is None:
                             raise StorageUnavailable()
                         staged = stage_revenue_upload(None, proof, {".pdf"}, encrypted_store=store)
                         day = str(self.form.get("received_on") or "")
                         detail = formal_authority.detail(issued)
-                        if action == "delivery":
-                            formal_authority.delivery(None, issued, day, staged, detail["payment_days"])
-                        else:
-                            amount = aud_cents(self.form.get("received_amount"))
-                            allocations = None
-                            if len(detail["lines"]) > 1:
-                                allocations = {}
-                                for index, line in enumerate(detail["lines"]):
-                                    raw = self.form.get(f"allocation_{index}", "")
-                                    cents = aud_cents(raw) if raw != "" else 0
-                                    if cents:
-                                        allocations[line["invoice_line_uid"]] = cents
-                            formal_authority.record_payment(
-                                issued, self.form.get("payer_state"), amount, day,
-                                str(self.form.get("bank_reference") or ""), staged, allocations,
-                            )
+                        formal_authority.delivery(None,issued,day,staged,detail["payment_days"])
                     else:
                         raise ValueError("请选择有效的教育局发票操作。")
                 elif operation in {"authority-payment", "authority-reconcile"}:
@@ -31696,7 +32235,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                                 else confirmed_url(workflow.target))
                     return self.redirect(next_url)
                 return self.redirect(url + ("?invoice=" + quote(invoice["uid"], safe="") if invoice else ""))
-            if contract_only and terms:
+            if (contract_only and terms and not getattr(workflow, "payer_review_required", False)
+                    and self.query.get("payer_review") != ["1"]):
                 next_url = confirmed_url(workflow.target)
                 if (workflow.target[0] in {"school", "provider"}
                         and not workflow.invoice_billing_settings()["revision"]):
@@ -31711,11 +32251,20 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     payload = formal_authority.act_initial_pdf()
                     filename = "act-initial-invoice.pdf"
                 elif pdf_requested == "proof":
-                    if not isinstance(formal_authority, InstitutionInvoice) or not formal_authority.issued_uid():
-                        raise PermissionError("找不到该学校发票的凭证。")
-                    payload = formal_authority.proof_pdf(
-                        formal_authority.issued_uid(), (self.query.get("document") or [""])[0],
-                    )
+                    from revenue.school_commission_settlement import EVIDENCE
+                    from revenue.school_commission_settlement_views import href
+
+                    if not formal_authority or not formal_authority.issued_uid():
+                        raise PermissionError("找不到该发票的凭证。")
+                    issued = formal_authority.issued_uid()
+                    proof_uid = (self.query.get("document") or [""])[0]
+                    summary = formal_authority.detail(issued)["settlement"]
+                    proof = next((row for row in summary["payments"] if row["document_uid"]==proof_uid),None)
+                    if proof and proof["document_kind"]==EVIDENCE:
+                        return self.redirect(href("invoice",issued,evidence=proof_uid))
+                    if not (proof or summary["delivery"] and summary["delivery"]["document_uid"]==proof_uid):
+                        raise PermissionError("找不到该发票的凭证。")
+                    payload = formal_authority._document_pdf(proof_uid)
                     filename = "commission-evidence.pdf"
                 elif pdf_requested == "formal":
                     if not formal_authority or not formal_authority.issued_uid():
@@ -31760,26 +32309,288 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         form = self.form if error and operation in ("terms", "nsw-review") and not terms else None
         body = render_workflow(workflow, self.csrf, new_token(), analysis=analysis, terms=terms,
                                invoice=invoice, error=error, form=form, contract_only=contract_only,
+                               can_withdraw=can_review,
                                nsw_review=nsw_review, edit_nsw=(
                                    self.query.get("edit") == ["1"] or (bool(error) and operation == "nsw-review")
                                ),
                                settlement=settlement.summary() if settlement and not formal_authority else None,
                                formal_authority=({**formal_authority.view(),
-                                                  "can_issue": rehearsal or formal_production,
+                                                  "can_issue": can_review and (rehearsal or formal_production),
+                                                  "managed_review": True,
+                                                  "managed_cash": True,
+                                                  "approval": commission_invoice_review.approval(formal_authority)
+                                                  if not formal_authority.issued_uid() else None,
+                                                  "act_initial_mail": mail_status(connection, initial["document_uid"])
+                                                  if isinstance(formal_authority, AuthorityInvoice) and
+                                                  (initial := (formal_authority.act_stage() or {}).get("initial")) else None,
                                                   "act_lines": invoice["lines"],
                                                   "act_form_key": new_token(),
                                                   "act_stale": act_archive_stale,
                                                   "can_settle": rehearsal or (formal_production and pilot.stage == "settlement"),
                                                   "reminder_direct": reminder_direct,
-                                                  "can_send_original": can_send_original and
-                                                  isinstance(formal_authority, InstitutionInvoice) and
-                                                  workflow.target[0] == "school",
+                                                  "can_send_original": can_review and can_send_original,
                                                   "reminder_token": new_token(),
                                                   "reminder_mails": reminder_mail_history(connection, formal_authority.issued_uid())}
                                                  if formal_authority else None))
         return self.send_html(page("机构佣金草稿", body, self.user, self.csrf, REVENUE_MODULE_KEY, nas.status()),
                               HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK,
                               headers=[("Cache-Control", "private, no-store")], presentation_surface="desktop")
+
+    def revenue_school_invoice_corrections(self, method):
+        from revenue.school_invoice_corrections import SchoolInvoiceCorrections, href
+        from revenue.school_invoice_correction_views import render
+        from revenue.school_commencement import can_confirm_coe
+        from revenue.secure_storage import StorageUnavailable
+
+        if method not in ("GET", "POST"):
+            return self.error_page("不支持此请求方式。", HTTPStatus.METHOD_NOT_ALLOWED)
+        pilot = school_commission_authority(self.user, "contract-intake")
+        if not pilot or self.request_view_mode() == MOBILE_MODE:
+            return self.error_page("无权操作学校佣金发票更正。", HTTPStatus.FORBIDDEN)
+        target = (self.query.get("invoice") or [""])[0]
+        if not re.fullmatch(r"[a-zA-Z0-9-]{1,120}", target):
+            return self.error_page("请选择已签发的学校佣金发票。", HTTPStatus.BAD_REQUEST)
+        connection = db.connect()
+        try:
+            actor = int(self.user["id"])
+            if not can_confirm_coe(connection, actor):
+                raise PermissionError()
+            if method == "POST":
+                if pilot.stage not in ("invoicing", "settlement"):
+                    raise PermissionError()
+                self._begin_school_commission_write(connection, pilot, "contract-intake")
+            correction = SchoolInvoiceCorrections(RevenueRepository(connection), actor, pilot, target)
+            if method == "POST":
+                operation = self.form.get("operation")
+                if operation == "review":
+                    approval = correction.review(self.form)
+                    redirect = href(target, approval=approval["uid"])
+                elif operation == "post":
+                    correction.post(self.form.get("approval"))
+                    redirect = href(target)
+                elif operation == "receipt":
+                    correction.confirm_receipt(self.form)
+                    redirect = href(target)
+                else:
+                    raise ValueError("请选择有效的更正操作。")
+                connection.commit()
+                return self.redirect(redirect)
+            document = (self.query.get("document") or [""])[0]
+            preview = (self.query.get("preview") or [""])[0]
+            if document or preview:
+                body = correction.document(document) if document else correction.preview(preview)
+                self.send_response(HTTPStatus.OK)
+                for key, value in (("Content-Type", "application/pdf"), ("Content-Length", str(len(body))),
+                                   ("Content-Disposition", 'attachment; filename="school-commission-document.pdf"'),
+                                   ("Cache-Control", "private, no-store"), ("X-Content-Type-Options", "nosniff")):
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            approval_uid = (self.query.get("approval") or [""])[0]
+            approval = correction._approval(approval_uid) if approval_uid else None
+            body = render(correction, self.csrf, new_token(), approval)
+            return self.send_html(page("学校佣金发票更正", body, self.user, self.csrf, REVENUE_MODULE_KEY, nas.status()),
+                                  headers=[("Cache-Control", "private, no-store")], presentation_surface="desktop")
+        except PermissionError:
+            return self.error_page("仅 sonnyz 可以操作学校佣金发票更正。", HTTPStatus.FORBIDDEN)
+        except LookupError:
+            return self.error_page("找不到该发票、更正或原件。", HTTPStatus.NOT_FOUND)
+        except StorageUnavailable:
+            return self.error_page(StorageUnavailable.message, HTTPStatus.SERVICE_UNAVAILABLE)
+        except (ValueError, sqlite3.IntegrityError) as problem:
+            detail = str(problem)
+            message = detail if re.search(r"[一-鿿]", detail) else "记录已变更，请刷新后重新核对。"
+            return self.error_page(message, HTTPStatus.BAD_REQUEST)
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            db._release_connection(connection)
+
+    def revenue_school_commission_batch(self, method):
+        from revenue.school_commission_batch import ROOT, SchoolCommissionBatch
+        from revenue.school_commission_batch_views import href, render, template
+        from revenue.school_contract_storage import configured_contract_store
+        from revenue.secure_storage import StorageUnavailable
+
+        if method not in {"GET", "POST"}:
+            return self.error_page("不支持此请求方式。", HTTPStatus.METHOD_NOT_ALLOWED)
+        pilot = school_commission_authority(self.user, "contract-intake")
+        if not pilot or pilot.stage != "settlement" or self.request_view_mode() == MOBILE_MODE:
+            return self.error_page("当前账号或阶段未开放学校佣金批量对账。", HTTPStatus.FORBIDDEN)
+
+        uid = (self.query.get("batch") or [""])[0]
+        connection = db.connect()
+        error = ""
+        try:
+            service = SchoolCommissionBatch(RevenueRepository(connection), int(self.user["id"]), pilot.simulation)
+            if method == "POST":
+                try:
+                    self._begin_school_commission_write(connection, pilot, "contract-intake")
+                    operation = self.form.get("operation")
+                    if operation == "upload" and not uid:
+                        files = {}
+                        for file in self.files:
+                            if not file.filename:
+                                continue
+                            if file.field_name in files or file.field_name not in {"bank", "remittance", "attachment"}:
+                                raise ValueError("请为每种资料选择至多一个文件。")
+                            files[file.field_name] = file
+                        if "bank" not in files:
+                            raise ValueError("请选择银行流水 CSV。")
+                        result = service.upload(files["bank"], files.get("remittance"), files.get("attachment"),
+                                                configured_contract_store())
+                        uid = result["uid"]
+                    elif operation in {"confirm", "post"} and uid:
+                        line = self.form.get("line", "")
+                        if self.form.get("reviewed") != "1" or not re.fullmatch(r"[0-9]{1,4}", line):
+                            raise ValueError("请先核对银行流水、原件及分配。")
+                        token = self.form.get("idempotency_key")
+                        if operation == "confirm":
+                            service.confirm(uid, int(line), self.form.get("revision"), token)
+                        else:
+                            service.post(uid, int(line), self.form.get("match_uid"), token,
+                                         configured_contract_store())
+                    else:
+                        raise ValueError("请选择有效的批量对账操作。")
+                    connection.commit()
+                    return self.redirect(href(uid))
+                except (ValueError, sqlite3.IntegrityError) as problem:
+                    connection.rollback()
+                    error = (str(problem) if isinstance(problem, ValueError) and re.search(r"[一-鿿]", str(problem))
+                             else "流水已登记或记录有变更，请刷新后核对。")
+            else:
+                export = (self.query.get("template") or [""])[0]
+                original = (self.query.get("original") or [""])[0]
+                if export or original:
+                    if export:
+                        body = template(export)
+                        filename, mime = f"school-commission-{export}.csv", "text/csv"
+                    else:
+                        document = service.document(uid, original)
+                        body = configured_contract_store().read(Path(document["storage_path"]), document["sha256"],
+                                                                document["size_bytes"])
+                        mime = document["mime_type"]
+                        extension = {"text/csv": "csv", "application/pdf": "pdf"}[mime]
+                        filename = f"school-commission-{original}.{extension}"
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                    self.send_header("Cache-Control", "private, no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+            body = render(service, uid, self.csrf, new_token, error)
+            return self.send_html(page("学校佣金批量对账", body, self.user, self.csrf, REVENUE_MODULE_KEY, nas.status()),
+                                  HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK,
+                                  headers=[("Cache-Control", "private, no-store")], presentation_surface="desktop")
+        except LookupError:
+            return self.error_page("找不到批量对账记录或原件。", HTTPStatus.NOT_FOUND)
+        except PermissionError:
+            return self.error_page("仅指定佣金核对账号可打开本页。", HTTPStatus.FORBIDDEN)
+        except StorageUnavailable:
+            return self.error_page(StorageUnavailable.message, HTTPStatus.SERVICE_UNAVAILABLE)
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            db._release_connection(connection)
+
+    def revenue_school_commission_settlement(self, method):
+        from revenue.money import aud_cents
+        from revenue.school_commencement import can_confirm_coe
+        from revenue.school_commission_settlement import SchoolCommissionSettlement
+        from revenue.school_commission_settlement_views import href, render
+        from revenue.school_contract_storage import configured_contract_store
+        from revenue.secure_storage import StorageUnavailable
+        from revenue.uploads import stage_revenue_upload
+
+        if method not in {"GET","POST"}:
+            return self.error_page("不支持此请求方式。", HTTPStatus.METHOD_NOT_ALLOWED)
+        pilot = school_commission_authority(self.user,"contract-intake")
+        if not pilot or pilot.stage!="settlement" or self.request_view_mode()==MOBILE_MODE:
+            return self.error_page("当前账号或阶段未开放学校佣金收款。",HTTPStatus.FORBIDDEN)
+        kind = (self.query.get("kind") or [""])[0]
+        target = (self.query.get("target") or [""])[0]
+        if not re.fullmatch(r"[a-zA-Z0-9-]{1,120}",target):
+            return self.error_page("请选择学校发票或维州 RCTI。",HTTPStatus.BAD_REQUEST)
+        connection = db.connect()
+        error = ""
+        try:
+            actor = int(self.user["id"])
+            if not can_confirm_coe(connection,actor):
+                raise PermissionError()
+            if method=="POST":
+                self._begin_school_commission_write(connection,pilot,"contract-intake")
+            service = SchoolCommissionSettlement(RevenueRepository(connection),actor,pilot.simulation,kind,target)
+            if method=="POST":
+                try:
+                    action = self.form.get("operation")
+                    if self.form.get("reviewed")!="1":
+                        raise ValueError("请先核对付款方、银行流水及分配。")
+                    token = self.form.get("idempotency_key")
+                    receipt_uid = self.form.get("receipt_uid")
+                    allocations = {k.removeprefix("line:"):aud_cents(v) for k,v in self.form.items()
+                                   if k.startswith("line:") and v}
+                    if action=="reconcile":
+                        service.reconcile(self.form.get("revision"),self.form.get("reason"),token)
+                    elif action=="allocate":
+                        service.allocate(receipt_uid,allocations,token)
+                    elif action=="difference":
+                        service.review_difference(self.form.get("outcome"),self.form.get("reason"),token)
+                    elif action in {"receive","refund","clawback","adopt"}:
+                        proofs = [f for f in self.files if f.field_name=="proof" and f.filename]
+                        if len(proofs)!=1:
+                            raise ValueError("请上传一份银行交易凭证。")
+                        proof = stage_revenue_upload(None,proofs[0],{".pdf",".png",".jpg",".jpeg"},
+                                                      encrypted_store=configured_contract_store())
+                        facts = (aud_cents(self.form.get("amount")),self.form.get("day"),self.form.get("account"),
+                                 self.form.get("reference"),proof)
+                        if action=="receive":
+                            service.receive(*facts,allocations,token)
+                        elif action=="adopt":
+                            if allocations:
+                                raise ValueError("请先确认旧流水，再分配学生及期次。")
+                            service.adopt_vic(self.form.get("legacy_uid"),*facts,token)
+                        else:
+                            service.refund(receipt_uid,*facts,action,self.form.get("reason"),allocations,token)
+                    else:
+                        raise ValueError("请选择有效的银行交易操作。")
+                    connection.commit()
+                    return self.redirect(href(kind,target))
+                except (ValueError,sqlite3.IntegrityError) as problem:
+                    connection.rollback()
+                    error = (str(problem) if isinstance(problem,ValueError) and re.search(r"[一-鿿]",str(problem))
+                             else "流水已登记或记录有变更，请刷新后核对。")
+            if method=="GET" and (evidence := (self.query.get("evidence") or [""])[0]):
+                document = service.evidence(evidence)
+                body = configured_contract_store().read(Path(document["storage_path"]),document["sha256"],document["size_bytes"])
+                extension = {"application/pdf":"pdf","image/png":"png","image/jpeg":"jpg","text/csv":"csv"}[document["mime_type"]]
+                disposition = "attachment" if extension == "csv" else "inline"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type",document["mime_type"])
+                self.send_header("Content-Disposition",f'{disposition}; filename="commission-bank-evidence.{extension}"')
+                self.send_header("Cache-Control","private, no-store")
+                self.send_header("X-Content-Type-Options","nosniff")
+                self.send_header("Content-Length",str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = render(service,self.csrf,new_token(),error)
+            return self.send_html(page("学校佣金收款与核销",body,self.user,self.csrf,REVENUE_MODULE_KEY,nas.status()),
+                                  HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK,
+                                  headers=[("Cache-Control","private, no-store")],presentation_surface="desktop")
+        except LookupError:
+            return self.error_page("找不到相应的学校佣金、到账记录或凭证。",HTTPStatus.NOT_FOUND)
+        except PermissionError:
+            return self.error_page("仅指定佣金核对账号可打开本页。",HTTPStatus.FORBIDDEN)
+        except StorageUnavailable:
+            return self.error_page(StorageUnavailable.message,HTTPStatus.SERVICE_UNAVAILABLE)
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            db._release_connection(connection)
 
     def revenue_vic_rcti(self, method, contract_uid, uid=None):
         from revenue.institution_commission_draft import InstitutionCommissionDraft
@@ -31806,6 +32617,11 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             try:
                 if method == "POST":
                     operation = self.form.get("operation")
+                    if operation == "bank" and uid:
+                        from revenue.school_commission_settlement_views import href
+
+                        connection.rollback()
+                        return self.redirect(href("vic",uid))
                     if operation == "upload" and not uid:
                         pdfs = [f for f in self.files if f.field_name == "pdf" and f.filename]
                         details = [f for f in self.files if f.field_name == "students" and f.filename]
@@ -31872,16 +32688,6 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     elif operation == "confirm" and uid:
                         service.confirm(uid, str(self.form.get("digest") or ""), str(self.form.get("reason") or ""),
                                         self.form.get("reviewed")=="1", self.form.get("total_only")=="1")
-                    elif operation == "bank" and uid:
-                        receipts = [file for file in self.files if file.field_name == "receipt" and file.filename]
-                        if len(receipts) > 1:
-                            raise ValueError("每笔到账请选择一份收据。")
-                        receipt = (stage_revenue_upload(None, receipts[0], {".pdf", ".png", ".jpg", ".jpeg"},
-                                                        encrypted_store=configured_contract_store())
-                                   if receipts else None)
-                        service.record_bank_receipt(uid, self.form.get("received_on"), self.form.get("amount"),
-                                                    self.form.get("reviewed") == "1",
-                                                    self.form.get("idempotency_key"), receipt)
                     else:
                         raise ValueError("请选择对账页面的操作。")
                     connection.commit()
@@ -31899,7 +32705,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     mime, filename, disposition = "text/csv", "vic-rcti-student-template.csv", "attachment"
                 elif file_kind == "receipt" and record:
                     payment_uid = (self.query.get("payment") or [""])[0]
-                    receipt_id = next((item["receipt_id"] for item in record["bank"]
+                    receipt_id = next((item["receipt_id"] for item in record.get("legacy_bank_all",record["bank"])
                                        if item["uid"] == payment_uid), None)
                     if receipt_id is None:
                         return self.error_page("找不到该收据。", HTTPStatus.NOT_FOUND)
@@ -31937,7 +32743,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
                 return
             body = render(workflow, service, self.csrf, new_token(), record=record, error=error,
-                          batch_complete=(self.query.get("uploaded") or [""])[0].isdigit())
+                          batch_complete=(self.query.get("uploaded") or [""])[0].isdigit(), managed_cash=True)
             return self.send_html(page("维州 RCTI 对账", body, self.user, self.csrf, REVENUE_MODULE_KEY, nas.status()),
                                   HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK,
                                   headers=[("Cache-Control","private, no-store")], presentation_surface="desktop")
@@ -31959,6 +32765,25 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         document = db.one("SELECT * FROM revenue_documents WHERE uid=?", (document_uid,))
         if not document:
             return self.error_page("Revenue 文件不存在。", HTTPStatus.NOT_FOUND)
+        from revenue.kokos_intake import DOCUMENT_KINDS as KOKOS_DOCUMENT_KINDS
+        from revenue.master_agent_contracts import DOCUMENT as MASTER_AGENT_PRIVATE
+        from revenue.school_commission_history import DOCUMENT_KIND as SCHOOL_HISTORY_DOCUMENT, can_view_document
+
+        from revenue.school_commission_batch import DOCUMENT as SCHOOL_BATCH_DOCUMENT
+        from revenue.school_invoice_corrections import DOCUMENT as SCHOOL_CORRECTION_DOCUMENT
+
+        if document["document_kind"] in (*KOKOS_DOCUMENT_KINDS, SCHOOL_CORRECTION_DOCUMENT, SCHOOL_BATCH_DOCUMENT, MASTER_AGENT_PRIVATE):
+            return self.error_page("Revenue 文件不存在。", HTTPStatus.NOT_FOUND)
+        school_history = document["document_kind"]==SCHOOL_HISTORY_DOCUMENT
+        if school_history:
+            pilot = school_commission_authority(self.user,"contract-intake")
+            connection = db.connect()
+            try:
+                visible = pilot and can_view_document(connection,document_uid,pilot.simulation)
+            finally:
+                db._release_connection(connection)
+            if not visible or disposition!="download":
+                return self.error_page("请从历史学校佣金核对页面下载原件。",HTTPStatus.FORBIDDEN)
         if document["document_kind"] in {"historical_payment_evidence", "historical_external_receipt"}:
             from revenue.historical_receipts import can_view_evidence
             connection = db.connect()
@@ -32075,10 +32900,22 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     return self.error_page("无权限访问该文件。",HTTPStatus.FORBIDDEN)
             finally:
                 db._release_connection(connection)
+        from revenue.school_commencement import DOCUMENT_KIND as ATTENDANCE_DOCUMENT, can_read_school_evidence
+
+        if document["document_kind"] == ATTENDANCE_DOCUMENT:
+            connection = db.connect()
+            try:
+                visible = can_read_school_evidence(connection, document["id"])
+            finally:
+                db._release_connection(connection)
+            if not visible:
+                return self.error_page("该学生到校凭证当前不可访问。", HTTPStatus.FORBIDDEN)
         from revenue.first_year_tuition import COE_KIND, EVIDENCE_KINDS, OFFER_KIND, can_read_evidence
         from revenue.uploads import MIME_BY_EXTENSION
 
         extensions = {"application/pdf": ".pdf", "image/png": ".png", "image/jpeg": ".jpg"}
+        if school_history:
+            extensions["text/csv"] = ".csv"
         if document["document_kind"] in EVIDENCE_KINDS:
             required = "offers.manage" if document["document_kind"] == OFFER_KIND else (
                 "coe.manage" if document["document_kind"] == COE_KIND else None
@@ -61683,6 +62520,27 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     and (self.query.get("local_admission") or [""])[0] == "yes"
                 ),
             )
+            if can_access_revenue(self.user):
+                from revenue.operational_visibility import RevenueOperationalVisibility
+
+                connection = db.connect()
+                try:
+                    visible = RevenueOperationalVisibility(connection).case_predicate("c")
+                    cases = connection.execute(
+                        """SELECT c.uid, ac.sequence_no FROM revenue_commercial_cases c
+                            JOIN application_cycles ac ON ac.id=c.application_cycle_id AND ac.student_id=c.student_id
+                           WHERE c.student_id=? AND ac.education_stream='school_education'
+                             AND """ + visible + " ORDER BY ac.sequence_no DESC",
+                        (str(student_id),),
+                    ).fetchall()
+                finally:
+                    db._release_connection(connection)
+                if cases:
+                    links = "".join(
+                        f'<li><a href="{desktop_case_url(case["uid"])}#school-attendance">'
+                        f'申请周期 {int(case["sequence_no"])} · 学费与实际入学</a></li>' for case in cases
+                    )
+                    body += f'<section class="panel"><h2>财务档案</h2><ul>{links}</ul></section>'
         except (ValueError, sqlite3.Error):
             return self.error_page("学校关系暂不可用。", HTTPStatus.BAD_REQUEST)
         return self.send_html(
@@ -63603,8 +64461,9 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 and can_perform_revenue_action(self.user, "cases/tuition"))
 
     def student_commission_tuition(self, method, student_id):
-        from revenue.commission_tuition import can_confirm_tuition, save_review
+        from revenue.commission_tuition import save_review
         from revenue.commission_tuition_views import render_review
+        from revenue.school_commencement import can_confirm_coe
         from revenue.repository import IdempotencyConflict
 
         pilot = school_commission_authority(self.user, "contract-intake")
@@ -63624,11 +64483,18 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         connection = db.connect()
         try:
             body = render_review(connection, student_id, self.query, self.csrf, new_token(), pilot.simulation,
-                                 can_edit=can_confirm_tuition(connection,int(self.user["id"])))
+                                 can_edit=str(student_id)!="20260046" and can_confirm_coe(connection,int(self.user["id"])))
         finally:
             db._release_connection(connection)
         message, kind = self.message()
         return self.send_html(page("学生计佣学费", body, self.user, self.csrf, "students", nas.status(), message, kind))
+
+    def _student_commission_tuition_link(self, student_id):
+        if not self._can_correct_student_tuition() or not allowed(self.user,"coe.manage"):
+            return ""
+        if not school_commission_authority(self.user,"contract-intake"):
+            return ""
+        return f'<p><a href="/students/{student_id}/commission-tuition">核对学生计佣学费</a></p>'
 
     def student_intake_tuition_panel(self, student_id):
         if not self._can_correct_student_tuition():
@@ -63842,10 +64708,23 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         return "".join(panels)
 
     def offer_panel(self, student_id, offers):
+        from business_changes.snapshots import read_scope
+        from revenue.master_agent_contracts import agent_directory
+        from revenue.offer_agent_routing import channel_select, fields as submission_fields, records_for_student, suggest as suggest_submission
+
+        can_route = can_workflow_module_save(self.user, "Offer")
+        agents, saved_routes = [], {}
+        new_offer_channel = ""
+        if can_route:
+            with read_scope(db) as routing_db:
+                agents = agent_directory(routing_db)
+                saved_routes = records_for_student(routing_db, student_id)
+                default, _ = suggest_submission(routing_db, student_id)
+                automatic_label = "按学校和年级预选" if default == "pending" else "KOKOS（按规则预选）"
+                new_offer_channel = channel_select(agents, "", automatic_label=automatic_label)
         lifecycle_contexts = getattr(self, "_student_lifecycle_record_contexts", {})
         import offer_versions
         from tertiary_course_display import offer_course_annotations
-        from business_changes.snapshots import read_scope
         with read_scope(db) as connection:
             course_annotations = offer_course_annotations(connection, student_id, [offer['id'] for offer in offers])
             from offer_acceptance import active_final_offer_ids
@@ -64120,6 +64999,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 f'<label>有效期{crm_display_date_input("offer_expiry_date", offer["offer_expiry_date"], form_id)}</label>'
                 f'<label>接收定金<div class="money-input"><input type="number" step="0.01" name="deposit_amount" value="{esc(deposit_amount)}"><select name="deposit_currency">{currency_select}</select></div></label>'
                 f'{status_field}'
+                f'{submission_fields(agents, record=saved_routes.get(int(offer["id"]))) if can_route else ""}'
                 f'<div class="offer-card-save"><button class="secondary">保存</button><small class="inline-save-status" data-save-status></small></div>'
                 f'</form>{classification_form}<div class="offer-acceptance-actions">{accept_action}{version_actions}</div></div>'
                 f'<aside class="student-file-record-file">{file_preview}</aside>'
@@ -64157,11 +65037,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           <form class="material-upload-form" method="post" enctype="multipart/form-data" action="/students/{student_id}/offer">
             <input type="hidden" name="csrf" value="{esc(self.csrf)}"><input type="hidden" name="offer_status" value="received">
             {transfer_branch_field}
-            {material_upload_row('<input type="file" name="file" aria-label="选择 Offer" accept=".pdf,.docx,.txt,.jpg,.jpeg,.png" required>', '上传并识别')}
+            {material_upload_row('<input type="file" name="file" aria-label="选择 Offer" accept=".pdf,.docx,.txt,.jpg,.jpeg,.png" required>', '上传并识别', extra_controls=new_offer_channel)}
           </form>
           {('<div class="notice warn">历史入读依据的接受前状态尚未确认；请在 CoE 页面核对原件与关联，Offer 接受记录保留。</div>' if current_requires_history_review else '')}
           {resume_selection}
           {self.final_school_submission_panel(student_id)}
+          {self._student_commission_tuition_link(student_id)}
           {self.student_intake_tuition_panel(student_id)}
           {offer_cards}
           {offer_history}
@@ -64181,6 +65062,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             <label>币种<select name="deposit_currency"><option value="AUD">AUD</option><option value="CNY">CNY</option><option value="USD">USD</option></select></label>
             <label>状态<select name="offer_status"><option value="received" selected>received</option><option value="sent_to_parent">sent_to_parent</option><option value="signed">signed</option><option value="signed_received">signed_received</option><option value="cancelled">cancelled</option><option value="rejected">rejected</option><option value="expired">expired</option></select></label>
           </div>
+          {new_offer_channel}
           <div class="material-upload-with-dialog">{material_upload_row('<input type="file" name="file" aria-label="选择 Offer 文件（可选）" accept=".pdf,.docx,.txt,.jpg,.jpeg,.png">', '保存')}</div>
           <div class="dialog-actions"><button type="button" class="ghost" data-dialog-close>取消</button></div></form></dialog>
         """
@@ -73876,6 +74758,25 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     f'<label>{esc(target_label)}<input name="target_name_{index}" '
                     f'placeholder="可选，例如 CaulfieldGrammar"></label>'
                 )
+            offer_agent_fields = ""
+            if module == "Offer" and can_review_module_action(self.user, module, "confirm"):
+                from offer_acceptance import classify_offer_school
+                from revenue.master_agent_contracts import agent_directory
+                from revenue.offer_agent_routing import channel_select, suggest as suggest_submission
+
+                source_form = metadata.get("form") or {}
+                suggested = (extraction_data or {}).get("fields") or {}
+                institution = (suggested.get("school_name") or {}).get("value") or source_form.get("school_name", "")
+                grade = source_form.get("year_level") or (suggested.get("year_level") or {}).get("value") or ""
+                cycle = source_form.get("application_cycle_id") or None
+                with read_scope(db) as routing_db:
+                    school_id = classify_offer_school(routing_db,institution).school_id if institution else None
+                    selected, _ = suggest_submission(
+                        routing_db,student_id,cycle=cycle,school_id=school_id,year_level=grade,
+                        simulation=getattr(STAGING,"mode",None)!="production",
+                    )
+                    selected = source_form.get("submission_agent") or selected
+                    offer_agent_fields = channel_select(agent_directory(routing_db), selected, suffix=f"_{index}")
             cards.append(
                 f"""<article class="review-card upload-review-workbench upload-review-file-card" data-upload-review-workbench{local_review_attrs} style="--review-preview-fr: minmax(0, 1.65fr); --review-fields-fr: minmax(340px, .85fr);">
                   <section class="review-fields review-fields-workspace upload-review-file-meta upload-review-classification upload-review-human-input" data-review-fields-pane>
@@ -73888,6 +74789,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                     <label>DocumentType / 文件类型 <span class="required">(*)</span><select name="document_type_{index}" aria-required="true" data-document-type-select data-optional-document-types="{esc(optional_types)}"><option value="">请选择 DocumentType</option>{option_html_for_file}</select><small data-document-type-help>保存当前上传文件时必须选择 DocumentType，用于命名；不是说所有文件类型都必须上传。</small></label>
                     {target_field}
                     {extraction_html}
+                    {offer_agent_fields}
                     {intake_html}
                     <label>Notes<textarea name="notes_{index}" rows="2" placeholder="可选"></textarea></label>
                   </section>
@@ -74197,6 +75099,10 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 offer_classification = apply_offer_classification(
                     connection,business_record_id,school_name
                 )
+                if owned_connection is None:
+                    from revenue.offer_agent_routing import save as save_offer_submission
+                    save_offer_submission(connection,business_record_id,student_id,self.form,
+                                          int(self.user["id"]),lifecycle_stamp,suffix=f"_{index}")
                 if intake:
                     save_source(connection, "offer", business_record_id, student_id,
                                 offer_classification.school_id, intake, intake_upload,
@@ -75291,6 +76197,16 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             offer_classification = apply_offer_classification(
                 connection,record_id,school_name
             )
+            if "submission_agent" in self.form:
+                if transfer_branch_id is None and is_workflow_v2_active(connection):
+                    from reviewed_upload_workflow import bind_reviewed_offer
+                    bind_reviewed_offer(connection,student_id,record_id,self.form)
+                from revenue.offer_agent_routing import save as save_offer_submission, suggest as suggest_submission
+                route_form = self.form
+                if route_form["submission_agent"] == "":
+                    default, _ = suggest_submission(connection, student_id)
+                    route_form = {**route_form, "submission_agent": default}
+                save_offer_submission(connection,record_id,student_id,route_form,int(self.user["id"]),lifecycle_stamp)
             return record_id, offer_classification
         def audit_record(record_id, offer_classification):
             db.audit(self.user, "create", "offers", record_id, path, new_value=json.dumps(inferred, ensure_ascii=False))
@@ -75404,6 +76320,8 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             if "language_school_name" in self.form:
                 save_offer_language_school(connection, offer_id, student_id, self.form["language_school_name"])
             offer_classification = apply_offer_classification(connection, int(offer_id), school_name)
+            from revenue.offer_agent_routing import save as save_offer_submission
+            save_offer_submission(connection,int(offer_id),student_id,self.form,int(self.user["id"]),now_iso())
             return int(offer_id), offer_classification
         def audit_record(record_id, offer_classification):
             db.audit(self.user, "update", "offers", offer_id, new_value="offer_fields_updated")
