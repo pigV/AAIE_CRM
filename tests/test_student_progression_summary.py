@@ -165,7 +165,8 @@ class StudentProgressionSummaryTests(unittest.TestCase):
             summary,
             can_create=True,
         )
-        self.assertEqual(primary.label, "查看进行中升学")
+        self.assertEqual(primary.label, "建立升学记录")
+        self.assertEqual(primary.title, "查看进行中升学")
         self.assertEqual(primary.href, summary.action_href)
 
     def test_completed_history_shows_count_latest_school_and_date(self):
@@ -320,7 +321,7 @@ class StudentProgressionSummaryTests(unittest.TestCase):
         )
         self.assertTrue(action.enabled)
         self.assertEqual(
-            "/students/student-1/progression-cases#progression-case-create",
+            "/students/student-1/progression-cases#progression-create-case",
             action.href,
         )
 

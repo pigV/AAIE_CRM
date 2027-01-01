@@ -29,8 +29,9 @@ class RevenueViewTests(RevenueDatabaseFixture, unittest.TestCase):
                 {"key": "timeline_audit", "title": "时间线与审计", "rows": [{"event_type": "case_opened"}]},
             ],
             "payment_history": [
-                {"evidence_view_url": "/evidence", "receipt_view_url": "/receipt", "receipt_number": "R-123"},
-                {},
+                {"payment_uid": "first-payment", "evidence_view_url": "/evidence",
+                 "receipt_view_url": "/receipt", "receipt_number": "R-123"},
+                {"payment_uid": "second-payment"},
             ],
             "receipt_records": [{"view_url": "/receipt", "receipt_number": "R-123"}],
             "technical_information": {"case": {"uid": "internal-case-123"}},

@@ -335,15 +335,12 @@ def build_transfer_primary_action(
     if summary is None:
         return None
     if summary.state == "active" and summary.action_href:
-        return TransferPrimaryAction("继续办理转学", summary.action_href)
+        label = "开始转学办理" if can_create else "继续办理转学"
+        return TransferPrimaryAction(label, summary.action_href)
     if summary.state == "multiple" and summary.action_href:
-        return TransferPrimaryAction("查看进行中转学", summary.action_href)
-    if can_create and summary.creation_allowed:
-        return TransferPrimaryAction(
-            "建立转学记录",
-            f"/students/{summary.student_id}/transfer-cases#transfer-case-create",
-        )
-    if can_create and summary.state in {"empty", "contract_pending"}:
+        label = "开始转学办理" if can_create else "查看进行中转学"
+        return TransferPrimaryAction(label, summary.action_href)
+    if can_create:
         return TransferPrimaryAction(
             "开始转学办理",
             f"/students/{summary.student_id}/transfer-cases#transfer-v2-create",

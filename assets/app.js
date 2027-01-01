@@ -3682,8 +3682,25 @@
       } catch (_) {
         schools = [];
       }
-      const sync = () => {
-        const school = findSchoolRecord(schools, input.value, true);
+      const selectionMessage = input.dataset.schoolSelectionMessage;
+      const feedback = q("[data-school-selection-error]", picker);
+      const setError = (show) => {
+        input.setAttribute("aria-invalid", String(show));
+        if (feedback) feedback.hidden = !show;
+      };
+      const sync = ({ type } = {}) => {
+        let school = findSchoolRecord(schools, input.value, true);
+        if (selectionMessage) {
+          const entered = input.value.trim().toLowerCase();
+          const options = schools.filter(({ label, name }) =>
+            String(label || "").toLowerCase() === entered || String(name || "").toLowerCase() === entered
+          );
+          const exactLabels = options.filter(({ label }) => String(label || "").toLowerCase() === entered);
+          const matches = exactLabels.length ? exactLabels : options;
+          school = matches.length === 1 ? matches[0] : null;
+          input.setCustomValidity(school ? "" : selectionMessage);
+          setError(!school && (type === "change" || input.getAttribute("aria-invalid") === "true"));
+        }
         schoolId.value = school ? school.id : "";
         schoolName.value = school ? school.name : "";
         if (school && city && school.city_key) city.value = school.city_key;
@@ -3692,6 +3709,14 @@
       picker.dataset.initialized = "true";
       input.addEventListener("input", sync);
       input.addEventListener("change", sync);
+      if (selectionMessage) {
+        input.addEventListener("invalid", () => setError(true));
+        if (input.getAttribute("aria-invalid") === "true") {
+          input.setCustomValidity(selectionMessage);
+        } else {
+          sync();
+        }
+      }
     });
   };
   initTransferSchoolPickers();

@@ -197,17 +197,30 @@ def _upload_fields(case_id, role, application_id=None, *, return_section=None):
     return _hidden(context.form_values())
 
 
+SCHOOL_SELECTION_MESSAGES = {
+    "current_school_id": "请从学校库选择当前学校。",
+    "target_institution_id": "请从学校库选择目标学校。",
+}
+
+
 def _create_form(
     student_id, user, flags, csrf, staff_users, school_choices=(),
     *, entry_business_type="", entry_contract_id=None,
-    current_enrolment=None, contract_candidates=(),
+    current_enrolment=None, contract_candidates=(), values=None, school_errors=None,
 ):
     if not student_capabilities.can_create_progression_case(
         user, {"student_id": str(student_id)}, flags=flags
     ):
         return ""
+    values = values or {}
+    school_errors = school_errors or {}
+    idempotency_key = values.get("idempotency_key") or f"ui-progression-create-{uuid4().hex}"
+
+    def selected(field, value):
+        return " selected" if str(values.get(field, "")) == str(value) else ""
+
     owners = "".join(
-        f'<option value="{int(item["id"])}">'
+        f'<option value="{int(item["id"])}"{selected("owner_user_id", item["id"])}>'
         f'{_e(item.get("display_name") or item.get("username"))}</option>'
         for item in staff_users
     )
@@ -217,7 +230,12 @@ def _create_form(
         f'<input type="hidden" name="current_school_id" value="{_e(current_enrolment.get("school_id"))}">'
         f'<input type="hidden" name="current_school_name_snapshot" value="{_e(current_enrolment["school_name"])}">'
         if current_enrolment else transfer_case_views._school_picker(
-            school_choices, picker_id="progression-create-current-school"
+            school_choices, picker_id="progression-create-current-school",
+            selected_id=values.get("current_school_id"),
+            selected_name=values.get("current_school_name_snapshot", ""),
+            validation_message=SCHOOL_SELECTION_MESSAGES["current_school_id"],
+            error=school_errors.get("current_school_id", ""),
+            search_value=values.get("current_school_id_search", ""),
         )
     )
     target_picker = transfer_case_views._school_picker(
@@ -226,6 +244,11 @@ def _create_form(
         id_field="target_institution_id",
         name_field="target_institution_name_snapshot",
         context="target",
+        selected_id=values.get("target_institution_id"),
+        selected_name=values.get("target_institution_name_snapshot", ""),
+        validation_message=SCHOOL_SELECTION_MESSAGES["target_institution_id"],
+        error=school_errors.get("target_institution_id", ""),
+        search_value=values.get("target_institution_id_search", ""),
     )
     business_type = str(entry_business_type or "")
     contract_value = "" if entry_contract_id is None else str(int(entry_contract_id))
@@ -237,19 +260,19 @@ def _create_form(
       <div class="panel-head"><div><h3>建立升学记录</h3><p>建立后立即进入当前升学办理，并可继续添加目标学校。</p></div></div>
       <form method="post" action="/students/{_e(student_id)}/progression-cases" class="stack-form compact-case-create-form progression-create-form">
       <input type="hidden" name="csrf" value="{_e(csrf)}">
-      <input type="hidden" name="idempotency_key" value="ui-progression-create-{uuid4().hex}">
+      <input type="hidden" name="idempotency_key" value="{_e(idempotency_key)}">
       <label class="progression-business-field case-form-span-4">业务类型<select name="business_type" required><option value="">请选择</option><option value="higher_education"{' selected' if business_type == 'higher_education' else ''}>高等教育升学（无需合同）</option><option value="school_progression"{' selected' if business_type == 'school_progression' else ''}>中小学升学</option></select></label>
       <label class="progression-contract-field case-form-span-4">对应升学合同（可后续补齐）<select name="source_contract_id"><option value="">稍后建立或选择</option>{''.join(f'<option value="{int(item["id"])}"{" selected" if str(item["id"]) == contract_value else ""}>{_e(item["number"])} · 升学合同 · {_e(_contract_status_label(item["status"]))} · {_e(_contract_status_label(item["signing_status"]))}</option>' for item in contract_candidates)}</select><small>合同完整性是后续阶段的办理门禁，不阻止现在建立升学记录。</small></label>
       <div class="case-form-span-8 row-actions">{contract_links}</div>
-      <label class="progression-type-field case-form-span-4">升学路径<select name="progression_type"><option value="foundation">预科</option><option value="foundation_bachelor_package">预科加本科组合课程</option><option value="bachelor">本科</option><option value="diploma">文凭课程</option><option value="higher_education_pathway">其他高等教育路径</option><option value="other">中小学升学</option></select></label>
+      <label class="progression-type-field case-form-span-4">升学路径<select name="progression_type"><option value="foundation"{selected("progression_type", "foundation")}>预科</option><option value="foundation_bachelor_package"{selected("progression_type", "foundation_bachelor_package")}>预科加本科组合课程</option><option value="bachelor"{selected("progression_type", "bachelor")}>本科</option><option value="diploma"{selected("progression_type", "diploma")}>文凭课程</option><option value="higher_education_pathway"{selected("progression_type", "higher_education_pathway")}>其他高等教育路径</option><option value="other"{selected("progression_type", "other")}>中小学升学</option></select></label>
       <label class="progression-owner-field case-form-span-4">负责人<select name="owner_user_id" required>{owners}</select></label>
-      <label class="progression-year-field case-form-span-4">当前年级<select name="current_year_level" required><option value="secondary">高中</option><option value="foundation">预科</option><option value="diploma">文凭课程</option><option value="bachelor">本科</option><option value="postgraduate">研究生</option></select></label>
+      <label class="progression-year-field case-form-span-4">当前年级<select name="current_year_level" required><option value="secondary"{selected("current_year_level", "secondary")}>高中</option><option value="foundation"{selected("current_year_level", "foundation")}>预科</option><option value="diploma"{selected("current_year_level", "diploma")}>文凭课程</option><option value="bachelor"{selected("current_year_level", "bachelor")}>本科</option><option value="postgraduate"{selected("current_year_level", "postgraduate")}>研究生</option></select></label>
       <label class="progression-current-school-field case-form-span-8">当前学校{current_picker}</label>
-      <label class="progression-graduation-field case-form-span-4">预计毕业时间<input type="date" name="expected_graduation_date" required></label>
-      <label class="progression-course-field case-form-span-4">目标课程类型<select name="target_course_type"><option value="foundation">预科</option><option value="diploma">文凭课程</option><option value="bachelor">本科</option><option value="postgraduate">研究生课程</option><option value="secondary">中学课程</option><option value="other">其他</option></select></label>
+      <label class="progression-graduation-field case-form-span-4">预计毕业时间<input type="date" name="expected_graduation_date" value="{_e(values.get("expected_graduation_date"))}" required></label>
+      <label class="progression-course-field case-form-span-4">目标课程类型<select name="target_course_type"><option value="foundation"{selected("target_course_type", "foundation")}>预科</option><option value="diploma"{selected("target_course_type", "diploma")}>文凭课程</option><option value="bachelor"{selected("target_course_type", "bachelor")}>本科</option><option value="postgraduate"{selected("target_course_type", "postgraduate")}>研究生课程</option><option value="secondary"{selected("target_course_type", "secondary")}>中学课程</option><option value="other"{selected("target_course_type", "other")}>其他</option></select></label>
       <label class="progression-target-school-field case-form-span-8">第一所目标学校{target_picker}</label>
-      <label class="progression-start-field case-form-span-4">目标开学时间<input type="date" name="target_start_date" required></label>
-      <label class="progression-notes-field case-form-span-8">备注<textarea name="notes"></textarea></label>
+      <label class="progression-start-field case-form-span-4">目标开学时间<input type="date" name="target_start_date" value="{_e(values.get("target_start_date"))}" required></label>
+      <label class="progression-notes-field case-form-span-8">备注<textarea name="notes">{_e(values.get("notes"))}</textarea></label>
       <div class="case-form-actions case-form-span-12"><button class="primary">建立升学记录</button></div></form></section>'''
 
 
@@ -299,7 +322,7 @@ def _contract_gate_status(
 def render_progression_case_tab(
     database_path, student_id, user, flags, *, csrf, staff_users,
     school_choices=(), entry_business_type="", entry_contract_id=None,
-    connection=None,
+    connection=None, create_values=None, school_errors=None,
 ):
     service = ProgressionCaseService(database_path)
     try:
@@ -336,6 +359,7 @@ def render_progression_case_tab(
         entry_contract_id=entry_contract_id,
         current_enrolment=current_enrolment,
         contract_candidates=contract_candidates,
+        values=create_values, school_errors=school_errors,
     )
     header = render_workspace_header(
         eyebrow="升学办理",
@@ -346,6 +370,7 @@ def render_progression_case_tab(
     )
     tabs = render_workspace_tabs(
         namespace="progression-list",
+        active_key="create" if school_errors else "",
         tabs=(
             WorkspaceTab("active", "进行中", '<h2>进行中的升学记录</h2><p>已进入当前正式申请流程。</p><div class="case-grid">' + active_html + '</div>', panel_id="progression-active-cases"),
             WorkspaceTab("drafts", "升学草稿", '<h2>升学草稿</h2><div class="case-grid">' + draft_html + '</div>', panel_id="progression-draft-cases"),

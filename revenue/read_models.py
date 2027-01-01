@@ -1862,6 +1862,14 @@ class RevenueReadModels:
                   JOIN revenue_vic_rcti_bank b ON b.rcti_uid=r.uid AND b.simulation=0
                  WHERE s.simulation=0 AND r.details_confirmed=1
             """
+        from revenue.historical_receipts import available as historical_receipts_available
+        historical_activity = """
+                UNION ALL
+                SELECT h.commercial_case_id,p.confirmed_at
+                  FROM revenue_historical_receipts h
+                  JOIN revenue_payments p ON p.id=h.payment_id
+                 WHERE h.status='confirmed' AND p.status='confirmed'
+        """ if historical_receipts_available(self.connection) else ""
         rows = self.connection.execute(
             """WITH draft_invoice_lines AS (""" + _SCHOOL_DRAFT_INVOICE_LINES + """),
                activity(case_id, occurred_at) AS (
@@ -1927,7 +1935,7 @@ class RevenueReadModels:
                      JOIN revenue_payment_allocations a ON a.invoice_line_id=il.id
                      JOIN revenue_payments p ON p.id=a.payment_id AND p.status='confirmed'
                        AND p.payment_direction='received' AND p.counterparty_kind='institution'
-               """ + rcti_activity + refund_activity + """), latest AS (
+               """ + rcti_activity + refund_activity + historical_activity + """), latest AS (
                    SELECT case_id,occurred_at,julianday(occurred_at) activity_time,
                           ROW_NUMBER() OVER (
                               PARTITION BY case_id ORDER BY julianday(occurred_at) DESC, occurred_at DESC
@@ -1936,8 +1944,9 @@ class RevenueReadModels:
                     WHERE julianday(occurred_at) IS NOT NULL
                )
                SELECT c.id,c.uid,c.application_cycle_id,c.student_id,c.status,
-                      c.existing_aaie_k12,c.opened_at,c.closed_at,latest.occurred_at
+                      c.existing_aaie_k12,c.opened_at,c.closed_at,latest.occurred_at,ac.education_stream
                  FROM revenue_commercial_cases c JOIN latest ON latest.case_id=c.id AND latest.rank=1
+                 JOIN application_cycles ac ON ac.id=c.application_cycle_id
                 WHERE """ + self.visibility.case_predicate("c") + """
              ORDER BY latest.activity_time DESC,c.id DESC
                 LIMIT 10"""
@@ -1950,6 +1959,8 @@ class RevenueReadModels:
             item["intake"], item["intake_source"] = self._recent_case_intake(row, item["intake"])
             item["institution"], item["institution_source"] = self._recent_case_institution(row)
             item.update(self._recent_case_fees(row["id"]))
+            if row["education_stream"] == "higher_education" and item.get("client_service_fee") is None:
+                item["client_service_fee"] = {"received_cents": 0, "outstanding_cents": 0}
             contracts = self.connection.execute(
                 "SELECT * FROM contracts WHERE application_cycle_id=?",
                 (row["application_cycle_id"],),
@@ -2102,7 +2113,7 @@ class RevenueReadModels:
                 if possible_duplicate:
                     totals["possible_duplicate"] = True
                 result[group] = totals
-        from revenue.historical_receipts import reviews, summary
+        from revenue.historical_receipts import list_summary, reviews, summary
         cycle = self.connection.execute("SELECT application_cycle_id FROM revenue_commercial_cases WHERE id=?", (case_id,)).fetchone()
         for record in reviews(self.connection, cycle[0]) if cycle else []:
             if record["status"] == "cancelled": continue
@@ -2111,12 +2122,14 @@ class RevenueReadModels:
             key = "visa_service_fee" if visa_group else "client_service_fee"
             raw = (record["currency_code"] or "币种待核实") + (" " + format(record["actual_cents"] / 100, ",.2f") if record["actual_cents"] is not None else " 金额待核实")
             groups = (key, visa_group) if visa_group else (key,)
+            label = (list_summary(record) if record["status"] == "confirmed" and key == "client_service_fee"
+                     else summary(record))
             for group in groups:
                 if result.get(group) is not None:
-                    note = summary(record) + " · " + raw
+                    note = label + " · " + raw
                     result[group]["historical_note"] = "；".join(filter(None, (result[group].get("historical_note"), note)))
                 else:
-                    result[group] = {"received_cents":0,"outstanding_cents":0,"historical_label":summary(record)+" · "+raw}
+                    result[group] = {"received_cents":0,"outstanding_cents":0,"historical_label":label+" · "+raw}
         if other_count:
             result["other_fee_count"] = other_count
         return result

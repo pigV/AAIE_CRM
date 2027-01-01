@@ -94,7 +94,7 @@ class StudentDetailCaseCapabilityIntegrationTests(unittest.TestCase):
 
     def test_student_detail_top_tabs_exclude_case_tabs_but_lazy_urls_remain(self):
         source = Path("app.py").read_text(encoding="utf-8")
-        detail_start = source.index("    def student_detail(self, method, student_id):")
+        detail_start = source.index("    def student_detail(self, method, student_id,")
         detail_end = source.index("    def student_detail_lazy_panel(", detail_start)
         detail = source[detail_start:detail_end]
         self.assertNotIn("student_case_tab_descriptors", detail)
@@ -117,7 +117,7 @@ class StudentDetailCaseCapabilityIntegrationTests(unittest.TestCase):
 
     def test_student_detail_replaces_birth_date_fact_with_progression_summary(self):
         source = Path("app.py").read_text(encoding="utf-8")
-        detail_start = source.index("    def student_detail(self, method, student_id):")
+        detail_start = source.index("    def student_detail(self, method, student_id,")
         detail_end = source.index("    def student_detail_lazy_panel(", detail_start)
         detail = source[detail_start:detail_end]
         facts_start = detail.index('<div class="student-summary-facts">')
@@ -137,7 +137,7 @@ class StudentDetailCaseCapabilityIntegrationTests(unittest.TestCase):
 
     def test_progression_primary_action_changes_with_summary_state(self):
         source = Path("app.py").read_text(encoding="utf-8")
-        detail_start = source.index("    def student_detail(self, method, student_id):")
+        detail_start = source.index("    def student_detail(self, method, student_id,")
         detail_end = source.index("    def student_detail_lazy_panel(", detail_start)
         detail = source[detail_start:detail_end]
 

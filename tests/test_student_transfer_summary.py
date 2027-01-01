@@ -62,14 +62,22 @@ class StudentTransferSummaryTests(unittest.TestCase):
                 summary, can_create=False
             )
         )
+        for state in ("intake_pending", "contract_pending", "history"):
+            with self.subTest(state=state):
+                self.assertEqual(
+                    student_transfer_summary.build_transfer_primary_action(
+                        replace(summary, state=state), can_create=True
+                    ),
+                    preparation,
+                )
         summary = replace(summary, state="ready", creation_allowed=True)
         action = student_transfer_summary.build_transfer_primary_action(
             summary, can_create=True
         )
-        self.assertEqual(action.label, "建立转学记录")
+        self.assertEqual(action.label, "开始转学办理")
         self.assertEqual(
             action.href,
-            "/students/student-1/transfer-cases#transfer-case-create",
+            "/students/student-1/transfer-cases#transfer-v2-create",
         )
 
     def test_legacy_active_case_shows_current_target_next_step_and_direct_link(self):
@@ -169,7 +177,7 @@ class StudentTransferSummaryTests(unittest.TestCase):
         primary = student_transfer_summary.build_transfer_primary_action(
             summary, can_create=True
         )
-        self.assertEqual(primary.label, "查看进行中转学")
+        self.assertEqual(primary.label, "开始转学办理")
         self.assertEqual(primary.href, "/students/student-1/transfer-cases")
 
     def test_card_lists_every_transfer_newest_first_with_links_and_legacy_label(self):
@@ -270,7 +278,8 @@ class StudentTransferSummaryTests(unittest.TestCase):
         primary = student_transfer_summary.build_transfer_primary_action(
             summary, can_create=True
         )
-        self.assertIsNone(primary)
+        self.assertEqual(primary.label, "开始转学办理")
+        self.assertEqual(primary.href, "/students/student-1/transfer-cases#transfer-v2-create")
 
     def test_view_permission_is_required_and_create_permission_only_controls_create(self):
         self.assertIsNone(

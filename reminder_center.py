@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 from datetime import datetime
 from typing import Any, Iterable
@@ -106,7 +107,7 @@ def _create_from_event_legacy(connection, payload: dict[str, Any]) -> dict[str, 
     return result
 
 
-def create_from_event(database, payload: dict[str, Any]) -> dict[str, Any]:
+def create_from_event(database, payload: dict[str, Any], *, connection=None) -> dict[str, Any]:
     required = (
         "dedupe_key",
         "reminder_type",
@@ -134,7 +135,7 @@ def create_from_event(database, payload: dict[str, Any]) -> dict[str, Any]:
     reminder_datetime = str(payload.get("reminder_datetime") or due_datetime)
     due_date = str(payload.get("due_date") or due_datetime[:10])
 
-    with database.transaction() as connection:
+    with (database.transaction() if connection is None else nullcontext(connection)) as connection:
         if source_type == "contract" and reminder_type == "contract_sent":
             existing = connection.execute(
                 """SELECT * FROM reminders

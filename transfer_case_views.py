@@ -195,6 +195,9 @@ def _school_picker(
     id_field: str = "current_school_id",
     name_field: str = "current_school_name_snapshot",
     context: str = "current",
+    validation_message: str = "",
+    error: str = "",
+    search_value: str = "",
 ) -> str:
     choices = tuple(dict(item) for item in school_choices)
     datalist_id = f"{picker_id}-options"
@@ -208,19 +211,35 @@ def _school_picker(
         if str(item.get("id")) == str(selected_id or ""):
             selected_label = str(item.get("label") or item.get("name") or "")
             break
+    search_attrs = ""
+    feedback = ""
+    if validation_message:
+        feedback_id = f"{picker_id}-error"
+        search_attrs = (
+            f' name="{_esc(id_field)}_search" aria-describedby="{_esc(feedback_id)}"'
+            f' aria-invalid="{str(bool(error)).lower()}"'
+            f' data-school-selection-message="{_esc(validation_message)}"'
+        )
+        hidden = "" if error else " hidden"
+        feedback = (
+            f'<small class="field-error" id="{_esc(feedback_id)}" data-school-selection-error role="alert"'
+            f'{hidden}>{_esc(error or validation_message)}</small>'
+        )
+        if error:
+            selected_label = search_value or selected_name
     return (
         f'<div class="transfer-school-picker" data-transfer-school-picker '
         f'data-transfer-school-context="{_esc(context)}">'
         f'<input data-transfer-school-search list="{_esc(datalist_id)}" '
         f'value="{_esc(selected_label)}" placeholder="输入学校名称关键词" '
-        'autocomplete="off" required>'
+        f'autocomplete="off" required{search_attrs}>'
         f'<datalist id="{_esc(datalist_id)}">{options}</datalist>'
         f'<input type="hidden" name="{_esc(id_field)}" '
         f'data-transfer-school-id value="{_esc(selected_id)}">'
         f'<input type="hidden" name="{_esc(name_field)}" '
         f'data-transfer-school-name value="{_esc(selected_name)}">'
         f'<script type="application/json" data-transfer-school-options>{payload}</script>'
-        '</div>'
+        f'{feedback}</div>'
     )
 
 

@@ -66,7 +66,7 @@ def course_identity(row):
     return provider, course
 
 
-def read_course_evidence(connection, *, student_id=None, cycle_ids=()):
+def read_course_evidence(connection, *, student_id=None, cycle_ids=(), include_linked_higher_education=False):
     """Project saved uploads in ID order and retain records replaced by a later upload."""
     required = {"id", "student_id", "application_cycle_id", "document_kind", "file_path",
                 "coe_provider", "school_name", "coe_course", "coe_start_date"}
@@ -106,11 +106,20 @@ def read_course_evidence(connection, *, student_id=None, cycle_ids=()):
     if "voided_at" in documents:
         active.append("doc.voided_at IS NULL")
     doc_kind = "AND upper(d.document_type) IN ('COE','COE_CAAW')" if "document_type" in documents else ""
+    linked_higher_education = "0"
+    if include_linked_higher_education and has_he_links:
+        linked_higher_education = """EXISTS (
+            SELECT 1 FROM higher_education_applications a
+             WHERE a.id=he.application_id AND a.application_cycle_id=coe.application_cycle_id
+               AND a.is_current=1
+               AND lower(a.status) NOT IN ('withdrawn','cancelled','canceled','rejected','refused','declined')
+        )"""
     cursor = connection.execute(f"""
         SELECT coe.id, coe.student_id, coe.application_cycle_id, coe.coe_provider, coe.school_name,
                coe.coe_course, coe.coe_start_date, {stream} AS education_stream, {he_fields},
                {cycle_type} AS cycle_type, {successor} AS superseded_by_coe_id, {name} AS student_name_on_coe, {student_fields}, doc.id AS document_id,
-               ({' AND '.join(active)}) AS is_active, {explicit} AS explicit_replacement
+               ({' AND '.join(active)}) AS is_active, {explicit} AS explicit_replacement,
+               {linked_higher_education} AS linked_higher_education
           FROM coe_oshc coe
           {cycle_join} {student_join} {he_join}
           JOIN student_documents doc ON doc.id=(
@@ -131,8 +140,8 @@ def read_course_evidence(connection, *, student_id=None, cycle_ids=()):
             if row["is_active"]:
                 current.add(row["id"])
             continue
-        if row["cycle_type"] not in {"initial", None}:
-            # Transfer and progression already own explicit Branch/pathway links.
+        if row["cycle_type"] not in {"initial", None} and not row["linked_higher_education"]:
+            # Other transfer and progression evidence is owned by the branch/pathway.
             continue
         if not name_matches_student(
             row["student_name_on_coe"], row["passport_first_name"], row["passport_last_name"],

@@ -433,13 +433,18 @@ def build_progression_primary_action(
 ) -> ProgressionPrimaryAction | None:
     if summary is None:
         return None
-    if summary.state == "active" and summary.action_href:
-        return ProgressionPrimaryAction("继续办理升学", summary.action_href)
-    if summary.state == "draft" and summary.action_href:
-        return ProgressionPrimaryAction("继续准备升学", summary.action_href)
-    if summary.state == "multiple" and summary.action_href:
-        return ProgressionPrimaryAction("查看进行中升学", summary.action_href)
-    if can_create and summary.state in {"empty", "history"}:
+    if summary.action_href and summary.state in {"active", "draft", "multiple"}:
+        continuation = {
+            "active": "继续办理升学",
+            "draft": "继续准备升学",
+            "multiple": "查看进行中升学",
+        }[summary.state]
+        return ProgressionPrimaryAction(
+            "建立升学记录" if can_create else continuation,
+            summary.action_href,
+            title=continuation if can_create else None,
+        )
+    if can_create:
         gate = summary.contract_gate
         query = ""
         if gate is not None and (
@@ -453,7 +458,7 @@ def build_progression_primary_action(
             )
         return ProgressionPrimaryAction(
             "建立升学记录",
-            f"/students/{summary.student_id}/progression-cases{query}#progression-case-create",
+            f"/students/{summary.student_id}/progression-cases{query}#progression-create-case",
             title=(gate.label if gate is not None else None),
         )
     return None

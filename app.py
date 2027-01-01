@@ -2293,6 +2293,11 @@ REMINDER_TYPE_LABELS = {
     "oshc_expiry": "OSHC 到期提醒",
     "oshc_missing_expiry": "OSHC 信息提醒",
     "visa_expiry": "签证到期",
+    "planning_year7": "Year 7 中学申请",
+    "planning_foundation": "Foundation 预科申请",
+    "planning_bachelor": "Bachelor 本科申请",
+    "planning_master": "Master 硕士申请",
+    "planning_visa": "学生签证到期",
     "visa_missing_expiry": "签证信息提醒",
     "year_transition": "小学升中学提醒",
     "manual": "自定义提醒",
@@ -11742,8 +11747,22 @@ def run_reminder_engine():
                         "priority": "Urgent" if days <= 30 else "High", "due_datetime": row["visa_expiry_date"] + "T17:00:00",
                         "reminder_datetime": reminder_at, "source_type": "visa", "source_record_id": row["id"],
                     }) else 0
+    generated += reconcile_student_planning_reminders()
     db.set_setting("reminder_engine_last_run", now_iso(), None)
     return generated
+
+
+def reconcile_student_planning_reminders():
+    if SAFE_PRODUCTION_ACTIVE:
+        return 0
+    import student_planning as planning
+    with db.read_snapshot() as connection:
+        if not planning.available(connection):
+            return 0
+    with db.transaction() as connection:
+        return planning.sync_reminders(
+            db, connection, planning.today_in_melbourne(), now_iso(), planning.default_assignee(connection),
+        )
 
 
 def run_reminder_engine_if_due():
@@ -28172,6 +28191,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 (r"^/content/staging/(\d+)$", self.content_staging_detail),
                 (r"^/reminders$", self.reminders),
                 (r"^/reminders/settings$", self.reminder_settings),
+                (r"^/reminders/student-planning$", self.student_planning),
                 (r"^/reminders/(\d+)/(complete|dismiss|snooze|cancel|copy-to-mine|open|defer)$", self.reminder_action),
                 (r"^/students$", self.students),
                 (r"^/students/withdrawn-applications$", self.withdrawn_applications),
@@ -56804,6 +56824,62 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         finally:
             db._release_connection(connection)
 
+    def student_planning(self, method):
+        import student_planning as planning
+        from student_planning_views import href, render
+
+        if not self.require("students.view"):
+            return
+        if not can_reminder_action(self.user, "view"):
+            return self.deny_module_access("reminders")
+        if not planning.available(db.connect()):
+            return self.error_page("升学与签证统计暂不可用。", HTTPStatus.SERVICE_UNAVAILABLE)
+
+        today = planning.today_in_melbourne()
+        can_edit = can_reminder_action(self.user, "edit")
+        can_edit_profile = can_edit_student_profile(self.user)
+        include_visa = can_access_module(self.user, "visa")
+        default_owner = planning.default_assignee(db.connect())
+        if method == "POST":
+            sid = form_text_value(self.form, "student_id")
+            kind = form_text_value(self.form, "kind")
+            action = form_text_value(self.form, "action")
+            if action == "profile":
+                if not can_edit_profile:
+                    return self.deny_module_access("students")
+            elif action != "followup" or not can_edit or (kind == "visa" and not include_visa):
+                return self.deny_module_access("reminders")
+            target = href(kind=kind, student=sid)
+            try:
+                with db.transaction() as connection:
+                    student = planning.load_students(connection, today, sid).get(sid)
+                    if not student:
+                        raise ValueError("学生档案不存在。")
+                    now = now_iso()
+                    actor = self.user["id"]
+                    if action == "profile":
+                        planning.save_profile(connection, student, self.form, actor, now)
+                    else:
+                        plan = student["plans"].get(kind)
+                        if not plan or form_text_value(self.form, "plan_key") != plan.key:
+                            raise ValueError("计划来源已变化，请重新核对。")
+                        planning.save_followup(connection, plan, self.form, actor, now)
+                    planning.sync_reminders(db, connection, today, now, default_owner, student_id=sid)
+            except ValueError as exc:
+                return self.flash_redirect(target, str(exc), "error")
+            return self.flash_redirect(target, "已保存。")
+
+        query = {key: values[0] for key, values in self.query.items() if values}
+        with db.read_snapshot() as connection:
+            body = render(
+                connection, planning.load_students(connection, today),
+                planning.load_followups(connection), planning.active_users(connection),
+                default_owner, today, query, self.csrf, can_edit=can_edit,
+                can_edit_profile=can_edit_profile, include_visa=include_visa,
+            )
+        message, kind = self.message()
+        return self.send_html(page("升学与签证统计", body, self.user, self.csrf, "reminders", nas.status(), message, kind))
+
     def reminders(self, method):
         if method == "POST":
             if not can_reminder_action(self.user, "create"):
@@ -56906,10 +56982,14 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             for kind in REMINDER_CREATE_TYPES
         )
         settings_link = '<a class="secondary button-link" href="/reminders/settings">提醒规则设置</a>' if can_reminder_action(self.user, "manage_rules") else ""
+        planning_link = (
+            '<a class="secondary button-link" href="/reminders/student-planning">升学与签证统计</a>'
+            if allowed(self.user, "students.view") else ""
+        )
         body = f"""
         <div class="reminders-page">
         {popup_html}
-        <section class="panel reminder-hero"><div class="panel-head"><div><h2>提醒中心</h2><p>集中管理自动提醒和员工自定义提醒。</p></div><div class="row-actions">{settings_link}</div></div>
+        <section class="panel reminder-hero"><div class="panel-head"><div><h2>提醒中心</h2><p>集中管理自动提醒和员工自定义提醒。</p></div><div class="row-actions">{planning_link}{settings_link}</div></div>
           <div class="reminder-tabs">{tab_links}</div>
         </section>
         {self._school_commission_reminder_center()}
@@ -57064,8 +57144,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
                 "reminder_contract_repeat_every_days": "2", "reminder_offer_enabled": "false",
                 "reminder_offer_days_before_expiry": "14,7,3,1", "reminder_oshc_enabled": "false",
                 "reminder_oshc_days_before_expiry": "30", "reminder_visa_enabled": "false",
-                "reminder_visa_days_before_expiry": "180,90,30,14", "reminder_year_transition_enabled": "false",
-                "reminder_year_transition_level": "Year 6", "reminder_year_transition_months_before": "6,3",
+                "reminder_visa_days_before_expiry": "180,90,30,14",
             }
             values = {}
             for key, default in keys.items():
@@ -57085,7 +57164,12 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             <div class="reminder-settings-section panel"><div class="reminder-settings-section-header"><h2>Offer 过期提醒</h2><span class="reminder-settings-note">已生效</span></div><label class="reminder-settings-enabled choice wide"><input type="checkbox" name="reminder_offer_enabled" value="true" {checked("reminder_offer_enabled")}><span>启用</span></label><label class="reminder-settings-field">到期前天数<input name="reminder_offer_days_before_expiry" value="{esc(db.setting("reminder_offer_days_before_expiry", "14,7,3,1"))}"></label></div>
             <div class="reminder-settings-section panel"><div class="reminder-settings-section-header"><h2>OSHC 到期提醒</h2><span class="reminder-settings-note">已生效</span></div><label class="reminder-settings-enabled choice wide"><input type="checkbox" name="reminder_oshc_enabled" value="true" {checked("reminder_oshc_enabled")}><span>启用</span></label><label class="reminder-settings-field">到期前天数<input name="reminder_oshc_days_before_expiry" value="{esc(db.setting("reminder_oshc_days_before_expiry", "30"))}"><span class="reminder-settings-note">当前只使用第一个天数。</span></label></div>
             <div class="reminder-settings-section panel"><div class="reminder-settings-section-header"><h2>签证到期提醒</h2><span class="reminder-settings-note">已生效</span></div><label class="reminder-settings-enabled choice wide"><input type="checkbox" name="reminder_visa_enabled" value="true" {checked("reminder_visa_enabled")}><span>启用</span></label><label class="reminder-settings-field">到期前天数<input name="reminder_visa_days_before_expiry" value="{esc(db.setting("reminder_visa_days_before_expiry", "180,90,30,14"))}"></label></div>
-            <div class="reminder-settings-section reminder-settings-unimplemented panel"><div class="reminder-settings-section-header"><h2>小学升中学提醒</h2><span>仅保存</span></div><label class="reminder-settings-enabled choice wide"><input type="checkbox" name="reminder_year_transition_enabled" value="true" {checked("reminder_year_transition_enabled")}><span>启用</span></label><label class="reminder-settings-field">触发年级<input name="reminder_year_transition_level" value="{esc(db.setting("reminder_year_transition_level", "Year 6"))}"></label><label class="reminder-settings-field">入读前月数<input name="reminder_year_transition_months_before" value="{esc(db.setting("reminder_year_transition_months_before", "6,3"))}"><span class="reminder-settings-note">当前仅保存设置，尚未接入自动生成。</span></label></div>
+            <div class="reminder-settings-section panel">
+              <div class="reminder-settings-section-header"><h2>升学与学生签证规划提醒</h2><span class="reminder-settings-note">自动生成</span></div>
+              <p>Year 6、Year 11 和 Year 12 分别进入 Year 7、Foundation 和 Bachelor 规划，默认在申请学年前一年提醒。</p>
+              <p>硕士申请按本科预计毕业日计算，学生签证规划按到期日计算，默认提前一年提醒。可在规划页调整单个学生的跟进日期。</p>
+              <a class="secondary button-link" href="/reminders/student-planning">打开升学与签证规划</a>
+            </div>
             <div class="reminder-settings-save-panel panel"><div><h2>保存</h2><p>面试提醒 MVP 通过自定义提醒创建；后续增加面试字段后可接入自动规则。</p></div><button class="primary">保存提醒规则</button></div>
           </form>
         </section>
@@ -57707,9 +57791,6 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         if consultant_filter:
             where_parts.append("s.consultant_id=?")
             params.append(consultant_filter)
-        if year_filter:
-            where_parts.append("(s.current_year_level=? OR s.applying_year_level=?)")
-            params.extend([year_filter, year_filter])
         if contract_filter:
             where_parts.append("EXISTS (SELECT 1 FROM contracts c WHERE c.student_id=s.student_id AND c.contract_status=?)")
             params.append(contract_filter)
@@ -57734,7 +57815,17 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
             params,
         )
         from business_changes.snapshots import read_scope
+        from student_planning import grade_filter_values, today_in_melbourne
         with read_scope(db) as summary_connection:
+            grades_by_student = (
+                grade_filter_values(summary_connection, today_in_melbourne())
+                if year_filter or not fragment_only else {}
+            )
+            if year_filter:
+                rows_data = [
+                    row for row in rows_data
+                    if year_filter in grades_by_student.get(row["student_id"], ())
+                ]
             summary_map = load_student_management_summary_map(
                 summary_connection, [row["student_id"] for row in rows_data]
             )
@@ -57890,8 +57981,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         consultants = db.all("SELECT id,display_name FROM users WHERE is_active=1 AND deleted_at IS NULL ORDER BY display_name")
         consultant_options = '<option value="">全部顾问</option>' + consultant_select_options(consultants, consultant_filter, include_blank=False)
         year_values = sorted({
-            value for row in db.all("SELECT current_year_level,applying_year_level FROM students WHERE deleted_at IS NULL")
-            for value in (row["current_year_level"], row["applying_year_level"]) if value
+            value for grades in grades_by_student.values() for value in grades if value
         })
         year_options = '<option value="">全部年级</option>' + "".join(
             f'<option value="{esc(value)}" {"selected" if year_filter == value else ""}>{esc(value)}</option>'
@@ -58760,30 +58850,67 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         student = self.student_capability_subject(student_id)
         if not student:
             return self.error_page("学生不存在", HTTPStatus.NOT_FOUND)
-        if method == "GET":
-            if not student_capabilities.can_view_progression_cases(self.user, student, flags=flags):
-                return self.error_page("无权限查看升学Case。", HTTPStatus.FORBIDDEN)
+        def render_form(*, values=None, errors=None):
+            values = values or {}
+            query_business = str((self.query.get("business_type") or [""])[0])
+            query_contract = str((self.query.get("source_contract_id") or [""])[0])
+            contract = values.get("source_contract_id", query_contract)
             body = progression_case_views.render_progression_case_tab(
                 db.path, str(student_id), self.user, flags,
                 csrf=self.csrf, staff_users=self.progression_case_staff_users(),
-                school_choices=self.progression_case_school_choices(),
-                entry_business_type=str((self.query.get("business_type") or [""])[0]),
-                entry_contract_id=self.transfer_case_optional_id(
-                    str((self.query.get("source_contract_id") or [""])[0])
-                ),
+                school_choices=school_choices,
+                entry_business_type=values.get("business_type", query_business),
+                entry_contract_id=int(contract) if contract.isascii() and contract.isdecimal() else None,
+                create_values=values, school_errors=errors,
             )
             return self.send_html(
                 page("升学Case", body, self.user, self.csrf, "students", nas.status()),
+                status=HTTPStatus.BAD_REQUEST if errors else HTTPStatus.OK,
                 headers=[("Cache-Control", "no-store")],
             )
+
+        if method == "GET":
+            if not student_capabilities.can_view_progression_cases(self.user, student, flags=flags):
+                return self.error_page("无权限查看升学Case。", HTTPStatus.FORBIDDEN)
+            school_choices = self.progression_case_school_choices()
+            return render_form()
         if not student_capabilities.can_create_progression_case(self.user, student, flags=flags):
             return self.error_page("无权限创建升学Case。",HTTPStatus.FORBIDDEN)
-        allowed={"csrf","idempotency_key","business_type","source_contract_id","progression_type","owner_user_id","current_school_id","current_school_name_snapshot","current_year_level","expected_graduation_date","target_course_type","target_institution_id","target_institution_name_snapshot","target_start_date","notes"}
+        allowed={"csrf","idempotency_key","business_type","source_contract_id","progression_type","owner_user_id","current_school_id","current_school_id_search","current_school_name_snapshot","current_year_level","expected_graduation_date","target_course_type","target_institution_id","target_institution_id_search","target_institution_name_snapshot","target_start_date","notes"}
         if set(self.form)-allowed: return self.error_page("包含未允许字段。",HTTPStatus.BAD_REQUEST)
+        values = {key: form_text_value(self.form, key) for key in allowed}
+        school_choices = self.progression_case_school_choices()
+        schools = {str(school["id"]): school for school in school_choices}
+        from business_changes.snapshots import read_scope
+        from student_lifecycle.contract_selector import load_optional_current_for_display
+        from student_lifecycle.contract_selector import ContractSelectorSchemaUnavailable
+        with read_scope(db) as connection:
+            try:
+                current = load_optional_current_for_display(connection, student_id=student_id)
+            except ContractSelectorSchemaUnavailable:
+                return self.error_page("当前学校资料暂不可用。", HTTPStatus.BAD_REQUEST)
+        if current:
+            values["current_school_id"] = str(current["school_id"] or "")
+            values["current_school_name_snapshot"] = current["school_name"]
+        errors = {}
+        for key, name_field in (
+            ("current_school_id", "current_school_name_snapshot"),
+            ("target_institution_id", "target_institution_name_snapshot"),
+        ):
+            if key == "current_school_id" and current:
+                continue
+            school = schools.get(values[key])
+            typed = values[f"{key}_search"].strip().casefold()
+            if school and (not typed or typed in {school["name"].casefold(), school["label"].casefold()}):
+                values[name_field] = school["name"]
+            else:
+                errors[key] = progression_case_views.SCHOOL_SELECTION_MESSAGES[key]
+        if errors:
+            return render_form(values=values, errors=errors)
         try:
             service=ProgressionCaseService(db.path)
             created=service.create_case(student_id=str(student_id),actor_user_id=int(self.user["id"]),actor_permissions=get_permissions(self.user),flags=flags,
-                business_type=form_text_value(self.form,"business_type") or None,source_contract_id=self.transfer_case_optional_id(form_text_value(self.form,"source_contract_id")),progression_type=form_text_value(self.form,"progression_type"),owner_user_id=self.transfer_case_optional_id(form_text_value(self.form,"owner_user_id")),current_school_id=self.transfer_case_optional_id(form_text_value(self.form,"current_school_id")),current_school_name_snapshot=form_text_value(self.form,"current_school_name_snapshot"),current_year_level=form_text_value(self.form,"current_year_level"),expected_graduation_date=form_text_value(self.form,"expected_graduation_date"),target_course_type=form_text_value(self.form,"target_course_type"),target_institution_id=self.transfer_case_optional_id(form_text_value(self.form,"target_institution_id")),target_institution_name_snapshot=form_text_value(self.form,"target_institution_name_snapshot"),target_start_date=form_text_value(self.form,"target_start_date"),notes=form_text_value(self.form,"notes") or None,idempotency_key=form_text_value(self.form,"idempotency_key"))
+                business_type=form_text_value(self.form,"business_type") or None,source_contract_id=self.transfer_case_optional_id(form_text_value(self.form,"source_contract_id")),progression_type=form_text_value(self.form,"progression_type"),owner_user_id=self.transfer_case_optional_id(form_text_value(self.form,"owner_user_id")),current_school_id=self.transfer_case_optional_id(values["current_school_id"]),current_school_name_snapshot=values["current_school_name_snapshot"],current_year_level=form_text_value(self.form,"current_year_level"),expected_graduation_date=form_text_value(self.form,"expected_graduation_date"),target_course_type=form_text_value(self.form,"target_course_type"),target_institution_id=self.transfer_case_optional_id(values["target_institution_id"]),target_institution_name_snapshot=values["target_institution_name_snapshot"],target_start_date=form_text_value(self.form,"target_start_date"),notes=form_text_value(self.form,"notes") or None,idempotency_key=form_text_value(self.form,"idempotency_key"))
             self.progression_audit("progression_case_created",student_id,created.case_id,{"sequence_no":created.sequence_no})
         except (ProgressionCaseError,ValueError,sqlite3.IntegrityError) as error: return self.progression_case_route_error(error)
         return self.flash_redirect(
@@ -63153,10 +63280,16 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
         step_start = time.perf_counter()
         visible_account_password = student_account_password(student_id)
         service_label = STUDENT_APPLICATION_SERVICES[student_application_service(data)]
+        from student_planning import current_grade_for_student, today_in_melbourne
+        current_grade = current_grade_for_student(db.connect(), student_id, today_in_melbourne())
+        if current_grade:
+            grade_html = f'<div class="detail-item"><span>当前年级（自动计算）</span><strong>{esc(current_grade)}</strong></div>'
+        else:
+            grade_html = ""
         section_html = [
             '<section class="detail-section"><div class="detail-grid">'
             f'<div class="detail-item"><span>办理类型</span><strong>{esc(service_label)}</strong></div>'
-            '</div></section>'
+            f'{grade_html}</div></section>'
         ]
         if data.get("requires_parent_accompaniment") == "是":
             section_html.append('<section class="detail-section"><p>有陪读需求：请在签证案件及收费档案查看对应家长的办理情况。</p></section>')
@@ -89101,6 +89234,7 @@ def start_application_status_reconciliation():
             )
 
     tick = optional_business_task(reconcile, lambda: APP_WRITE_GATE)
+    planning_tick = optional_business_task(reconcile_student_planning_reminders, lambda: APP_WRITE_GATE)
 
     def worker():
         while not stop.wait(APPLICATION_STATUS_RECONCILIATION_SECONDS):
@@ -89110,6 +89244,12 @@ def start_application_status_reconciliation():
                     append_service_log("admin", "application_status_reconciled", linked=linked)
             except Exception as exc:
                 append_service_log("admin", "application_status_reconciliation_error", repr(exc))
+            try:
+                generated = planning_tick()
+                if generated:
+                    append_service_log("admin", "student_planning_reminders_generated", generated=generated)
+            except Exception as exc:
+                append_service_log("admin", "student_planning_reconciliation_error", repr(exc))
 
     threading.Thread(target=worker, name="application-status-reconciliation", daemon=True).start()
     return stop

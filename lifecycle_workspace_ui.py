@@ -110,7 +110,7 @@ def render_lifecycle_stepper(
 
 
 def render_workspace_tabs(
-    *, tabs: Sequence[WorkspaceTab], namespace: str, legacy_namespace: str = ""
+    *, tabs: Sequence[WorkspaceTab], namespace: str, legacy_namespace: str = "", active_key: str = ""
 ) -> str:
     safe_namespace = "".join(
         character for character in str(namespace) if character.isalnum() or character in "-_"
@@ -121,8 +121,9 @@ def render_workspace_tabs(
     )
     buttons = []
     panels = []
+    active_key = active_key if any(tab.key == active_key for tab in tabs) else ""
     for index, tab in enumerate(tabs):
-        selected = index == 0
+        selected = tab.key == active_key if active_key else index == 0
         safe_key = "".join(
             character for character in str(tab.key) if character.isalnum() or character in "-_"
         ) or f"tab-{index + 1}"
