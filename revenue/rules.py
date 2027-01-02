@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from revenue.money import allocate_cents, apply_basis_points
+from revenue.money import allocate_cents, apply_basis_points, commission_gst_amounts
 
 
 class ClientFeePolicy:
@@ -83,17 +83,20 @@ class FeeRuleEvaluator:
 class CommissionRuleEvaluator:
     """Evaluates normalized rate instalments without floating-point arithmetic."""
 
-    def calculate(self, commissionable_cents: int, instalments: list[dict]) -> list[dict]:
+    def calculate(self, commissionable_cents: int, instalments: list[dict], *, gst_mode=None) -> list[dict]:
         result = []
         for term in sorted(instalments, key=lambda row: int(row["instalment_no"])):
-            net = apply_basis_points(commissionable_cents, int(term["rate_basis_points"]))
-            net += int(term.get("fixed_cents") or 0)
-            gst = apply_basis_points(net, int(term.get("gst_basis_points", 1000)))
-            result.append({
-                "instalment_no": int(term["instalment_no"]),
-                "academic_period": str(term["academic_period"]),
-                "net_cents": net, "gst_cents": gst, "gross_cents": net + gst,
-            })
+            amount = apply_basis_points(commissionable_cents, int(term["rate_basis_points"]))
+            amount += int(term.get("fixed_cents") or 0)
+            if gst_mode is not None:
+                amounts = commission_gst_amounts(amount, gst_mode)
+            else:
+                if term.get("fixed_cents") is not None and "gst_basis_points" not in term:
+                    raise ValueError("固定金额佣金须确认 GST。")
+                gst = apply_basis_points(amount, int(term.get("gst_basis_points", 1000)))
+                amounts = {"net_cents": amount, "gst_cents": gst, "gross_cents": amount + gst}
+            result.append({"instalment_no": int(term["instalment_no"]),
+                           "academic_period": str(term["academic_period"]), **amounts})
         return result
 
     def select_scope(self, scopes: list[dict], facts: dict) -> dict | None:

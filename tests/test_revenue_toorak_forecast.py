@@ -118,7 +118,7 @@ class ToorakForecastTests(RevenueDatabaseFixture, unittest.TestCase):
         today = date.today()
         self.c.execute("UPDATE revenue_commencement_facts SET actual_commencement_date=?",
                        ((today - timedelta(days=1)).isoformat(),))
-        with self.assertRaisesRegex(ValueError,"实际开学日"):
+        with self.assertRaisesRegex(ValueError, "计佣开课日须匹配唯一已激活的学校佣金合同"):
             self.call("preview_toorak_forecast", case, form)
         self.c.execute("UPDATE revenue_commencement_facts SET actual_commencement_date=?", (today.isoformat(),))
         preview = self.call("preview_toorak_forecast", case, form)

@@ -467,7 +467,9 @@ def save_coe_courses(connection, student_id, coe_id, entries, staged, actor, *, 
                                           (course['enrolment_component_id'],)).fetchone()
             if not component or component['commercial_case_id']!=case['id'] or component['status']!='active':
                 raise ValueError('课程入学项目已变化，请重新核对。')
-            snapshot=canonical_json({'coe':coe_snapshot(coe),'values':entry})
+            snapshot=canonical_json({'coe':coe_snapshot(coe),'values':entry,
+                                     **({'review_provider_evidence':review_provider_evidence}
+                                        if review_provider_evidence and kind=='language' else {})})
             old_evidence=connection.execute('SELECT evidence_snapshot FROM revenue_school_course_evidence WHERE course_id=? AND coe_oshc_id=? AND document_id=?',
                                             (course['id'],coe_id,document_id)).fetchone()
             if old_evidence and old_evidence[0]!=snapshot:

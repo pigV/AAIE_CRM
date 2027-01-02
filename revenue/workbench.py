@@ -144,6 +144,12 @@ class RevenueWorkbench:
         commencement = self._by_ids(
             "revenue_commencement_facts", "enrolment_component_id", component_ids
         )
+        from revenue.school_commencement import eligible_documents, matching_enrolments, school_courses_for_confirmation
+
+        school_courses = school_courses_for_confirmation(self.connection, case_id)
+        for course in school_courses:
+            course["enrolments"] = matching_enrolments(self.connection, course)
+        attendance_documents = eligible_documents(self.connection, student_id) if school_courses else []
         commissions = self._rows(
             """SELECT l.* FROM revenue_commission_lines l WHERE l.commercial_case_id=?
                AND NOT EXISTS (SELECT 1 FROM revenue_rule_snapshots s WHERE s.id=l.rule_snapshot_id
@@ -321,10 +327,16 @@ class RevenueWorkbench:
                     {**component, "records":first_year_records(self.connection, component["id"])}
                     for component in school_components(self.connection, case_uid)
                 ],
+                "school_courses": school_courses,
+                "school_cycle": bool(cycle and cycle.get("education_stream") == "school_education"),
+                "attendance_documents": [
+                    {"id": doc["id"], "name": doc["original_name"]} for doc in attendance_documents
+                ],
                 "components": [
                     {
                         "uid": str(component["uid"]),
                         "label": self._component_label(component),
+                        "kind": component["component_kind"],
                     }
                     for component in components
                     if component.get("status") == "active"

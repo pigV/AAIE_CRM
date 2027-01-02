@@ -879,7 +879,19 @@ class RevenueUIActions:
         return {**result, "commercial_case_uid": self._case_uid(component_uid)}
 
     def confirm_actual_commencement(self, form: dict) -> dict:
+        case_uid = self._optional(form, "school_case_uid")
+        if case_uid:
+            from revenue.school_commencement import confirm_school_commencement
+
+            result = confirm_school_commencement(self, None, form, case_uid=case_uid)
+            return {**result, "commercial_case_uid": case_uid}
         component_uid = self._required(form, "component_uid")
+        component = self.repository.require_by_uid("revenue_enrolment_components", component_uid)
+        if component["component_kind"] == "school":
+            from revenue.school_commencement import confirm_school_commencement
+
+            result = confirm_school_commencement(self, component, form)
+            return {**result, "commercial_case_uid": self._case_uid(component_uid)}
         orchestrator = RevenueOperationalOrchestrator(
             self.connection, self.actor_user_id, self.actor_role,
             actor_has_revenue_access=self.actor_has_revenue_access,

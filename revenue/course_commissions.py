@@ -122,7 +122,8 @@ def evidence_current(connection,course_id,document_id):
         JOIN revenue_school_courses sc ON sc.id=e.course_id WHERE e.coe_oshc_id=? AND e.document_id=?
         AND sc.course_kind<>? AND sc.status='active' ''',(evidence['id'],document_id,values.get('course_kind'))).fetchone()
     try:
-        validate_coe_course_owner(connection,evidence,values,school,both=bool(both))
+        validate_coe_course_owner(connection,evidence,values,school,both=bool(both),
+                                  review_provider_evidence=snapshot.get("review_provider_evidence"))
     except (ValueError,TypeError):
         return False
     if values.get('course_kind')=='language':

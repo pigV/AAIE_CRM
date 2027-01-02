@@ -65661,6 +65661,7 @@ class CRMLegacyHandler(BaseHTTPRequestHandler):
           </form>
           {self.coe_final_school_review(student_id)}
           {self.coe_enrolment_controls(student_id)}
+          {self._student_commission_tuition_link(student_id)}
           {self.student_course_tuition_panel(student_id)}
           {coe_file_sections(current_records, show_empty=True)}
           {student_material_history_html(

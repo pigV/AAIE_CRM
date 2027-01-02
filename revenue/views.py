@@ -1608,6 +1608,86 @@ def _toorak_claim_controls(data, csrf, token):
     return heading + intake + "".join(blocks)
 
 
+def _school_attendance_panel(operations, csrf, action_token, *, mobile):
+    courses = operations.get("school_courses") or []
+    if not courses:
+        if operations.get("school_cycle"):
+            return ('<section class="revenue-panel" id="school-attendance"><h2>学校实际入学</h2>'
+                    '<p>待确认。当前申请周期没有可用于确认实际开学的学校课程。</p></section>')
+        return ""
+    documents = operations.get("attendance_documents") or []
+    document_options = "".join(
+        f'<option value="{int(doc["id"])}">{escape(str(doc["name"]))}</option>' for doc in documents
+    )
+    rows = []
+    for course in courses:
+        uid = str(course["uid"])
+        enrolments = course["enrolments"]
+        kind = "语言课程" if course["course_kind"] == "language" else "主课程"
+        school = escape(str(course["school_name"] or "学校待核对"))
+        title = escape(str(course["course_name"] or kind))
+        date_label = escape(str(course["actual_commencement_date"] or "待确认"))
+        proof_uid = course["proof_uid"]
+        proof = (
+            f'<a href="/revenue/documents/{escape(str(proof_uid), quote=True)}/view">查看已保存的到校凭证</a>'
+            if proof_uid else ""
+        )
+        form = ""
+        coe_document_id = course.get("coe_document_id") if operations.get("can_confirm_coe") else None
+        if not mobile and enrolments and (documents or coe_document_id):
+            source_field = (
+                f'<input type="hidden" name="school_case_uid" value="{escape(str(course["unlinked_case_uid"]), quote=True)}">'
+                if course.get("unlinked_case_uid")
+                else f'<input type="hidden" name="component_uid" value="{escape(uid, quote=True)}">'
+            )
+            coe_field = (
+                f'<input type="hidden" name="coe_document_id" value="{int(coe_document_id)}">'
+                if coe_document_id else ""
+            )
+            proof_choice = "使用已核对的当前 CoE" if coe_document_id else "请选择"
+            proof_required = "" if coe_document_id else " required"
+            prefill = escape(str(course["actual_commencement_date"] or course["coe_date"] or ""), quote=True)
+            options = "".join(
+                f'<option value="{int(row["id"])}">{escape(str(row["year_level_snapshot"] or kind))}'
+                f' · 入读记录起始 {escape(str(row["start_date"]))} · #{int(row["id"])}</option>'
+                for row in enrolments
+            )
+            grades = "".join(
+                f'<input type="hidden" name="grade_{int(row["id"])}" '
+                f'value="{escape(str(row["year_level_snapshot"] or ""), quote=True)}">'
+                for row in enrolments
+            )
+            form = f"""
+              <form method="post" action="/revenue/cases/commencement" class="revenue-action-form">
+                {_hidden_security(csrf, action_token, "school-commencement-" + uid)}
+                {source_field}{coe_field}{grades}
+                <label>已确认的学校入读记录<select name="school_enrolment_id" required>
+                  <option value="">请选择</option>{options}</select></label>
+                <label>实际开学日<input name="actual_commencement_date" type="date" value="{prefill}" required></label>
+                <label>入学凭证<select name="student_document_id"{proof_required}>
+                  <option value="">{proof_choice}</option>{document_options}</select></label>
+                <label><input type="checkbox" name="attendance_verified" value="1" required>
+                  已核对学生、学校、课程和入学日期，年级按可核实记录使用</label>
+                <button type="submit" class="primary">确认实际入学</button>
+              </form>"""
+        elif not course["actual_commencement_date"]:
+            if not enrolments:
+                form = "<p>待核对《管理入读学校》里的学校、课程、申请周期、起始日期和年级。</p>"
+            elif not documents:
+                form = "<p>待补资料。请在学生档案上传可证明实际到校的学校确认信。</p>"
+        grade = next((row["year_level_snapshot"] for row in enrolments
+                      if row["id"] == course["school_enrolment_id"]), None)
+        grades = f' · 年级 {escape(str(grade))}' if grade else ""
+        rows.append(f"""
+          <article><h3>{school} · {title}{grades}</h3>
+            <p>预计开学（Offer）{escape(str(course["expected_date"] or "—"))}
+              · CoE 开学 {escape(str(course["coe_date"] or "—"))}
+              · 实际开学 {date_label}</p>
+            {proof}{form}
+          </article>""")
+    return '<section class="revenue-panel" id="school-attendance"><h2>学校实际入学</h2>' + "".join(rows) + "</section>"
+
+
 def render_revenue_case_workbench(
     data: dict, csrf: str = "", action_token: str = "", mobile: bool = False
 ) -> str:
@@ -1956,16 +2036,32 @@ def render_revenue_case_workbench(
         sections.append(case_section(key, str(section["title"]), content))
     actions = ""
     other_operations = ""
+    school_attendance = _school_attendance_panel(
+        data.get("operations") or {}, csrf, action_token, mobile=mobile,
+    )
     if not mobile:
         operations = data.get("operations") or {}
         component_options = "".join(
             f'<option value="{escape(str(item["uid"]), quote=True)}">{escape(str(item["label"]))}</option>'
             for item in operations.get("components") or []
         )
+        non_school_options = "".join(
+            f'<option value="{escape(str(item["uid"]), quote=True)}">{escape(str(item["label"]))}</option>'
+            for item in operations.get("components") or [] if item.get("kind") != "school"
+        )
         evidence_options = '<option value="">不关联 Revenue 文件</option>' + "".join(
             f'<option value="{int(item["id"])}">{escape(str(item["label"]))}</option>'
             for item in operations.get("evidence_documents") or []
         )
+        other_commencement = f"""
+              <form method="post" action="/revenue/cases/commencement" class="revenue-action-form">
+                {_hidden_security(csrf, action_token, 'case-commencement')}
+                <label>入学组成<select name="component_uid" required>{non_school_options}</select></label>
+                <label>实际入学日期<input type="date" name="actual_commencement_date" required></label>
+                <label>Revenue 证据文件<select name="evidence_document_id">{evidence_options}</select></label>
+                <button type="submit" class="primary">确认实际入学</button>
+              </form>
+        """ if non_school_options else ""
         if component_options:
             other_operations = f"""
             <details class="revenue-panel revenue-case-secondary-operations">
@@ -1982,13 +2078,7 @@ def render_revenue_case_workbench(
                 <label>Revenue 证据文件<select name="evidence_document_id">{evidence_options}</select></label>
                 <button type="submit" class="primary">确认结构化学费</button>
               </form>
-              <form method="post" action="/revenue/cases/commencement" class="revenue-action-form">
-                {_hidden_security(csrf, action_token, 'case-commencement')}
-                <label>入学组成<select name="component_uid" required>{component_options}</select></label>
-                <label>实际入学日期<input type="date" name="actual_commencement_date" required></label>
-                <label>Revenue 证据文件<select name="evidence_document_id">{evidence_options}</select></label>
-                <button type="submit" class="primary">确认实际入学</button>
-              </form>
+              {other_commencement}
             </div></details>"""
         first_year_summary = _first_year_tuition_summary(operations.get("first_year") or [])
         actions = (
@@ -2025,7 +2115,7 @@ def render_revenue_case_workbench(
       {actions}
       {historical_html}
       <div class="revenue-case-sections">{''.join(sections)}</div>
-      {other_operations}
+      {school_attendance}{other_operations}
     </main>"""
 
 

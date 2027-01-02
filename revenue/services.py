@@ -1603,6 +1603,9 @@ class RevenueService:
                     raise ValueError("invalid school commission tier package")
             elif not configuration.get("instalments"):
                 raise ValueError("commission rule requires instalments")
+            if any(term.get("fixed_cents") is not None for term in configuration.get("instalments", ())):
+                if configuration.get("gst_mode") not in {"none", "inclusive", "exclusive"}:
+                    raise ValueError("固定金额佣金须确认 GST。")
             snapshot = self._rule_snapshot(
                 "commission", contract_version_uid, configuration, actor_user_id
             )
@@ -1728,7 +1731,7 @@ class RevenueService:
                 (rule["id"],),
             ).fetchall()
             calculated = CommissionRuleEvaluator().calculate(
-                commissionable, [dict(row) for row in rate_terms]
+                commissionable, [dict(row) for row in rate_terms], gst_mode=configuration.get("gst_mode")
             )
             uid = new_uid("commission-line")
             net = sum(item["net_cents"] for item in calculated)
