@@ -63,6 +63,26 @@ class ApprovedServiceTests(RevenueDatabaseFixture, unittest.TestCase):
             received_date='2026-09-01', contract_state='historical_missing',
             source_note='Synthetic evidence from a prior transaction'), 'draft:' + kind)
 
+    def test_guardian_backfill_creates_only_one_fee_without_visa_or_payment(self):
+        from revenue.approved_visa_fees import guardian_fee_backfill
+
+        self.connection.executescript("""
+            ALTER TABLE students ADD COLUMN form_data_json TEXT;
+            ALTER TABLE students ADD COLUMN deleted_at TEXT;
+            ALTER TABLE parents ADD COLUMN parent_type TEXT DEFAULT 'father';
+        """)
+        self.connection.execute("UPDATE students SET form_data_json=? WHERE student_id='S-REVENUE'",
+                                ('{"requires_parent_accompaniment":"是","accompanying_person_relationship":"父亲"}',))
+        self.connection.commit()
+        args = dict(actor=1, reason="Synthetic approval", apply=True)
+        created, = guardian_fee_backfill(self.repo, **args)
+        self.assertEqual((created["status"], created["parent_id"], created["net_cents"]), ("created", 5, 90000))
+        replay, = guardian_fee_backfill(self.repo, **args)
+        self.assertEqual(replay["status"], "existing_charge_or_history")
+        self.assertEqual(1, self.connection.execute("SELECT count(*) FROM revenue_fee_items WHERE milestone_code='guardian-590'").fetchone()[0])
+        for table in ("visa_cases", "revenue_payments"):
+            self.assertEqual(0, self.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+
     def test_approved_window_has_one_payment_and_no_fake_visa(self):
         for code in ('guardian-590', 'visitor-600'):
             args = dict(self.student, parent_id=5, milestone=code)

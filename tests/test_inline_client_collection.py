@@ -40,6 +40,17 @@ class InlineCollectionTests(unittest.TestCase):
         self.assertIn("5,386.32", html)
         self.assertNotIn("打开历史收款核对", html)
 
+    def test_extra_history_action_is_distinct_from_fee_payment(self):
+        entry = dict(available=True, cycles=[dict(id=1, cycle_type="initial", status="active")],
+                     rows=[], student_id="TEST-STUDENT")
+        data = self.data(collection_entry=entry, can_record_historical_receipts=True)
+        html = render_revenue_case_workbench(data, "csrf", "token")
+        self.assertIn("+ 添加收款记录", html)
+        self.assertEqual(html.count("添加收款记录（补录其他历史收款）"), 1)
+        self.assertEqual(html.count('action="/revenue/historical/save"'), 1)
+        data["can_record_historical_receipts"] = False
+        self.assertNotIn("补录其他历史收款", render_revenue_case_workbench(data, "csrf", "token"))
+
     def test_fee_correction_is_case_scoped_and_admin_only(self):
         data = self.data(can_correct_university_fee=True)
         data["client_billing_summary"][0]["can_correct_service_fee"] = True

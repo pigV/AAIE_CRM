@@ -28,6 +28,12 @@ class Forms(HTMLParser):
 class HistoricalRecordFirstBehaviorTests(HistoricalReceiptFixture,unittest.TestCase):
     def html(self,selected=''):
         return render(page_data(self.c,'S-REVENUE',selected),'csrf','token',can_administer=True)
+    def test_category_and_manual_review_help_preserve_the_service_selector(self):
+        html = self.html()
+        self.assertIn('费用类别<select name="service_kind"', html)
+        self.assertIn("请先核对费用类别。", html)
+        self.assertIn("保存草稿不会产生正式收款", html)
+
     def test_new_default_submits_unused_service_instead_of_existing_review(self):
         original=self.save();forms=Forms(self.html()).forms
         form=next(f for f in forms if f['action']=='/revenue/historical/save')

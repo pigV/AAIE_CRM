@@ -1832,7 +1832,7 @@ def render_revenue_case_workbench(
                 from revenue.historical_receipt_views import _editor
                 entry = data.get("collection_entry") or {}
                 if entry.get("available") and entry.get("cycles"):
-                    cards.append(_editor(entry, csrf, action_token, new_label="补录其他历史收款", compact=True,
+                    cards.append(_editor(entry, csrf, action_token, new_label="添加收款记录（补录其他历史收款）", compact=True,
                                          case_uid=(data.get("case") or {}).get("uid")))
             return "".join(cards)
         status = (data.get("business_summary") or {}).get("billing_status") or "待核实（未建立收费项目）"

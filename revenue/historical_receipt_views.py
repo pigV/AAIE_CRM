@@ -97,7 +97,7 @@ def _editor(data, csrf, token, record=None, *, new_label="新增历史收款核�
 
     cycles = [(str(c['id']), f"周期 #{c['id']} · " + {'initial':'首次申请','transfer':'转学','progression':'升学','future':'未来申请'}.get(c['cycle_type'], c['cycle_type']) + (' · 已关闭' if c['status']=='closed' else ' · 进行中')) for c in data['cycles'] if editing or slots[str(c['id'])]]
     identity = select('application_cycle_id', '原申请周期', cycles, locked=editing)
-    category = select('service_kind', '费用类别' if compact else '核对费用类别', list(kinds.items()), 'client_service', editing)
+    category = select('service_kind', '费用类别', list(kinds.items()), 'client_service', editing)
     if 'other_application' in kinds:
         subject_hidden = '' if record.get('service_kind') == 'other_application' else ' hidden'
         subject_disabled = '' if not subject_hidden else ' disabled'
@@ -135,7 +135,7 @@ def _editor(data, csrf, token, record=None, *, new_label="新增历史收款核�
       <form method="post" action="/revenue/historical/save" enctype="multipart/form-data" class="hcr-form" data-hcr-editor data-hcr-slots="{_e(json.dumps(slots))}">
         {security}{_case_return_field(case_uid)}<input type="hidden" name="student_id" value="{_e(data['student_id'])}">
         <input type="hidden" name="expected_revision" value="{record.get('revision',0)}"><input type="hidden" name="review_uid" value="{_e(uid)}">
-        <p class="hcr-form-note">资料不齐可先保存。金额按历史事实核对，不按现价重算。</p>
+        <p class="hcr-form-note">{'' if compact else '请先核对费用类别。'}资料不齐可先保存。金额按历史事实核对，不按现价重算。</p>
         {fields}
         <label>付款凭证（可后补）<input type="file" name="historical_evidence" accept=".pdf,.png,.jpg,.jpeg,.pic"><small>支持 PDF、PNG 和 JPEG 图片，包括以 .pic 保存的图片，最大 20 MB。</small></label>
         <div class="hcr-form-footer"><span>保存草稿不会产生正式收款、费用或收据。</span><button class="hcr-button hcr-button--primary">保存待核实资料</button></div>
