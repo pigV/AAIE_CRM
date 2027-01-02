@@ -1251,7 +1251,8 @@ def render_school_claim_candidates(schools, school_id, rows, csrf, *, selection=
         uid = escape(row["component_uid"], quote=True)
         student = escape(row["student_name"])
         reason = " ".join(row["reasons"])
-        amounts = row.get("invoice_amounts", forecast)
+        recorded = row.get("recorded_commission")
+        amounts = recorded or row.get("invoice_amounts", forecast)
         if selection:
             pick = "已选"
             status = "清单已确认" if confirmed else _school_student_status("review")
@@ -1279,6 +1280,10 @@ def render_school_claim_candidates(schools, school_id, rows, csrf, *, selection=
             net, gst, gross = (_aud_money(amounts[key]) for key in ("net_cents", "gst_cents", "gross_cents"))
         else:
             day = visa = tuition = rule = net = gst = gross = "—"
+            if recorded:
+                net, gst, gross = (_aud_money(recorded[key]) for key in ("net_cents","gst_cents","gross_cents"))
+        amount_label = ("已申领金额" if recorded else "预计金额" if reason and forecast else "")
+        amount_note = f"<small>{amount_label}</small>" if amount_label else ""
         table_rows.append(
             f'<tr role="row" class="school-claim-student"><td role="cell" class="school-claim-select">{pick}</td>'
             f'<td role="cell" class="school-claim-name"><a href="{escape(row["href"], quote=True)}">{student}</a>'
@@ -1288,7 +1293,7 @@ def render_school_claim_candidates(schools, school_id, rows, csrf, *, selection=
             f'<td role="cell" class="school-claim-rule"><span class="school-claim-card-label">合同与比例</span>{rule}</td>'
             f'<td role="cell" class="school-claim-money school-claim-net"><span class="school-claim-card-label">佣金</span>{net}</td>'
             f'<td role="cell" class="school-claim-money school-claim-gst"><span class="school-claim-card-label">GST</span>{gst}</td>'
-            f'<td role="cell" class="school-claim-money school-claim-gross"><span class="school-claim-card-label">含税合计</span><strong>{gross}</strong></td></tr>'
+            f'<td role="cell" class="school-claim-money school-claim-gross"><span class="school-claim-card-label">含税合计</span><strong>{gross}</strong>{amount_note}</td></tr>'
         )
 
     legend = " ".join(_school_student_status(state) for state in ("eligible", "blocked", "claimed", "historical"))

@@ -3,8 +3,6 @@
 from datetime import date
 import re
 
-from revenue.k12_tuition import resolve_annual_tuition
-
 
 _GRADE = re.compile(r"year\s*(1[0-2]|[1-9])", re.I)
 _COMMENCEMENT_ONLY = re.compile(
@@ -48,26 +46,6 @@ def _verified_enrolment(db, student, school, enrolment_id, commencement, today):
     ).fetchone()
 
 
-def _full_year_tuition(db, component_id, year, expected_cents):
-    records = db.execute(
-        """SELECT tuition.uid, tuition.tuition_cents, evidence.uid, NOT EXISTS(
-                  SELECT 1 FROM revenue_tuition_adjustments a WHERE a.tuition_fact_id=tuition.id
-                    AND a.commission_effect='reduces_base' AND a.amount_cents>0)
-           FROM revenue_tuition_facts tuition
-           LEFT JOIN revenue_documents evidence ON evidence.id=tuition.evidence_document_id
-           WHERE tuition.enrolment_component_id=? AND tuition.status='active'
-             AND tuition.academic_period IN ('year_1','first_year',?)
-             AND tuition.fee_component IN ('tuition','tuition_international')
-             AND tuition.currency_code='AUD' AND tuition.authority_level IN ('official','manual')
-             AND tuition.confirmed_by IS NOT NULL""",
-        (component_id, f"annual_{year}"),
-    ).fetchall()
-    if len(records) != 1:
-        return None
-    uid, cents, evidence_uid, no_reduction = records[0]
-    return (uid, evidence_uid) if cents == expected_cents and evidence_uid and no_reduction else None
-
-
 def automatic_review(workflow, terms, student, rows, today, first):
     """Use confirmed current-year facts to avoid a redundant annual approval.
 
@@ -77,7 +55,7 @@ def automatic_review(workflow, terms, student, rows, today, first):
     if (not first or workflow.target[0] not in {"school", "authority"}
             or workflow.target[0:2] == ("authority", "ACT")
             or terms["period"] not in {"first_year", "each_year"} or terms.get("payment_mode")
-            or terms.get("claim_instalments") or terms.get("registration_required")
+            or terms.get("rule_policy") or terms.get("claim_instalments") or terms.get("registration_required")
             or len(terms["rates"]) != 1):
         return None
     conditions = " ".join(str(terms.get("conditions") or "").casefold().strip().split()).rstrip(".。")
@@ -104,20 +82,11 @@ def automatic_review(workflow, terms, student, rows, today, first):
     evidence = _verified_enrolment(workflow.db, student, school, enrolment_id, first, today)
     if not evidence or (grade := _grade(evidence[0])) is None:
         return None
-    fee = resolve_annual_tuition(workflow.db, school, began.year, grade)
-    if fee["status"] != "resolved":
-        return None
-    tuition = _full_year_tuition(workflow.db, student["component_id"], began.year, fee["cents"])
-    if tuition is None:
-        return None
-
-    tuition_uid, tuition_evidence = tuition
     return {
         "automatic": True, "year": began.year, "day": first_day, "grade": grade, "portion": 10000,
-        "reference": f"开学凭证 {evidence[1]} · 学费凭证 {tuition_evidence}",
+        "reference": f"开学凭证 {evidence[1]} · 已确认学校注册 {enrolment_id}",
         "history": "", "tier": next(iter(terms["rates"])), "school_id": school,
         "student_id": student["student_id"], "contract_uid": workflow.uid,
         "contract_revision": terms.get("evidence_revision", terms["revision"]),
         "enrolment_id": enrolment_id, "commencement_uid": first["uid"], "contract_reviewed": False,
-        "tuition_fact_uid": tuition_uid,
     }

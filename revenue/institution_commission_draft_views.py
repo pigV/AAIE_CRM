@@ -614,13 +614,25 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
                 {_hidden("component",row["component_uid"])}{_hidden("terms_revision",terms["revision"])}
                 <label>计佣档位<select name="tier" required>{_options(tiers,"standard" if "standard" in tiers else "")}</select></label>
                 <label>凭证编号或来源<input name="reference" maxlength="240" required></label>
+                {_policy_proof_fields(terms)}
                 <label><input type="checkbox" name="eligible" value="1" required>已核对该学生满足合同的全部申领条件</label>
                 <button type="submit">保存凭证核对结果</button></form></details>'''
-        blockers.append(f'<li>{student} · {escape(row["reason"])}{evidence_form}</li>')
+        review_link = ""
+        from revenue.commission_tuition import PENDING
+
+        if row.get("reason")==PENDING and row.get("student_id") and row.get("component_uid"):
+            from urllib.parse import urlencode
+
+            fields = {"component": row["component_uid"], "contract": workflow.uid}
+            if row.get("commission_year"):
+                fields.update(fee_year=row["commission_year"], grade=row.get("grade",""))
+            link = f'/students/{quote(str(row["student_id"]),safe="")}/commission-tuition?' + urlencode(fields)
+            review_link = f' <a href="{escape(link,quote=True)}">核对计佣学费</a>'
+        blockers.append(f'<li>{student} · {escape(row["reason"])}{review_link}{evidence_form}</li>')
     selectable = ""
     if items:
         revision = _digest(sorted(row["revision"] for row in candidates if row.get("uid")))
-        selectable = f'''<form method="post" action="{url}" class="revenue-action-form">
+        selectable = f'''<form id="commission-invoice-selection" method="post" action="{url}" class="revenue-action-form">
            {security("invoice")}{_hidden("operation","invoice")}{_hidden("terms_revision",terms["revision"])}
            {_hidden("selection_revision",revision)}{"".join(items)}
            {'<label>客户备注（选填）<textarea name="customer_note" maxlength="500" rows="2"></textarea></label>'
@@ -628,19 +640,40 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
            <button class="primary" type="submit">生成发票草稿</button></form>'''
     else:
         selectable = "<p>暂无可勾选的学生。</p>" if candidates else "<p>CRM 暂无与该机构关联的学生入学资料。</p>"
+    invoices = workflow.invoice_history()
+    receivables = ""
+    if workflow.target[0] in {"school","authority"}:
+        from revenue.commission_receivables import render_receivables
+
+        receivables = render_receivables(workflow, terms, candidates, invoices)
     history = "".join(
         f'<li><a href="{url}?invoice={quote(row["uid"],safe="")}">{escape(row["created_on"])} · '
         f'{_aud(row["gross_cents"])} · {INVOICE_STATUS_LABELS[row["settlement_status"]]}</a></li>'
-        for row in workflow.invoice_history()
+        for row in invoices
     )
     payment_terms = f"<p>{PAYMENT_TERMS_ZH}</p>" if workflow.target == ACT_TARGET else ""
     return (header + f'<h3>合同条款已确认</h3><p>{escape(terms["start"])} 至 {escape(terms["end"])} · '
             f'{FEE_PERIODS[terms["period"]]} · {GST_MODES[terms["gst"]]}</p>{payment_terms}<h3>可申领学生</h3>{selectable}'
-            f'<h3>待补资料或已开草稿</h3><ul>{"".join(blockers)}</ul><h3>发票记录</h3><ul>{history}</ul></section>')
+            f'{receivables}<h3>待补资料或已开草稿</h3><ul>{"".join(blockers)}</ul><h3>发票记录</h3><ul>{history}</ul></section>')
 
+
+
+def _policy_proof_fields(terms, instalment=None):
+    from revenue.commission_policy import PROOFS, STUDENT_TYPES, required_proofs
+
+    policy = terms.get("rule_policy")
+    fields = "".join(f'<label>{PROOFS[key]}凭证编号或来源<input name="proof_{key}" maxlength="240" required></label>'
+                     for key in required_proofs(terms, instalment))
+    if policy and any(band["student_type"] for band in policy["bands"]):
+        fields += ('<label>已核对的学生类型<select name="student_type" required>'
+                   + _options(STUDENT_TYPES, "") + "</select></label>")
+    return fields
 
 
 def _annual_review_form(row, terms, url, security):
+    from revenue.commission_policy import phases_for
+    from revenue.k12_annual import instalment_numbers
+
     tiers = {key: TIER_LABELS[key] for key in terms["rates"]}
     grades = {grade: grade for grade in ("Prep / Foundation", *(f"Year {level}" for level in range(1, 13)))}
     registration = ('<label>已核对的学校注册凭证编号或来源<input name="registration_reference" maxlength="240" required></label>'
@@ -648,17 +681,21 @@ def _annual_review_form(row, terms, url, security):
     instalment = row.get("instalment_no")
     review_key = "annual-review:" + row["component_uid"]
     instalment_fields = ""
+    portion = '<label>计佣学费占全年的比例（%）<input name="portion" type="number" min="0.01" max="100" step="0.01" required></label>'
     if row.get("split_instalments"):
-        if instalment in (1, 2):
-            review_key += f":{instalment}"
-            instalment_fields = _hidden("instalment_no", instalment) + f"<p>第 {instalment} 期申领</p>"
-        else:
-            instalment_fields = ('<label>申领期次<select name="instalment_no" required>'
-                                 '<option value="">请选择</option><option value="1">第 1 期</option>'
-                                 '<option value="2">第 2 期</option></select></label>')
+        numbers = instalment_numbers(terms)
+        if instalment not in numbers:
+            return "".join(_annual_review_form({**row, "instalment_no": number}, terms, url, security)
+                           for number in numbers)
+        review_key += f":{instalment}"
+        instalment_fields = _hidden("instalment_no", instalment) + f"<p>第 {instalment} 期申领</p>"
         claimable_on = escape(str(row.get("claimable_on") or ""), quote=True)
-        instalment_fields += (f'<label>合同允许申领日期<input type="date" name="claimable_on" value="{claimable_on}" required></label>'
-                              '<p>按已核对的合同凭证填写该期日期及占全年学费比例。</p>')
+        instalment_fields += f'<label>合同允许申领日期<input type="date" name="claimable_on" value="{claimable_on}" required></label>'
+        phase = next((item for item in phases_for(terms) if item["number"] == instalment), None)
+        if phase:
+            portion = f"<p>合同确认的本期比例 {phase['share_basis_points'] / 100:g}%</p>"
+            if phase.get("minimum_interval_months") and not phase.get("interval_start"):
+                instalment_fields += "<p>最短间隔起算点待校方确认；按校方书面确认的日期和凭证核对本期。</p>"
     return f"""<details><summary>核对年度申领</summary><p>{escape(terms["conditions"])}</p>
       <form action="{url}" method="post" class="revenue-action-form">
         {security(review_key)}{_hidden("operation","annual-review")}
@@ -667,12 +704,12 @@ def _annual_review_form(row, terms, url, security):
         <label>适用合同的年度在读日期<input name="annual_day" type="date" required></label>
         <label>已确认年级<select name="grade" required><option value="">请选择</option>{_options(grades, row.get("grade",""))}</select></label>
         <label>计佣档位<select name="tier" required>{_options(tiers,"standard")}</select></label>
-        <label>计佣学费占全年的比例（%）<input name="portion" type="number" min="0.01" max="100" step="0.01" required></label>
+        {portion}
         <label>该年度申领记录<select name="history"><option value="">待核对或本年度</option>
           <option value="unclaimed">已核对，未申领</option><option value="claimed">已申领</option>
           <option value="paid">已收款</option></select></label>
         <label>在读、申领及历史核对凭证编号或来源<input name="reference" maxlength="240" required></label>
-        {registration}
+        {registration}{_policy_proof_fields(terms, instalment)}
         <label><input type="checkbox" name="eligible" value="1" required>已核对年级、计佣比例和合同申领条件</label>
         <label><input type="checkbox" name="contract_reviewed" value="1">如合同日期重叠，已核对本份合同适用</label>
         <button type="submit">保存年度核对</button>

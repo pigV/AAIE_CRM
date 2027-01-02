@@ -2,6 +2,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from tests.commission_review_fixture import add_courses, reviewed_amounts
 from unittest.mock import patch
 
 from reportlab.pdfgen import canvas
@@ -88,13 +89,34 @@ class VicRctiRouteTests(RevenueDatabaseFixture, unittest.TestCase):
             "standard": "12.5", "english_bonus": "5", "gst": "exclusive", "tuition_period": "first_year",
             "conditions": "Test offer and attendance", "school_name": "Department of Education (Victoria)", "reviewed": "1",
         }, analysis, "terms")
+        add_courses(connection)
+        confirm = reviewed_amounts(self, connection)
         for index in (1, 2):
+            language = f"language-{index}"
+            connection.execute("""INSERT INTO revenue_school_courses
+                (id,uid,commercial_case_id,course_kind,school_id,course_name,confirmed_by,confirmed_at)
+                VALUES(?,?,?,'language',10,'English',1,'2026-08-01')""", (index, language, index))
+            connection.execute("""INSERT INTO revenue_enrolment_components
+                (id,uid,commercial_case_id,component_kind,source_kind,source_id,created_at)
+                VALUES(?,?,?,'school','school_language_course',?,'2026-08-01')""", (index+10, language, index, index))
+            connection.execute("UPDATE revenue_school_courses SET enrolment_component_id=? WHERE id=?", (index+10, index))
+            connection.execute("""INSERT INTO revenue_commencement_facts
+                (uid,enrolment_component_id,actual_commencement_date,source_kind,status,created_at)
+                VALUES(?,?,'2026-08-01','admin_confirmed','confirmed','2026-08-01')""", (language, index+10))
+            confirm(f"component-{index}", 1000000, workflow.uid, terms["revision"])
+            confirm(language, 200000, workflow.uid, terms["revision"], period="whole_course", grade="")
             workflow.confirm_student_evidence({
                 "component": f"component-{index}", "reference": "Test verified tuition", "eligible": "1",
                 "offer_on": "2026-08-01", "duration": "full", "visa": "500", "english": "yes", "studying": "1",
                 "paid_tuition": "10000", "english_paid": "2000",
             }, terms, f"evidence-{index}")
+        connection.commit()
         estimates = list(workflow.candidates(terms))
+        english = [r for r in estimates if r.get("course_kind") == "language"]
+        self.assertEqual(len(english), 2)
+        self.assertTrue(all("gross_cents" not in r for r in english))
+        estimates = [r for r in estimates if r.get("course_kind") != "language"]
+        self.assertTrue(all(len(r["language_tuition_reviews"]) == 1 for r in estimates))
         self.assertEqual([148500, 148500], sorted(row["gross_cents"] for row in estimates))
 
         store_root = self.database_path.parent / "rcti-files"

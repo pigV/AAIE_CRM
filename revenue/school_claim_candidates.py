@@ -28,7 +28,7 @@ class SchoolClaimCandidates:
 
     def _lines(self, component_id):
         return self.connection.execute(
-            """SELECT l.id,l.uid,l.status,l.revenue_entity_id,l.gross_cents,s.canonical_json,
+            """SELECT l.id,l.uid,l.status,l.revenue_entity_id,l.net_cents,l.gst_cents,l.gross_cents,s.canonical_json,
                       EXISTS(SELECT 1 FROM revenue_commission_instalments i
                           JOIN revenue_claim_allocations a ON a.commission_instalment_id=i.id
                           WHERE i.commission_line_id=l.id) AS claimed
@@ -47,6 +47,9 @@ class SchoolClaimCandidates:
             row["claimed"] or row["status"] in {"claimed", "paid"} for row in lines
         )
         if result["already_claimed"]:
+            recorded = [line for line in lines if line["claimed"] or line["status"] in {"claimed","paid"}]
+            if len(recorded)==1:
+                result["recorded_commission"]={key:recorded[0][key] for key in ("net_cents","gst_cents","gross_cents")}
             reasons.append("已申领，不可重复勾选。")
         elif len(lines) > 1 or any(row["status"] != "forecast" or row["revenue_entity_id"] != claims.entity_id
                                    for row in lines):
@@ -57,6 +60,16 @@ class SchoolClaimCandidates:
             reasons.append(self._message(error))
             return result
         result["forecast"] = forecast
+        if not forecast.get("tuition_review"):
+            from revenue.commission_tuition import PENDING
+
+            reasons.append(PENDING)
+        elif not reasons:
+            from revenue.commission_receivables import DUPLICATE, conflicts, legacy_forecast_row, legacy_reservations
+
+            identity = legacy_forecast_row(forecast,self.school_id)
+            if conflicts(identity,legacy_reservations(self.connection,forecast["student_id"],claims.simulation)):
+                reasons.append(DUPLICATE)
         if reasons:
             return result
         if lines and (json.loads(lines[0]["canonical_json"]).get("digest") != forecast["digest"]
@@ -103,6 +116,9 @@ class SchoolClaimCandidates:
                    for row in rows if row["reasons"]]
         if blocked:
             raise ValueError(" ".join(blocked))
+        from revenue.commission_receivables import legacy_forecast_row, unique_selection
+
+        unique_selection([legacy_forecast_row(row["forecast"],self.school_id) for row in rows])
         row_digests = {
             row["component_uid"]: hashlib.sha256(canonical_json(
                 [row["forecast"]["digest"], row["evidence"]]

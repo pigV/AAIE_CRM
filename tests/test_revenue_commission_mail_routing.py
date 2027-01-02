@@ -1,5 +1,6 @@
 """Commission mail routes by the issued invoice's payer."""
 import unittest
+from tests.commission_review_fixture import add_courses, reviewed_amounts, formal_review
 
 from revenue.school_invoice_mail import _message_fields
 
@@ -281,6 +282,8 @@ class IssuedCommissionMailTests(unittest.TestCase):
             ALTER TABLE users ADD COLUMN deleted_at TEXT;
         """)
         seed_state_commission_students(repo.connection, service)
+        add_courses(repo.connection)
+        confirm = reviewed_amounts(self, repo.connection)
         seed_state_enrolment(repo.connection, service, 124, "TEST-NSW-SECOND", 15, 500000, "2026-09-01")
         source = Path(__file__).resolve().parents[1]
         seed_formal_authorities(repo, source)
@@ -314,6 +317,8 @@ class IssuedCommissionMailTests(unittest.TestCase):
                 "school_name": payer_row["legal_name"], "start": start, "end": "2028-12-31", "gst": "none",
                 "tuition_period": "first_year", "payment_days": "30", "conditions": "TEST registration",
             }, analysis, "terms-" + state)
+            for case, cents in ((120, 1000000), (121, 1200000), (122, 1000000), (124, 500000), (125, 83333)):
+                confirm(f"state-component-{case}", cents, workflow.uid, terms["revision"])
             for row in list(workflow.candidates(terms)):
                 if row.get("needs_evidence"):
                     workflow.confirm_student_evidence(
@@ -573,6 +578,7 @@ class IssuedCommissionMailTests(unittest.TestCase):
                 (forecast["rule"]["contract_uid"],),
             )
             forecast.update(school_commission_formal=True, school_commission_simulation=True)
+            formal_review(self, connection, forecast)
             snapshot = service._rule_snapshot("commission", "mail-fixture", forecast, 1)
             connection.execute("UPDATE revenue_commission_lines SET rule_snapshot_id=? WHERE id=?",
                                (snapshot["id"], fixture.line["id"]))
@@ -642,6 +648,11 @@ class IssuedCommissionMailTests(unittest.TestCase):
         save_mail_settings(service.repository, entity, 1, "school-mail", recipients, True, True, "", payer_routing=True)
         issuer = ToorakClaims(service, 1, "Admin", fixture.actions.document_root, formal=True,
                               school_id=77, entity_id=entity)
+        add_courses(db)
+        confirm = reviewed_amounts(self, db)
+        forecast = issuer.forecast.preview(case, component["component_uid"])
+        rule = forecast["rule"]["rule_uid"]
+        confirm(component["component_uid"], 1200000, rule, rule, year=today.year)
         forecast = issuer.forecast.preview(case, component["component_uid"])
         line = issuer.forecast.save(case, component["component_uid"], False, forecast["digest"])
         evidence = issuer.register_evidence(case, "enrolment_document_id", proof("Registration"), "registration")

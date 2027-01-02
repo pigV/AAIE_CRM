@@ -22,7 +22,8 @@ class SchoolClaimCandidateTests(unittest.TestCase):
             for idx, key in enumerate(("local", "international"), 1)
         ]
         self.forecasts = {
-            key: {"digest": key, "net_cents": net, "gst_cents": net // 10, "gross_cents": net + net // 10,
+            key: {"student_id": key, "component_uid": key, "tuition_review": {"year": 2026},
+                  "digest": key, "net_cents": net, "gst_cents": net // 10, "gross_cents": net + net // 10,
                   "rule": {"entity_id": 3, "rule_id": 1, "contract_uid": "v1", "version_no": 1},
                   "tier": {"rate_basis_points": rate}, "tuition": {"tuition_cents": 1000000},
                   "visa": {"subclass": visa}, "commencement": {"actual_commencement_date": "2026-11-05"}}
@@ -36,7 +37,24 @@ class SchoolClaimCandidateTests(unittest.TestCase):
             lambda school, keys=None: [row for row in self.rows if keys is None or row["component_uid"] in keys]
         )
         self.enterContext(patch("revenue.school_claim_candidates.formal_evidence_options", self.proofs))
+        self.reservations = self.enterContext(patch("revenue.commission_receivables.legacy_reservations",
+                                                    return_value=[]))
         self.service = SchoolClaimCandidates(self.claims)
+
+    def test_unreviewed_tuition_and_reserved_period_cannot_be_selected(self):
+        from revenue.commission_receivables import DUPLICATE, scope
+        from revenue.commission_tuition import PENDING
+
+        self.forecasts["local"].pop("tuition_review")
+        self.reservations.return_value = [scope(dict(student_id="international", component_uid="international",
+                                                      commission_year=2026, school_id=10))]
+        local, overseas = self.service.list()
+        self.assertIn(PENDING, local["reasons"])
+        self.assertIn(DUPLICATE, overseas["reasons"])
+        for key in ("local", "international"):
+            with self.assertRaises(ValueError):
+                self.service.review([key])
+        self.claims.issue_claim.assert_not_called()
 
     def test_select_one_or_both_and_confirm_without_claim(self):
         self.assertEqual(55000, self.service.review(["local"])["gross_cents"])
@@ -54,16 +72,17 @@ class SchoolClaimCandidateTests(unittest.TestCase):
         )
         self.claims.connection.execute.return_value.fetchall.return_value = [
             {"uid": "old", "status": "claimed", "claimed": 1, "revenue_entity_id": 3,
-             "canonical_json": "{}", "gross_cents": 55000}
+             "canonical_json": "{}", "net_cents": 50000, "gst_cents": 5000, "gross_cents": 55000}
         ]
         # Only the local component has the prior Claim.
         self.claims.connection.execute.side_effect = lambda sql, args: (
             Mock(fetchall=lambda: [{"uid": "old", "status": "claimed", "claimed": 1, "revenue_entity_id": 3,
-                                   "canonical_json": "{}", "gross_cents": 55000}])
+                                   "canonical_json": "{}", "net_cents": 50000, "gst_cents": 5000, "gross_cents": 55000}])
             if args[0] == 1 else Mock(fetchall=lambda: [])
         )
         local, overseas = self.service.list()
         self.assertIn("已申领", " ".join(local["reasons"]))
+        self.assertEqual(local["recorded_commission"], dict(net_cents=50000, gst_cents=5000, gross_cents=55000))
         self.assertIn("学校课程费实收证据", " ".join(overseas["reasons"]))
         self.assertEqual(187000, overseas["forecast"]["gross_cents"])
         for key in ("local", "international"):

@@ -22,7 +22,7 @@ from tests import test_revenue_institution_invoice as base
 
 class AnnualInvoiceFlow(base.RevenueDatabaseFixture, base.unittest.TestCase):
     def test_annual_history_refresh_signature_and_two_payments(self):
-        workflow, terms = base.InstitutionInvoiceTests.seed_school(self)
+        workflow, terms = base.InstitutionInvoiceTests.seed_school(self, reviewed=False)
         db = workflow.db
         db.executescript("""
             ALTER TABLE student_school_enrolments ADD COLUMN end_date TEXT;
@@ -78,6 +78,8 @@ class AnnualInvoiceFlow(base.RevenueDatabaseFixture, base.unittest.TestCase):
             self.assertFalse(candidates())
             self.assertEqual(claim_notices(register, overview.read), [])
             save_review(workflow, {**review,"history":"unclaimed"}, terms, "k12-review-available")
+            self.assertFalse(candidates())
+            self.confirm_amount("state-component-123", 3000000, workflow.uid, terms["revision"], basis="catalog")
             row, = candidates()
             self.assertEqual((row["commission_year"],row["grade"],row["gross_cents"]), (2026,"Year 8",300000))
             target = ("school", 16)
@@ -102,6 +104,7 @@ class AnnualInvoiceFlow(base.RevenueDatabaseFixture, base.unittest.TestCase):
                                   fetch=lambda _: "2026 International Student Fees Year Level Year 8 Annual Tuition Fee $34,500")
             self.assertEqual(refreshed["status"],"updated")
 
+            self.confirm_amount("state-component-123", 3450000, workflow.uid, terms["revision"], basis="catalog")
             self.assertTrue(workflow.draft_needs_repreview(draft, terms))
             initial = InstitutionInvoice(workflow,draft,rehearsal=True,payer_mail=True)
             with self.assertRaisesRegex(ValueError,"已变更"):

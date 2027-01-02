@@ -32,13 +32,16 @@ class LanguageTuitionSafetyTests(unittest.TestCase):
         self.assertEqual([], first_year_records(self.db, self.context["component_id"]))
         candidate = self.fixture.candidate(125)
         self.assertNotIn("gross_cents", candidate)
-        self.assertIn("缺少", candidate["reason"])
+        from revenue.commission_tuition import PENDING
+        self.assertEqual(PENDING, candidate["reason"])
 
     def test_separate_language_fee_does_not_inflate_existing_main_commission(self):
         values = {"year": 2028, "grade": "Year 10", "cents": 1200000}
         main = save_source(self.db, "coe", 902, "TEST-PENINSULA-SCHEDULE", 16,
                            values, self.fixture.proof("coe", 902), 1)
         sync_tuition(self.db, self.context, main, 1)
+        self.fixture.confirm_amount("state-component-125", values["cents"], self.fixture.workflow.uid,
+                                    self.fixture.terms["revision"])
         before = self.fixture.candidate(125)
         self.language_fee()
         after = self.fixture.candidate(125)

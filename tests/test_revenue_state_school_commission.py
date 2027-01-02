@@ -1,4 +1,5 @@
 import unittest
+from tests.commission_review_fixture import add_courses, reviewed_amounts
 
 from tests.revenue_test_support import RevenueDatabaseFixture
 
@@ -38,6 +39,8 @@ class StateSchoolCommissionTests(RevenueDatabaseFixture, unittest.TestCase):
         repository = RevenueRepository(db)
         service = RevenueService(repository)
         seed_state_commission_students(db, service)
+        add_courses(db)
+        confirm = reviewed_amounts(self, db)
         pilot = SimpleNamespace(contract_intake=True, self_service=False, simulation=True,
                                 education_authorities=("VIC", "NSW"))
         contracts = SchoolCommissionContracts(service, 1, "Admin", formal=True, simulation=True,
@@ -75,6 +78,10 @@ class StateSchoolCommissionTests(RevenueDatabaseFixture, unittest.TestCase):
             for row in candidates:
                 if row.get("needs_evidence"):
                     eligible.append(row["student_id"])
+                    value = db.execute("""SELECT t.tuition_cents FROM revenue_tuition_facts t
+                        JOIN revenue_enrolment_components e ON t.enrolment_component_id=e.id
+                        WHERE e.uid=?""", (row["component_uid"],)).fetchone()[0]
+                    confirm(row["component_uid"], value, workflow.uid, terms["revision"])
                     workflow.confirm_student_evidence(
                         {"component": row["component_uid"], "tier": "standard", "reference": "TEST-EVIDENCE",
                          "eligible": "1"}, terms, f'{key}:{row["component_uid"]}',

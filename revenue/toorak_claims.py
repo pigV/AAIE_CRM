@@ -226,6 +226,16 @@ class ToorakClaims:
         self.check_commencement(configuration)
         current = self.forecast.preview(case_uid, configuration["component_uid"],
                                         configuration["visa"].get("category") == "other_resident_confirmed")
+        if self.formal and not current.get("tuition_review"):
+            from revenue.commission_tuition import PENDING
+
+            raise ValueError(PENDING)
+        if self.formal:
+            from revenue.commission_receivables import DUPLICATE, conflicts, legacy_forecast_row, legacy_reservations
+
+            identity = legacy_forecast_row(current,self.forecast.school_id)
+            if conflicts(identity,legacy_reservations(self.connection,current["student_id"],self.simulation)):
+                raise ValueError(DUPLICATE)
         if current["digest"] != configuration["digest"]:
             raise ValueError("签证、入学、学费或规则来源已变更，须复核预计佣金。")
         evidence = []
@@ -260,6 +270,7 @@ class ToorakClaims:
             facts.update(agent_recruited=True,agent_named_application=True,enrolled=True,
                          course_fee_paid_to_school=True)
         if self.formal:
+            facts["tuition_review"]=current["tuition_review"]
             contract_hash, terms = self.check_formal_payment_terms(
                 facts["contract_uid"], line["commission_rule_version_id"]
             )
@@ -379,10 +390,11 @@ class ToorakClaims:
             self._link_evidence(line,claim,evidence,now)
             return claim
 
-        return self.repository.command(
-            idempotency_key=f"{self.workflow}-claim:{line_uid}", command_type=self.claim_action,
-            aggregate_type="claim",payload=payload,actor_user_id=self.actor,operation=operation,
-        )
+        with self.repository.fee_write_transaction():
+            return self.repository.command(
+                idempotency_key=f"{self.workflow}-claim:{line_uid}", command_type=self.claim_action,
+                aggregate_type="claim",payload=payload,actor_user_id=self.actor,operation=operation,
+            )
 
     def _invoice_claims(self, entity_id=None, claim_uids=None):
         conditions = []
@@ -404,6 +416,8 @@ class ToorakClaims:
             """SELECT claim.uid,claim.claim_number,claim.revenue_entity_id,
                       claim.net_cents,claim.gst_cents,claim.gross_cents,
                       e.authoritative_facts_json,c.id AS case_id,c.student_id,c.uid AS case_uid,
+                      (SELECT ec.uid FROM revenue_enrolment_components ec WHERE ec.id=l.enrolment_component_id)
+                          AS component_uid,
                       entity.legal_name,
                       (SELECT max(r.version_no) FROM revenue_commission_rule_versions r
                         WHERE r.contract_version_id=(SELECT original.contract_version_id
@@ -499,6 +513,23 @@ class ToorakClaims:
             raise ValueError("请选择本付款主体下已审核的学校佣金 Claim。")
         if any(row["invoiced"] for row in rows):
             raise ValueError("所选 Claim 已生成发票，请刷新后重新选择。")
+        if self.formal:
+            from revenue.commission_tuition import PENDING, confirmed_basis
+
+            from revenue.commission_receivables import DUPLICATE, conflicts
+            from revenue.school_commission_history import confirmed_reservations
+
+            for row in rows:
+                facts = json.loads(row["authoritative_facts_json"])
+                review = facts.get("tuition_review")
+                if not review or confirmed_basis(self.connection,review["component"],review["year"],review["period"],
+                         review["contract_uid"],review["contract_revision"],self.simulation)!=review:
+                    raise ValueError(PENDING)
+                identity = {"student_id":row["student_id"], "component_uid":row["component_uid"],
+                            "school_id":self.forecast.school_id, "course_kind":"main",
+                            "commission_year":review["year"]}
+                if conflicts(identity, confirmed_reservations(self.connection,row["student_id"],self.simulation)):
+                    raise ValueError(DUPLICATE)
         return rows
 
     def _school_invoice_preview(self, entity_id, claim_uids, customer_note="", *, manual_lines=(), manual_terms=None):
@@ -508,6 +539,8 @@ class ToorakClaims:
         if manual_lines:
             if not self.formal or self.entity_id != entity_id:
                 raise ValueError("手工明细仅适用于已授权的学校付款主体。")
+            if not self.simulation:
+                raise ValueError("手工明细缺少学生课程及合同学费确认，请从已核对的申领记录开票。")
             from revenue.invoice_billing_details import billing_details
 
             bill_to = billing_details(self.connection, entity_id, self.simulation)["name"]

@@ -5,6 +5,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from tests.commission_review_fixture import add_courses, reviewed_amounts
 from unittest.mock import patch
 
 from pypdf import PdfReader
@@ -26,7 +27,7 @@ from tests.test_revenue_toorak_settlement import ToorakSettlementTests
 
 
 class InstitutionInvoiceTests(RevenueDatabaseFixture, unittest.TestCase):
-    def seed_school(self):
+    def seed_school(self, *, courses=True, reviewed=True):
         connection = self.connect()
         repo = RevenueRepository(connection)
         service = RevenueService(repo)
@@ -56,6 +57,11 @@ class InstitutionInvoiceTests(RevenueDatabaseFixture, unittest.TestCase):
             "gst": "none", "tuition_period": "first_year", "payment_days": "15", "conditions": "TEST enrolment",
         }, analysis, "confirmed-terms")
         connection.commit()
+        if courses:
+            add_courses(connection)
+            self.confirm_amount = reviewed_amounts(self, connection)
+            if reviewed:
+                self.confirm_amount("state-component-123", 100000, workflow.uid, terms["revision"])
         return workflow, terms
 
     def test_school_template_override_invalidates_previous_formal_preview(self):

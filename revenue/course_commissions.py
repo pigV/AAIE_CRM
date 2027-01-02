@@ -143,9 +143,12 @@ def evidence_current(connection,course_id,document_id):
 
 def language_candidates(workflow,terms,facts,*,excluding_draft=None):
     from revenue.institution_commission_draft import _digest
+    from revenue.commission_tuition import PENDING, confirmed_basis
     rule=language_rule(workflow,terms)
     drafts=workflow._drafts_for_target(all_targets=True)
-    reserved={line['component_uid'] for draft in drafts if draft['uid']!=excluding_draft for line in draft['lines']}
+    from revenue.commission_receivables import DUPLICATE, claim_reservations, conflicts, draft_reservations
+
+    reserved=draft_reservations(drafts,excluding=excluding_draft)
     today=datetime.now(ZoneInfo('Australia/Melbourne')).date().isoformat()
     for component in language_components(workflow):
         base={k:component[k] for k in ('component_uid','student_id','student_name','school_name','school_id','course','course_kind')}
@@ -177,11 +180,9 @@ def language_candidates(workflow,terms,facts,*,excluding_draft=None):
             later=[start for start in authority_version_starts(workflow.db,workflow.target[1],workflow.pilot.simulation) if start>terms['start']]
             if later and commission_day>=min(later):
                 yield {**base,'reason':'语言课程实际开学日适用该教育局新版合同。'};continue
-        if component['component_uid'] in reserved or workflow.db.execute('''SELECT 1 FROM revenue_commission_lines l
-            JOIN revenue_commission_instalments i ON i.commission_line_id=l.id
-            JOIN revenue_claim_allocations a ON a.commission_instalment_id=i.id
-            WHERE l.enrolment_component_id=?''',(component['component_id'],)).fetchone():
-            yield {**base,'reason':'语言课程已有申领或发票草稿，请核对历史。'};continue
+        base.update(commission_year=int(commission_day[:4]),academic_period="whole_course")
+        if conflicts(base,reserved+claim_reservations(workflow.db,component["student_id"],workflow.pilot.simulation)):
+            yield {**base,"reason":DUPLICATE};continue
         if not fact or fact.get('course_rule_revision')!=rule['revision']:
             yield {**base,'reason':'请核对语言课程独立申领条件和凭证。','needs_evidence':True};continue
         rows=list(workflow.db.execute('''SELECT t.*,
@@ -194,14 +195,11 @@ def language_candidates(workflow,terms,facts,*,excluding_draft=None):
         if len(rows)!=1 or not evidence_current(workflow.db,component['course_id'],rows[0]['evidence_document_id']):
             yield {**base,'reason':'缺少有效语言学费原件，或CoE课程证据已变化。'};continue
         tuition=rows[0]
-        cents=tuition['tuition_cents']-tuition['reduction']
-        basis = None
-        if deferred_start:
-            basis = workflow.deferral_tuition(terms, component["component_uid"], deferred_start, "whole_course")
-            if not basis:
-                yield {**base, "reason": "请根据延期新版语言 CoE 重新核对计佣学费。"}
-                continue
-            cents = basis["cents"]
+        review=confirmed_basis(workflow.db,component['component_uid'],int(commission_day[:4]),
+                               'whole_course',workflow.uid,terms['revision'],workflow.pilot.simulation)
+        if not review:
+            yield {**base,'reason':PENDING};continue
+        cents=review['cents']
         if cents<=0:
             yield {**base,'reason':'扣除调整后语言学费为零。'};continue
         points=rule['rates']['standard']
@@ -209,8 +207,9 @@ def language_candidates(workflow,terms,facts,*,excluding_draft=None):
         if amounts['gross_cents']<=0:
             yield {**base,'reason':'计算后的语言佣金为零。'};continue
         row={**base,'uid':component['component_uid']+':whole_course','academic_period':'whole_course',
-             'tier':'standard','tuition_cents':cents,'rate_basis_points':points,'evidence':fact['reference'],**amounts}
+             'tier':'standard','tuition_cents':cents,'rate_basis_points':points,'evidence':fact['reference'],
+             'tuition_review':review,**amounts}
         if deferred_start:
-            row.update(commission_start=deferred_start, tuition_review=basis)
+            row['commission_start'] = deferred_start
         row['revision']=_digest([terms['revision'],rule,dict(commencement),dict(tuition),row])
         yield row

@@ -65,6 +65,12 @@ class MultiSchoolProcessingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"设置已变更"):
             save_mail_settings(service.repository,entity_id,1,"stale","stale@school-b.example.test",True,True,"")
         claims = ToorakClaims(service,1,"Admin",fixture.actions.document_root,formal=True,school_id=10,entity_id=entity_id)
+        from tests.commission_review_fixture import add_courses, reviewed_amounts
+        add_courses(connection)
+        confirm = reviewed_amounts(self, connection)
+        forecast = claims.forecast.preview(case,component["component_uid"])
+        rule = forecast["rule"]["rule_uid"]
+        confirm(component["component_uid"], 1200000, rule, rule, year=today.year)
         forecast = claims.forecast.preview(case,component["component_uid"])
         self.assertEqual((96000,0,96000),tuple(forecast[key] for key in ("net_cents","gst_cents","gross_cents")))
         line = claims.forecast.save(case,component["component_uid"],False,forecast["digest"])

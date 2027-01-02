@@ -83,7 +83,7 @@ class RevenueClaimHardGateTests(RevenueDatabaseFixture, unittest.TestCase):
     def test_ready_claim_persists_immutable_evaluation_and_existing_document_links(self):
         with self.connect() as connection:
             service, line = self._setup_line(
-                connection,
+                connection, school=False,
                 claim_trigger={"operator": "and", "terms": [
                     {"fact": "commenced", "operator": "eq", "value": True},
                     {"fact": "days_since_commencement", "operator": "gte", "value": 28},
@@ -156,13 +156,17 @@ class RevenueClaimHardGateTests(RevenueDatabaseFixture, unittest.TestCase):
             self.assertTrue(coe_path.is_file())
             self.assertTrue(id_path.is_file())
 
-    def _setup_line(self, connection, *, claim_trigger, document_requirements=None):
+    def _setup_line(self, connection, *, claim_trigger, document_requirements=None, school=True):
         self.seed_component_authorities(connection)
         service = RevenueService(RevenueRepository(connection))
         case = service.open_case(100, 1, "case")
+        if not school:
+            connection.execute("INSERT INTO higher_education_applications VALUES(205,100,20)")
         component = service.link_enrolment_component(
-            case["uid"], "school", "school_enrolment", 204, 1, "component",
-            final_acceptance_id=201, school_enrolment_id=204, coe_oshc_id=202,
+            case["uid"], "school" if school else "higher_education",
+            "school_enrolment" if school else "higher_education_application", 204 if school else 205, 1, "component",
+            final_acceptance_id=201, school_enrolment_id=204 if school else None, coe_oshc_id=202,
+            higher_education_application_id=None if school else 205,
         )
         entity = service.create_revenue_entity("school", "Commission School", 1, "entity")
         document = service.register_document(

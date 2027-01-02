@@ -5,6 +5,7 @@ from html import escape
 from urllib.parse import quote
 
 from revenue import vic_rcti
+from revenue.commission_policy import MAX_BANDS, PROOFS, STUDENT_TYPES, eligible_editor
 from revenue.act_invoice import PAYMENT_TERMS_ZH, TARGET as ACT_TARGET
 from revenue.institution_commission_draft import (
     CONFIRMED, FEE_PERIODS, GST_MODES, NSW_CLAIMS_ONLY, NSW_RATE_LABELS, TIER_LABELS, InstitutionCommissionDraft,
@@ -80,6 +81,8 @@ class CommissionTermsEditor:
                 days = terms["payment_days"]
                 inp("付款期限（天）", "payment_days", "" if days is None else days,
                     kind="number", attrs='min="0" max="365"' + (' required' if mode != NSW_CLAIMS_ONLY else ""))
+            if eligible_editor(self.target, terms):
+                fields["rule_policy"] = _structured_editor(self.target, terms, form)
             history = self.repository.connection.execute(
                 """SELECT occurred_at, after_json FROM revenue_audit_events
                     WHERE action=? AND aggregate_uid=? ORDER BY id DESC LIMIT 20""", (CONFIRMED, self.uid),
@@ -151,3 +154,72 @@ class CommissionTermsEditor:
           {"".join(fields.values())}
           <button class="primary" type="submit">保存修改</button></form>{language_html}{history_html}'''
         return _page("编辑佣金条款", body, back_href=base, back_label="返回学校佣金")
+
+
+def _structured_editor(target, terms, form):
+    policy = terms.get("rule_policy") or {}
+    received = form is not None
+    submitted = form or {}
+
+    def text(value):
+        return escape(str(value), quote=True)
+
+    def value(name, default=""):
+        return submitted.get(name, default)
+
+    def checkbox(name, label, selected):
+        checked = " checked" if value(name, "" if received else "1" if selected else "") == "1" else ""
+        return f'<label><input type="checkbox" name="{name}" value="1"{checked}> {escape(label)}</label>'
+
+    def inp(name, label, default="", attrs=""):
+        return f'<label>{escape(label)}<input name="{name}" value="{text(value(name, default))}" {attrs}></label>'
+
+    def select(name, label, choices, default=""):
+        chosen = value(name, default)
+        options = "".join(f'<option value="{key}"{" selected" if chosen == key else ""}>{escape(title)}</option>'
+                          for key, title in choices.items())
+        return f'<label>{escape(label)}<select name="{name}">{options}</select></label>'
+
+    bands = policy.get("bands", ())
+    indices = min(MAX_BANDS, max(4, len(bands)+2, max(
+        (int(key.split("_")[1]) for key in submitted if key.startswith("band_")
+         and len(key.split("_")) > 2 and key.split("_")[1].isascii() and key.split("_")[1].isdigit()
+         and len(key.split("_")[1]) < 3), default=0)))
+    rows = []
+    for index in range(1, indices+1):
+        band = bands[index-1] if index <= len(bands) else {}
+        prefix = f"band_{index}_"
+        grade_choices = {"": "不限", "Prep / Foundation": "Prep / Foundation",
+                         **{f"Year {level}": f"Year {level}" for level in range(1, 13)}}
+        fields = [
+            select(prefix+"kind", "计算方式", {"": "不用此档", "percent": "比例", "fixed": "固定金额"}, band.get("kind", "")),
+            inp(prefix+"amount", "比例（%）或固定金额（AUD）",
+                f'{band["amount"]/100:g}' if band else "", 'inputmode="decimal"'),
+            inp(prefix+"year", "第几个学年（选填）", band.get("year") or "", 'inputmode="numeric"'),
+            select(prefix+"grade", "入读年级", grade_choices, band.get("grade", "")),
+            inp(prefix+"course", "CRM 课程名称（选填）", band.get("course", ""), 'maxlength="200"'),
+            select(prefix+"student_type", "学生类型", {"": "不限", **STUDENT_TYPES}, band.get("student_type", "")),
+        ]
+        rows.append(f'<fieldset><legend>佣金档位 {index}</legend>{"".join(fields)}</fieldset>')
+    triggers = {"": "请选择", "invoice_date": "发票日期"}
+    if target[0] != "authority":
+        triggers["valid_invoice_received"] = "校方收到有效发票"
+    evidence = "".join(checkbox(f"policy_{key}", label, key in policy.get("proof", ()))
+                       for key, label in PROOFS.items() if key != "schedule")
+    instalments = ""
+    if target[0] == "school" and not terms.get("claim_instalments"):
+        phases = {item["number"]: item["share_basis_points"] for item in policy.get("phases", ())}
+        controls = "".join(inp(f"policy_share_{index}", f"第 {index} 期（%）",
+                               f"{phases[index]/100:g}" if index in phases else "", 'inputmode="decimal"')
+                           for index in range(1, 7))
+        instalments = f'<fieldset><legend>首年分期（选填）</legend>{controls}</fieldset>'
+    start = policy.get("payment_trigger", terms.get("payment_trigger", ""))
+    return (f'<details{" open" if policy or received else ""}><summary>分档、分期与申领规则</summary>'
+            + checkbox("policy_enabled", "启用以下已审核的佣金规则", bool(policy))
+            + inp("policy_reference", "合同条款位置", policy.get("reference", ""), 'maxlength="600"')
+            + inp("policy_wait_days", "实际开学后等待天数", policy.get("wait_days", ""), 'inputmode="numeric"')
+            + select("policy_payment_trigger", "付款期限起算点", triggers, start)
+            + f'<fieldset><legend>须核对的凭证</legend>{evidence}</fieldset>'
+            + "".join(rows) + instalments
+            + checkbox("policy_reviewed", "我已核对合同原件、档位、分期、付款期限和 GST", False)
+            + "</details>")

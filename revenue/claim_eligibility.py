@@ -173,6 +173,11 @@ class ClaimEligibilityResolver:
                     "code": f"missing_required_document:{requirement['document_kind']}",
                     "message": f"Required document is unavailable: {requirement['document_kind']}.",
                 })
+        if not reasons and line["component_kind"] == "school":
+            reasons.append({
+                "code":"school_commission_requires_contract_period",
+                "message":"请从学校合同的已核对计佣期次申领，档案预计金额不能直接申领。",
+            })
         return ClaimEligibilityDecision(
             eligible=not reasons,
             facts=facts,

@@ -1,5 +1,6 @@
 from io import BytesIO
 import unittest
+from tests.commission_review_fixture import formal_review
 
 from pypdf import PdfReader
 
@@ -102,6 +103,7 @@ class FormalCommissionTests(unittest.TestCase):
                 (forecast["rule"]["contract_uid"],),
             )
             forecast.update(school_commission_formal=True,school_commission_simulation=True)
+            formal_review(self, self.connection, forecast)
             formal_snapshot = fixture.actions.service._rule_snapshot("commission","formal-fixture",forecast,1)
             self.connection.execute("UPDATE revenue_commission_lines SET rule_snapshot_id=? WHERE id=?",
                                     (formal_snapshot["id"],fixture.line["id"]))

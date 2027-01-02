@@ -363,13 +363,19 @@ class InstitutionCommissionDraft:
             else:
                 days = None
             rates = {name: _rate(_value(form, name)) for name in current["rates"]}
+            from revenue.commission_policy import form_policy
+
+            policy = form_policy(form, {**current, "period": period}, self.target)
+            if current.get("claim_instalments") and period != current["period"]:
+                raise ValueError("这个合同已确认分期，不能更改学费周期。")
             version = new_uid("terms")
             evidence = (current.get("evidence_revision", current["revision"])
-                        if conditions == current["conditions"] else version)
+                        if conditions == current["conditions"] and policy == current.get("rule_policy") else version)
             return {**current, "revision": version, "previous_revision": revision,
                     "evidence_revision": evidence, "start": start, "end": end,
                     "gst": gst, "conditions": conditions, "period": period,
-                    "payment_days": days, "rates": rates}
+                    "payment_days": days, "rates": rates,
+                    **({"rule_policy": policy, "payment_trigger": policy["payment_trigger"]} if policy else {})}
 
         return self.repo.command(
             idempotency_key=key, command_type=CONFIRMED, aggregate_type="institution_commission_terms",
@@ -719,12 +725,16 @@ class InstitutionCommissionDraft:
 
     @staticmethod
     def invoice_line_gst(line, gst_mode):
+        if "commission_base_cents" in line:
+            return {**line, **commission_gst_amounts(line["commission_base_cents"], gst_mode)}
         if line.get("instalment_no"):
             from revenue.k12_annual import instalment_amount
 
+            band = line.get("commission_band",{})
             return {**line, **instalment_amount(line["tuition_source"]["cents"],
                        line["instalment_prior_portion"], line["instalment_portion"],
-                       line["rate_basis_points"], gst_mode)}
+                       line["rate_basis_points"], gst_mode,
+                       fixed_cents=band.get("amount") if band.get("kind")=="fixed" else None)}
         commission = apply_basis_points(line["tuition_cents"], line["rate_basis_points"])
         return {**line, **commission_gst_amounts(commission, gst_mode)}
 
@@ -881,6 +891,10 @@ class InstitutionCommissionDraft:
                   "tier": tier, "reference": reference}
         if language:
             result['course_rule_revision']=rule['revision']
+        if terms.get("rule_policy") and not language:
+            from revenue.commission_policy import verified_evidence
+
+            result.update(verified_evidence(form, terms))
         if nsw:
             result.update(self._nsw_evidence(form, terms))
         if rcti:
@@ -914,8 +928,16 @@ class InstitutionCommissionDraft:
         return bool(re.fullmatch(r"year_[1-9]\d*", value))
 
     def candidates(self, terms, *, excluding_draft=None):
+        from revenue.commission_policy import band_amount, evidence_gap, policy_band
+        from revenue.commission_receivables import (DUPLICATE, claim_reservations, conflicts, draft_reservations)
+        from revenue.commission_tuition import PENDING, confirmed_basis
         from revenue.course_commissions import language_candidates
-        from revenue.k12_annual import candidates_for_component, supports
+        from revenue.k12_annual import candidates_for_component, enrolments, supports
+        if getattr(self, "payer_review_required", False):
+            from revenue.institution_contract_versions import payer_review_current
+
+            if not payer_review_current(self, terms):
+                return
         facts = self._facts(terms)
         if terms.get("payment_mode") == vic_rcti.PAYMENT:
             yield from self._vic_estimates(terms, facts)
@@ -923,8 +945,12 @@ class InstitutionCommissionDraft:
             return
         nsw = terms.get("payment_mode") == NSW_CLAIMS_ONLY
         drafts = self._drafts_for_target(all_targets=True)
+        drafts = [draft for draft in drafts if not draft.get("withdrawal")]
         reserved = {(line["component_uid"], line["academic_period"])
                     for draft in drafts if draft["uid"] != excluding_draft for line in draft["lines"]}
+        school_workflow = self.target[0] in {"school","authority"}
+        scopes = draft_reservations(drafts,excluding=excluding_draft) if school_workflow else []
+        claimed = {}
         next_start = min((
             start for start in authority_version_starts(self.db, self.target[1], self.pilot.simulation)
             if start > terms["start"]
@@ -939,12 +965,27 @@ class InstitutionCommissionDraft:
             if student.get("school_name"):
                 base.update(school_id=student["school_id"], school_name=student["school_name"])
             if student.get("assignment_reason"):
-                yield {**base, "reason": student["assignment_reason"]}
+                from revenue.school_commission_ownership import TRANSFER_MESSAGE, school_commission_round
+
+                transfer = school_workflow and (
+                    student["assignment_reason"] == TRANSFER_MESSAGE
+                    or student.get("application_cycle_id") and school_commission_round(
+                        self.db,student["application_cycle_id"],student["student_id"]) == "transfer")
+                yield {**base,"reason":TRANSFER_MESSAGE,"receivable_status":"转学零佣金",
+                       "projected_cents":0} if transfer else {**base,"reason":student["assignment_reason"]}
                 continue
+            student_key = student["student_id"]
+            if school_workflow and student_key not in claimed:
+                claimed[student_key] = claim_reservations(self.db,student_key,self.pilot.simulation)
+            reservations = scopes + claimed.get(student_key,[])
             if annual_supported:
-                annual = candidates_for_component(self, terms, student, base, drafts, excluding_draft=excluding_draft)
+                annual = candidates_for_component(self, terms, student, base, drafts,
+                                                   excluding_draft=excluding_draft,reservations=reservations)
                 if annual is not None:
                     yield from annual
+                    continue
+                if terms.get("rule_policy"):
+                    yield {**base, "reason": "请先核对学生当年的正式在读记录和年级。"}
                     continue
             if self.target[0] == "provider" and (
                 not student["accepted"] or student["component_status"] != "active"
@@ -972,13 +1013,30 @@ class InstitutionCommissionDraft:
                     JOIN revenue_claim_allocations a ON a.commission_instalment_id=i.id
                    WHERE l.enrolment_component_id=?""", (student["component_id"],),
             ).fetchone()
-            if previous:
+            if previous and not school_workflow:
                 yield {**base, "reason":"已有佣金申领记录，请核对历史单据。"}
                 continue
             fact = facts.get(component)
             if nsw and not fact:
                 yield {**base, "reason": "请先核对申领条件和凭证。", "needs_evidence": True}
                 continue
+            policy = terms.get("rule_policy")
+            if policy:
+                if self.target[0] in {"school", "authority"} and any(band["course"] for band in policy["bands"]):
+                    began = commencement["actual_commencement_date"]
+                    matches = [row for row in enrolments(self, student) if row[0] and row[0] <= began <= (row[1] or today)]
+                    if len(matches) != 1 or len(matches[0]) <= 4 or not matches[0][4]:
+                        yield {**base, "reason": "缺少已确认的课程记录。", "needs_evidence": True}
+                        continue
+                    base["course"] = matches[0][4]
+                if not fact:
+                    yield {**base, "reason": "请先核对申领条件和凭证。", "needs_evidence": True}
+                    continue
+                gap = evidence_gap(terms, fact, date.fromisoformat(commencement["actual_commencement_date"]),
+                                   date.fromisoformat(today))
+                if gap:
+                    yield {**base, "reason": gap, "needs_evidence": True}
+                    continue
             period_mode = fact["base_period"] if nsw else terms["period"]
             tuition_rows = [
                 row for row in self.db.execute(
@@ -997,17 +1055,23 @@ class InstitutionCommissionDraft:
             for tuition in tuition_rows:
                 period = tuition["academic_period"].casefold().strip() if period_mode == "each_year" else period_mode
                 groups.setdefault(period,[]).append(tuition)
+            if not groups and not nsw and self.target[0] in {"school","authority"} and period_mode!="each_year":
+                groups[period_mode] = [None]
+            if not groups and policy and period_mode != "each_year":
+                band, _ = policy_band(policy, year=1, course=base["course"], student_type=fact.get("student_type", ""))
+                if band and band["kind"] == "fixed":
+                    groups[period_mode] = [None]
             if not groups:
                 yield {**base, "reason": f'缺少有凭证的已确认 AUD {FEE_PERIODS[period_mode]}。',
                        **({"needs_evidence": True} if nsw else {})}
                 continue
             for period, rows in groups.items():
                 row = {**base,"academic_period":period}
-                prior_period = [p for c,p in reserved if c==component]
+                prior_period = [p for c,p in reserved if c==component] if not school_workflow else []
                 if period in prior_period or (prior_period and (
                     terms["period"] != "each_year" or any(p in FEE_PERIODS for p in prior_period)
                 )):
-                    yield {**row,"reason":"已有发票草稿，避免重复开票。"}
+                    yield {**row,"reason":DUPLICATE}
                     continue
                 if len(rows) != 1:
                     yield {**row,"reason":"同一计佣周期有多份学费记录，请先核对。"}
@@ -1016,24 +1080,46 @@ class InstitutionCommissionDraft:
                     yield {**row,"reason":"请先核对申领条件和凭证。","needs_evidence":True}
                     continue
                 tuition = rows[0]
-                base_cents = tuition["tuition_cents"] - tuition["reduction"]
+                base_cents = tuition["tuition_cents"] - tuition["reduction"] if tuition else 0
+                if not nsw and self.target[0] in {"school","authority"}:
+                    study_year = int(period.removeprefix("year_")) if period_mode=="each_year" else 1
+                    year=int(commission_day[:4])+study_year-1
+                    scope_period="year_1" if period_mode=="first_year" else period_mode
+                    row.update(commission_year=year,course_kind="main")
+                    if conflicts(row,reservations):
+                        yield {**row,"reason":DUPLICATE}
+                        continue
+                    review=confirmed_basis(self.db,component,year,scope_period,self.uid,terms["revision"],
+                                           self.pilot.simulation)
+                    if not review:
+                        yield {**row,"reason":PENDING}
+                        continue
+                    base_cents=review["cents"]
+                    row["tuition_review"]=review
                 if deferred_start:
                     if nsw:
-                        # NSW uses its separately reviewed claims process and a
-                        # tuition source attached to the reissued CoE.
                         from coe_deferral import tuition_source_is_current
 
-                        if not tuition_source_is_current(self.db, component, tuition["id"]):
+                        if not tuition or not tuition_source_is_current(self.db, component, tuition["id"]):
                             yield {**row, "reason": "请根据延期新版 CoE 重新核对学费。"}
                             continue
-                    else:
-                        basis = self.deferral_tuition(terms, component, deferred_start, period_mode)
-                        if not basis:
-                            yield {**row, "reason": "请根据延期新版 CoE 重新核对计佣学费。"}
-                            continue
-                        base_cents = basis["cents"]
-                        row["tuition_review"] = basis
                     row["commission_start"] = deferred_start
+                if policy:
+                    study_year = int(period.removeprefix("year_")) if period_mode == "each_year" else 1
+                    band, gap = policy_band(policy, year=study_year, course=base["course"],
+                                            student_type=fact.get("student_type", ""))
+                    if not band:
+                        yield {**row, "reason": gap, "needs_evidence": True}
+                        continue
+                    if band["kind"] == "fixed" or base_cents > 0:
+                        row.update(uid=f"{component}:{period}", tier=fact["tier"], tuition_cents=max(0, base_cents),
+                                   evidence=fact["reference"], **band_amount(band, base_cents, terms["gst"]))
+                        row["revision"] = _digest([terms["revision"], dict(commencement), dict(tuition) if tuition else None, fact, row])
+                        if row["gross_cents"] > 0:
+                            yield row
+                        else:
+                            yield {**base, "academic_period": period, "reason": "计算后佣金金额为零。"}
+                        continue
                 if base_cents <= 0:
                     yield {**row,"reason":"扣除已确认减免后，计佣学费为零。"}
                     continue
@@ -1049,7 +1135,7 @@ class InstitutionCommissionDraft:
                     continue
                 row.update({"uid":f'{component}:{period}',"tier":fact["tier"],"rate_basis_points":points,
                             "tuition_cents":base_cents,"evidence":fact["reference"],**amounts})
-                row["revision"] = _digest([terms["revision"],dict(commencement),dict(tuition),row])
+                row["revision"] = _digest([terms["revision"],dict(commencement),dict(tuition) if tuition else None,row])
                 yield row
 
         yield from language_candidates(self,terms,facts,excluding_draft=excluding_draft)
@@ -1087,10 +1173,45 @@ class InstitutionCommissionDraft:
                 row.update(commission_start=deferred_start, tuition_review=basis)
             result = vic_rcti.estimate(terms, fact, deferred_start or actual_start, today, next_start=next_start)
             if "gross_cents" in result:
+                from revenue.commission_tuition import PENDING, confirmed_basis
+
+                review=confirmed_basis(self.db,component,int((deferred_start or actual_start)[:4]),"year_1",
+                                       self.uid,terms["revision"],self.pilot.simulation)
+                if not review or review["cents"]!=fact["paid_tuition_cents"]:
+                    yield {**row,"reason":PENDING}
+                    continue
+                if fact.get("english_paid_cents"):
+                    language_reviews=[]
+                    for course in self._components():
+                        if course.get("case_id")!=student.get("case_id") or course.get("course_kind")!="language":
+                            continue
+                        if course.get("assignment_reason"):
+                            continue
+                        attendance=self.db.execute(
+                            """SELECT actual_commencement_date FROM revenue_commencement_facts
+                               WHERE enrolment_component_id=? AND status='confirmed'""",(course["component_id"],)
+                        ).fetchone()
+                        language_start = self._deferral_start(course["component_uid"])
+                        if attendance and (not language_start or attendance[0] >= language_start):
+                            year = int((language_start or attendance[0])[:4])
+                            item=confirmed_basis(self.db,course["component_uid"],year,"whole_course",
+                                                 self.uid,terms["revision"],self.pilot.simulation)
+                            if item and item["basis"]=="paid":
+                                language_reviews.append(item)
+                    if sum(item["cents"] for item in language_reviews)!=fact["english_paid_cents"]:
+                        yield {**row,"reason":"请分别核对强化英语课程实付学费与合同认可的计佣学费。"}
+                        continue
+                    result["language_tuition_reviews"]=language_reviews
+                result["tuition_review"]=review
                 result["eligible_on"] = eligible_on
             yield {**row, **result, "evidence": fact["reference"] if fact else ""}
 
     def create_invoice_draft(self, selection, revision, terms, key, *, customer_note=""):
+        if getattr(self, "payer_review_required", False):
+            from revenue.institution_contract_versions import payer_review_current
+
+            if not payer_review_current(self, terms):
+                raise ValueError("当前合同的付款主体和开票资料须核对后才能生成发票草稿。")
         if terms.get("payment_mode") == NSW_CLAIMS_ONLY:
             raise ValueError(NSW_BLOCK_INVOICE + " 发票功能未开放。")
         if terms.get("payment_mode") == vic_rcti.PAYMENT:
@@ -1112,10 +1233,14 @@ class InstitutionCommissionDraft:
             if not all(uid in candidates for uid in ids):
                 raise ValueError("所选记录已生成草稿或资料已变更，请刷新后复核。")
             rows = [candidates[uid] for uid in ids]
+            if self.target[0] in {"school","authority"}:
+                from revenue.commission_receivables import unique_selection
+
+                unique_selection(rows)
             instalments = [(row["student_id"], row["school_id"], row["commission_year"])
                            for row in rows if row.get("instalment_no")]
             if len(instalments) != len(set(instalments)):
-                raise ValueError("同一学生的两期佣金须分期开具，请分开建立草稿。")
+                raise ValueError("同一学生的多期佣金须分期开具，请分开建立草稿。")
             if _digest(sorted(row["revision"] for row in candidates.values())) != revision:
                 raise ValueError("学生资料或佣金金额已变更，请刷新后复核。")
             return {"uid":new_uid("commission-draft"),"target":list(self.target),
@@ -1124,10 +1249,11 @@ class InstitutionCommissionDraft:
                     "created_on":datetime.now(ZoneInfo("Australia/Melbourne")).date().isoformat(),
                     "lines":rows, **({"customer_note": customer_note} if customer_note else {}),
                     **{field:sum(row[field] for row in rows) for field in ("net_cents","gst_cents","gross_cents")}}
-        return self.repo.command(
-            idempotency_key=key, command_type=DRAFT, aggregate_type="institution_commission_invoice_draft",
-            payload=payload, actor_user_id=self.actor, operation=operation,
-        )
+        with self.repo.fee_write_transaction():
+            return self.repo.command(
+                idempotency_key=key, command_type=DRAFT, aggregate_type="institution_commission_invoice_draft",
+                payload=payload, actor_user_id=self.actor, operation=operation,
+            )
 
     def render_pdf(self, invoice):
         from revenue.invoice_templates import _bill_to_layout, _version, default_layout, invoice_layout_selection, invoice_template_context
@@ -1135,12 +1261,14 @@ class InstitutionCommissionDraft:
         from revenue.pdf import render_configured_commission_invoice
         from revenue.k12_annual import line_description
 
+        terms = self.terms() or {}
+        timing = "the invoice date" if terms.get("payment_trigger") == "invoice_date" else "receipt of a valid invoice"
         data = {
             "bill_to":invoice["payer"],"document_number":"DRAFT",
             "issue_date":invoice["created_on"],"due_date":None,
             "draft_notice":True,"test_only":self.pilot.simulation,
-            "gst_mode":invoice.get("gst_mode") or (self.terms() or {}).get("gst"),
-            "payment_terms":f'Within {invoice["payment_days"]} days of receipt of a valid invoice',
+            "gst_mode":invoice.get("gst_mode") or terms.get("gst"),
+            "payment_terms":f'Within {invoice["payment_days"]} days of {timing}',
             **{field:invoice[field] for field in ("net_cents","gst_cents","gross_cents")},
             "lines":[{"description":line_description(row, invoice["payer"]) or " | ".join(filter(None, (
                          row["student_name"], row["student_id"], row.get("school_name"), row.get('course'), row["academic_period"],

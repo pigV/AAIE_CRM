@@ -110,6 +110,28 @@ class RevenueDirectCommissionTests(RevenueDatabaseFixture, unittest.TestCase):
         self.assertEqual(0, pending["claimable_unclaimed"])
         self.assertEqual(0, pending["open_clawbacks"])
 
+    def test_school_forecast_cannot_be_claimed_directly(self):
+        with self.connect() as connection:
+            service, case, component, entity, contract = self._setup(connection, "school")
+            service.record_tuition(component["uid"], "2026", "tuition", 2000000, "official", 1, "tuition")
+            service.confirm_commencement(component["uid"], "2026-02-02", 1, "commence")
+            rule = service.activate_commission_rule(contract["uid"], {
+                "fee_components": ["tuition"],
+                "instalments": [dict(instalment_no=1, academic_period="2026", rate_basis_points=1000)],
+                "claim_trigger": dict(fact="commenced", operator="eq", value=True),
+            }, actor_user_id=1, actor_role="Admin", idempotency_key="rule")
+            line = service.calculate_commission(case["uid"], component["uid"], entity["uid"], rule["uid"],
+                                                actor_user_id=1, actor_role="Admin", idempotency_key="calculate")
+            self.assertEqual(line["status"], "forecast")
+            self.assertFalse(service.evaluate_claim_eligibility(line["uid"], {"commenced": True})["eligible"])
+            self.assertEqual(tuple(connection.execute(
+                "SELECT status, eligible_cents FROM revenue_commission_instalments").fetchone()), ("forecast", 0))
+            decision = service.issue_claim(line["uid"], [dict(instalment_no=1, claimed_cents=100)],
+                                           "2026-08-29", 1, "Admin", "claim")
+            self.assertFalse(decision["eligible"])
+            self.assertEqual(decision["reasons"][0]["code"], "school_commission_requires_contract_period")
+            self.assertEqual(connection.execute("SELECT count(*) FROM revenue_claims").fetchone()[0], 0)
+
     def test_multi_year_fee_component_commission_partial_claim_clawback_and_forecast(self):
         with self.connect() as connection:
             service, case, component, entity, contract = self._setup(connection)
@@ -205,13 +227,17 @@ class RevenueDirectCommissionTests(RevenueDatabaseFixture, unittest.TestCase):
             self.assertEqual(1, coverage["待申领"])
             self.assertEqual(1, coverage["已申领"])
 
-    def _setup(self, connection):
+    def _setup(self, connection, kind="higher_education"):
         self.seed_component_authorities(connection)
         service = RevenueService(RevenueRepository(connection))
         case = service.open_case(100, 1, "case")
+        if kind == "higher_education":
+            connection.execute("INSERT INTO higher_education_applications VALUES(205,100,20)")
         component = service.link_enrolment_component(
-            case["uid"], "school", "school_enrolment", 204, 1, "component",
-            final_acceptance_id=201, school_enrolment_id=204, coe_oshc_id=202,
+            case["uid"], kind, "school_enrolment" if kind == "school" else "higher_education_application",
+            204 if kind == "school" else 205, 1, "component",
+            higher_education_application_id=205 if kind == "higher_education" else None,
+            final_acceptance_id=201, school_enrolment_id=204 if kind == "school" else None, coe_oshc_id=202,
         )
         entity = service.create_revenue_entity("school", "Commission School", 1, "entity")
         document = service.register_document(

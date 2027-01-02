@@ -1733,6 +1733,7 @@ class RevenueService:
             calculated = CommissionRuleEvaluator().calculate(
                 commissionable, [dict(row) for row in rate_terms], gst_mode=configuration.get("gst_mode")
             )
+            school_forecast = component["component_kind"] == "school"
             uid = new_uid("commission-line")
             net = sum(item["net_cents"] for item in calculated)
             gst = sum(item["gst_cents"] for item in calculated)
@@ -1741,9 +1742,10 @@ class RevenueService:
                      uid,commercial_case_id,enrolment_component_id,revenue_entity_id,
                      commission_rule_version_id,rule_snapshot_id,commissionable_cents,
                      net_cents,gst_cents,gross_cents,currency_code,status,calculated_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,'AUD','accrued',?)""",
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,'AUD',?,?)""",
                 (uid, case["id"], component["id"], entity["id"], rule["id"],
-                 snapshot["id"], commissionable, net, gst, net + gst, self.repository.now()),
+                 snapshot["id"], commissionable, net, gst, net + gst,
+                 "forecast" if school_forecast else "accrued", self.repository.now()),
             )
             line = self.repository.require_by_uid("revenue_commission_lines", uid)
             instalments = []
@@ -1753,10 +1755,11 @@ class RevenueService:
                     """INSERT INTO revenue_commission_instalments(
                          uid,commission_line_id,instalment_no,academic_period,net_cents,
                          gst_cents,gross_cents,eligible_cents,claimed_cents,status,created_at
-                       ) VALUES(?,?,?,?,?,?,?,?,0,'eligible',?)""",
+                       ) VALUES(?,?,?,?,?,?,?,?,0,?,?)""",
                     (instalment_uid, line["id"], item["instalment_no"],
                      item["academic_period"], item["net_cents"], item["gst_cents"],
-                     item["gross_cents"], item["gross_cents"], self.repository.now()),
+                     item["gross_cents"], 0 if school_forecast else item["gross_cents"],
+                     "forecast" if school_forecast else "eligible", self.repository.now()),
                 )
                 instalments.append(self.repository.require_by_uid(
                     "revenue_commission_instalments", instalment_uid
@@ -1839,7 +1842,10 @@ class RevenueService:
         ).fetchone()
         configuration = json.loads(snapshot[0])
         trigger = configuration.get("claim_trigger")
-        eligible = configuration.get("toorak_forecast") is not True and (
+        component = self.connection.execute(
+            "SELECT component_kind FROM revenue_enrolment_components WHERE id=?", (line["enrolment_component_id"],)
+        ).fetchone()
+        eligible = component[0] != "school" and configuration.get("toorak_forecast") is not True and (
             not trigger or CommissionRuleEvaluator().evaluate_trigger(trigger, facts)
         )
         return {"commission_line_uid": commission_line_uid, "eligible": eligible,

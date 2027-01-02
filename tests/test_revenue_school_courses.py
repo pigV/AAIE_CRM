@@ -14,7 +14,7 @@ class SchoolCourseTests(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
         self.fixture.setUp()
         self.db = self.fixture.db
-        self.db.executescript((ROOT/'migrations/20261120_052_school_course_tuition.sql').read_text())
+        self.confirm_amount = self.fixture.confirm_amount
         self.db.execute('ALTER TABLE coe_oshc ADD COLUMN student_id TEXT')
         self.db.execute('ALTER TABLE coe_oshc ADD COLUMN coe_provider TEXT')
         self.db.execute('ALTER TABLE coe_oshc ADD COLUMN coe_course TEXT')
@@ -30,7 +30,12 @@ class SchoolCourseTests(unittest.TestCase):
                 'confirmed':True,'reference':'TEST CoE page 1 course block'}
 
     def save(self, entries, coe=991, student='TEST-PENINSULA-SCHEDULE'):
-        return save_coe_courses(self.db, student, coe, entries, self.fixture.proof('coe', coe), 1)
+        result = save_coe_courses(self.db, student, coe, entries, self.fixture.proof('coe', coe), 1)
+        for entry in entries:
+            if entry["course_kind"] == "main":
+                self.confirm_amount("state-component-125", entry["cents"], self.fixture.workflow.uid,
+                                    self.fixture.terms["revision"])
+        return result
 
     def test_shared_coe_separates_components_and_is_idempotent(self):
         entries = [self.entry('language',600000), self.entry('main',1200000)]
@@ -230,6 +235,8 @@ class SchoolCourseTests(unittest.TestCase):
         missing=next(r for r in workflow.candidates(rules) if r['component_uid']==component)
         self.assertIn('开学',missing['reason'])
         RevenueService(workflow.repo).confirm_commencement(component,'2026-09-01',1,'language-start')
+        self.confirm_amount(component, 600000, workflow.uid, rules["revision"], period="whole_course", grade="")
+        self.confirm_amount("state-component-125", 1200000, workflow.uid, rules["revision"])
         candidate=next(r for r in workflow.candidates(rules) if r['component_uid']==component)
         self.assertEqual(90000,candidate['gross_cents'])
         self.assertEqual(1500,candidate['rate_basis_points'])
@@ -308,6 +315,8 @@ class SchoolCourseTests(unittest.TestCase):
         current=student_tuition_details(self.db,'TEST-PENINSULA-SCHEDULE')['record']
         self.assertEqual((2028,'Year 10'),(current['intake_year'],current['intake_grade']))
         self.assertEqual(1250000,current['tuition_cents'])
+        self.confirm_amount("state-component-125", current["tuition_cents"], self.fixture.workflow.uid,
+                            self.fixture.terms["revision"])
         self.assertEqual(125000,self.fixture.candidate(125)['gross_cents'])
         self.assertEqual(source,source_record(self.db,'coe',991,'TEST-PENINSULA-SCHEDULE'))
 

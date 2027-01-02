@@ -2,6 +2,7 @@
 from hashlib import sha256
 from types import SimpleNamespace
 import unittest
+from tests.commission_review_fixture import add_courses, reviewed_amounts
 
 from revenue.student_intake_tuition import (
     accepted_offer_context, choose_coe, correct_first_year_tuition, link_offer_tuition, read_review_fields,
@@ -20,6 +21,8 @@ class StudentIntakeTuitionTests(unittest.TestCase):
         self.fixture_root = fixture.database_path.parent
         self.workflow, self.terms = seed_peninsula(fixture)
         self.db = self.workflow.db
+        add_courses(self.db)
+        self.confirm_amount = reviewed_amounts(self, self.db)
         self.db.execute("UPDATE cycle_final_acceptances SET offer_received_event_id=21 WHERE id=123")
         self.db.execute("UPDATE cycle_final_acceptances SET offer_received_event_id=22 WHERE id=125")
         self.db.execute("DELETE FROM revenue_tuition_facts WHERE enrolment_component_id IN (123,125)")
@@ -51,6 +54,9 @@ class StudentIntakeTuitionTests(unittest.TestCase):
             ctx = accepted_offer_context(self.db,student)
             self.assertEqual(case,ctx["acceptance_id"])
             self.assertEqual(values,ctx["offer"]["values"])
+            self.assertNotIn("uid", self.candidate(case))
+            self.confirm_amount(f"state-component-{case}", 1000025 if case == 123 else 1200000,
+                                self.workflow.uid, self.terms["revision"])
             self.assertIn("uid",self.candidate(case))
 
         ctx = accepted_offer_context(self.db,"TEST-PENINSULA-SCHEDULE")
@@ -66,6 +72,7 @@ class StudentIntakeTuitionTests(unittest.TestCase):
         linked = sync_tuition(self.db,ctx,doc,1)
         self.assertEqual(1250050,linked["tuition_cents"])
         self.assertEqual(doc["document_id"],linked["evidence_document_id"])
+        self.confirm_amount("state-component-125", linked["tuition_cents"], self.workflow.uid, self.terms["revision"])
         self.assertEqual(125005,self.candidate(125)["gross_cents"])
         self.assertEqual(100003,self.candidate(123)["gross_cents"])
         self.assertEqual([],self.workflow._drafts_for_target())
@@ -96,6 +103,7 @@ class StudentIntakeTuitionTests(unittest.TestCase):
         result = sync_tuition(self.db, ctx, later, 1, coe_id=282)
         self.assertTrue(result.get("preserved"))
         self.assertEqual(before, student_tuition_details(self.db, student))
+        self.confirm_amount("state-component-125", 1850000, self.workflow.uid, self.terms["revision"])
         self.assertEqual(185000, self.candidate(125)["gross_cents"])
         self.assertEqual(later, source_record(self.db, "coe", 282, student))
         self.assertEqual(result, sync_tuition(self.db, ctx, later, 1, coe_id=282))
@@ -207,6 +215,7 @@ class StudentIntakeTuitionTests(unittest.TestCase):
         self.assertEqual(result,correct_first_year_tuition(self.db,student,form,1))
         with self.assertRaisesRegex(ValueError,"重新打开"):
             correct_first_year_tuition(self.db,student,{**form,"idempotency_key":"stale"},1)
+        self.confirm_amount("state-component-123", 1100025, self.workflow.uid, self.terms["revision"])
         self.assertEqual(110003,self.candidate(123)["gross_cents"])
         self.assertEqual(source,source_record(self.db,"offer",21,student))
         new = student_tuition_details(self.db,student)

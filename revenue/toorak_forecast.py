@@ -102,21 +102,21 @@ class ToorakForecast:
         rule = dict(rows[0])
         config = json.loads(rule.pop("canonical_json"))
         configurable = self.formal and config.get("school_commission_configurable") is True
+        from revenue.commission_tuition import confirmed_basis
+
+        period=self._academic_period(config)
+        review=(confirmed_basis(self.connection,component_uid,int(commission_day[:4]),period,
+                               rule["rule_uid"],rule["rule_uid"],self.simulation) if self.formal or deferred_start else None)
+        if deferred_start and not review:
+            raise ValueError("请根据延期新版 CoE 重新核对计佣学费。")
         if configurable:
             tier, tuition, visa = self._configurable_tier(config,component["id"],cycle,day)
         else:
-            tier, tuition, visa = self._toorak_tier(config,component,cycle,day,confirm_other)
-        basis = None
-        if deferred_start:
-            from revenue.commission_tuition import confirmed_basis
-
-            period = self._academic_period(config)
-            period = {"first_year": "year_1"}.get(period, period)
-            basis = confirmed_basis(self.connection, component_uid, int(deferred_start[:4]), period,
-                                    rule["rule_uid"], rule["rule_uid"], self.simulation)
-            if not basis:
-                raise ValueError("请根据延期新版 CoE 重新核对计佣学费。")
-            tuition = {**dict(tuition), "tuition_cents": basis["cents"]}
+            tier, tuition, visa = self._toorak_tier(config,component,cycle,day,confirm_other,review=review)
+        if review:
+            if review["basis"]=="catalog" and tier["tuition_kind"]!="international":
+                raise ValueError("国际生官网费表不能用作本地学费档的计佣依据。")
+            tuition={**dict(tuition),"tuition_cents":review["cents"]}
         amount = apply_basis_points(tuition["tuition_cents"], tier["rate_basis_points"])
         mode = config["gst_mode"]
         if mode == "inclusive":
@@ -136,18 +136,20 @@ class ToorakForecast:
             "net_cents": net, "gst_cents": gst, "gross_cents": net + gst,
         }
         if deferred_start:
-            result.update(commission_start=deferred_start, tuition_review=basis)
+            result.update(commission_start=deferred_start, tuition_review=review)
         if (period := self._academic_period(config)) != "year_1":
             result["tuition"]["academic_period"] = period
         if self.formal:
             result.update(school_commission_formal=True,school_commission_simulation=self.simulation)
+            if review:
+                result["tuition_review"]=review
         if configurable:
             result.update(school_commission_configurable=True,claim=config["claim"])
         elif config.get("claim", {}).get("commencement_days"):
             result["claim"] = config["claim"]
         return {**result, "digest": hashlib.sha256(canonical_json(result).encode()).hexdigest()}
 
-    def _toorak_tier(self, config, component, cycle, day, confirm_other):
+    def _toorak_tier(self, config, component, cycle, day, confirm_other, *, review=None):
         visa = self.facts.toorak_granted_visa(cycle.id, cycle.student_id, day)
         subclass = visa["subclass"]
         if subclass == "188":
@@ -162,6 +164,11 @@ class ToorakForecast:
         if len(matches) != 1:
             raise ValueError("签证必须唯一命中一条合同规则。")
         tier = matches[0]
+        if review:
+            tuition={"uid":review["uid"],"tuition_cents":review["cents"],
+                     "fee_component":"tuition_"+tier["tuition_kind"],"academic_period":review["period"],
+                     "authority_level":"manual"}
+            return tier,tuition,{**visa,"category":category}
         tuition = self.connection.execute(
             """SELECT t.uid,t.tuition_cents,t.fee_component,t.authority_level,t.evidence_document_id,
                       d.uid AS document_uid,d.sha256

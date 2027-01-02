@@ -2,6 +2,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from tests.commission_review_fixture import add_courses, reviewed_amounts
 
 from revenue.ui_actions import RevenueUIActions
 from tests import test_revenue_institution_invoice as institution
@@ -9,7 +10,7 @@ from tests.test_revenue_state_school_commission import seed_state_enrolment
 
 
 def seed_peninsula(fixture):
-    workflow, terms = fixture.seed_school()
+    workflow, terms = fixture.seed_school(courses=False)
     db = workflow.db
     db.execute("UPDATE schools SET school_name='The Peninsula School · 验收' WHERE id=16")
     seed_state_enrolment(db, institution.RevenueService(workflow.repo), 125, "TEST-PENINSULA-SCHEDULE", 16, 1000000, "2026-09-01")
@@ -41,6 +42,8 @@ class FirstYearTuitionTests(unittest.TestCase):
         fixture.setUp()
         self.workflow, self.terms = seed_peninsula(fixture)
         self.db = self.workflow.db
+        add_courses(self.db)
+        self.confirm_amount = reviewed_amounts(self, self.db)
         self.root = fixture.database_path.parent / "secure"
         self.root.mkdir(mode=0o700)
         self.actions = RevenueUIActions(self.db, self.root, 1, "Admin")
@@ -62,6 +65,8 @@ class FirstYearTuitionTests(unittest.TestCase):
         first = self.actions.record_first_year_tuition(self.form(123,offer_id="21"),read_offer=lambda _:self.upload())
         second = self.actions.record_first_year_tuition(self.form(125),upload=self.upload())
         for case, result in ((123,first),(125,second)):
+            self.assertNotIn("uid", self.candidate(case))
+            self.confirm_amount(f"state-component-{case}", result["tuition_cents"], self.workflow.uid, self.terms["revision"])
             self.assertTrue(self.candidate(case)["uid"])
             self.assertEqual(1000025,result["tuition_cents"])
             self.assertEqual(100003,self.candidate(case)["gross_cents"])
