@@ -45,6 +45,13 @@ class GroupTests(unittest.TestCase):
         return self.publisher(self.db, batch, 1, session_token="synthetic-session", csrf_token="synthetic-csrf",
                               selected_row_ids=ids, row_overrides=changes)
 
+    def test_scoped_ranks_do_not_become_whole_school_ranks(self):
+        row = {"rank": 8, "rank_groups": [{"display_name": "Campus A", "rank": 12},
+                                          {"display_name": "Campus B", "rank": 17}]}
+        self.assertEqual(ag.rank_text(row), "Campus A #12 · Campus B #17")
+        self.assertEqual(ag.rank_text({"rank": 8}), "8")
+        self.assertEqual(ag.rank_text({}), "")
+
     def test_replace_only_one_group(self):
         batch = self.draft(2)
         self.publish(*batch)

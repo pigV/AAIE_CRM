@@ -98,25 +98,58 @@ def published(db, school_id=None):
     return result
 
 
+def scoped_ranks(db, school_id=None):
+    """Only published third-party groups. Never use their rank as a whole-school value."""
+    if not db.all("SELECT 1 FROM sqlite_master WHERE name='school_academic_groups'", ()):
+        return {}
+    result = {}
+    condition = " AND g.school_id=?" if school_id is not None else ""
+    for row in db.all(
+        """SELECT g.school_id,g.id,g.display_name,g.group_type,a.data_year,a.rank,a.imported_at
+           FROM school_academic_groups g JOIN school_academic_rankings a
+             ON a.group_id=g.id AND a.school_id=g.school_id AND a.source_name=g.source_name
+           WHERE g.source_name='Better Education' AND a.review_status='Confirmed'
+             AND a.ranking_system='VCE' AND a.state='VIC' AND a.rank<>''"""
+        + condition + " ORDER BY g.display_order,a.version_number DESC,a.id DESC",
+        (school_id,) if condition else ()):
+        items = result.setdefault(row["school_id"], {}).setdefault(row["data_year"], [])
+        if not any(x["id"] == row["id"] for x in items):
+            items.append(dict(row))
+    return result
+
+
+def rank_text(row):
+    items = row.get("rank_groups", [])
+    if items:
+        return " · ".join(f"{g['display_name']} #{g['rank']}" for g in items)
+    return str(row.get("rank") or "")
+
+
 def annual_rows(db, school_id, rows, merge):
-    # Keep third-party rankings at school level. Never copy a group's scores to the school.
-    if not school_id or not db.all("SELECT 1 FROM sqlite_master WHERE name='school_academic_groups'", ()):
+    if not school_id:
         return merge(rows)
-    if not db.all("SELECT 1 FROM school_academic_groups WHERE school_id=? AND source_name=?",
-                  (school_id, SOURCE)):
+    ranks = scoped_ranks(db, school_id).get(school_id, {})
+    if not db.all("SELECT 1 FROM sqlite_master WHERE name='school_academic_groups'", ()):
         return merge(rows)
-    years = published(db, school_id).get(school_id, {})
-    clean = [r for r in rows if r["source_name"] != SOURCE]
+    official = db.all("SELECT 1 FROM school_academic_groups WHERE school_id=? AND source_name=?",
+                      (school_id, SOURCE))
+    years = published(db, school_id).get(school_id, {}) if official else {}
+    clean = [r for r in rows if not official or r["source_name"] != SOURCE]
     for year, groups in years.items():
         clean.append(dict(data_year=year, source_name=SOURCE, source_type="official_academic_results",
                           source_url=groups[0]["source_url"], review_status="Confirmed",
                           imported_at=max(g["imported_at"] for g in groups)))
+    for year, items in ranks.items():
+        clean.append(dict(data_year=year, source_name="Better Education", source_type="third_party_ranking",
+                          review_status="Confirmed", imported_at=max(g["imported_at"] for g in items)))
     result = merge(clean)
     for r in result:
         groups = years.get(r["data_year"])
         if groups:
             r.update(academic_groups=groups, median_score="", top_scores_percentage="",
                      result_metric_name="", result_metric_value="")
+        if r["data_year"] in ranks:
+            r.update(rank_groups=ranks[r["data_year"]], rank="")
     return result
 
 
@@ -131,7 +164,10 @@ def display(value, suffix=""):
 def summary(row):
     parts = [f"{g['display_name']} {display(g['median_score'])} / {display(g['top_scores_percentage'], '%')} / {display(g['result_metric_value'], '%')}"
              for g in row["academic_groups"]]
-    return f"{SOURCE} {row['data_year']}（VCE 中位分 / 40+ 占比 / 完成率）" + "，".join(parts)
+    text = f"{SOURCE} {row['data_year']}（VCE 中位分 / 40+ 占比 / 完成率）" + "，".join(parts)
+    if row.get("rank_groups"):
+        text += " | Better Education 分组排名 " + rank_text(row)
+    return text
 
 
 def coverage(years):
@@ -146,7 +182,10 @@ def coverage(years):
 def detail_rows(rows):
     for r in rows:
         if not r.get("academic_groups") or r.get("rank"):
-            yield r
+            yield dict(r, rank=rank_text(r)) if r.get("rank_groups") else r
+        elif r.get("rank_groups"):
+            yield dict(r, rank=rank_text(r), source_name="Better Education",
+                       source_type="third_party_ranking", source_url="")
         for g in r.get("academic_groups", []):
             yield dict(g, rank="", percentile="", source_name=f"{SOURCE} · {g['display_name']} · {g['official_name']}")
 
@@ -237,6 +276,10 @@ def report(rows):
             <td><strong>{display(g['median_score'])}</strong></td>
             <td>{display(g['top_scores_percentage'], '%')}</td><td>{display(g['result_metric_value'], '%')}</td></tr>""")
     better = '<p>Better Education 学校排名 · ' + '，'.join(ranks) + '</p>' if ranks else ""
+    for row in rows:
+        if row.get("rank_groups"):
+            better += (f"<p>Better Education · {escape(str(row['data_year']))} 分组排名 · "
+                       f"{escape(rank_text(row))}</p>")
     graph = grouped_graph(rows)
     return f"""<div class="vcaa-group-report">
     <div class="report-advisor-note"><strong>VCAA SSCAI · 分组成绩</strong>
@@ -271,6 +314,8 @@ def comparison_table(comparison, overview):
             <tbody>{''.join(items)}</tbody></table></div>"""
         else:
             body = f"<p>{escape(overview(raw) or '暂无可用成绩')}</p>"
+        if groups and latest.get("rank_groups"):
+            body += f"<p>Better Education 分组排名 · {escape(rank_text(latest))}</p>"
         cards.append(f"""<article style="margin:19px 0;break-inside:avoid">
         <h3>{index}. {escape(school['name'])}</h3>{body}</article>""")
     return f"""<div class="vcaa-comparison">
