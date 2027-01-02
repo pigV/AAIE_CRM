@@ -1,4 +1,5 @@
 import tempfile
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
@@ -313,7 +314,8 @@ class PrivateInternationalFeesMVPTests(unittest.TestCase):
             self.assertEqual(school["international_tuition_fee_currency"], "AUD")
             self.assertTrue(school["fee_source_url"])
 
-    def test_confirm_replaces_existing_private_fee_rows_without_duplicates(self):
+    @patch.object(app_module, "current_year", return_value=2027)
+    def test_confirm_replaces_existing_private_fee_rows_without_duplicates(self, _clock):
         with tempfile.TemporaryDirectory() as folder:
             db = Database(Path(folder) / "aaie_crm.db")
             db.initialize()
@@ -357,6 +359,14 @@ class PrivateInternationalFeesMVPTests(unittest.TestCase):
                     1,
                 ),
             )
+            db.execute(
+                """INSERT INTO school_fees(
+                   school_id,source_name,source_url,fetched_at,review_status,fee_type,year_level,
+                   amount,currency,fee_year,raw_text,notes,created_at,updated_at,updated_by)
+                   SELECT school_id,source_name,source_url,fetched_at,review_status,fee_type,year_level,
+                          amount,currency,'2026',raw_text,notes,created_at,updated_at,updated_by
+                   FROM school_fees WHERE school_id=? AND fee_year='2025'""", (school_id,))
+            history = dict(db.one("SELECT * FROM school_fees WHERE school_id=? AND fee_year='2025'", (school_id,)))
             job_id = app_module.data_update_create_job(db, "private_international_fees", user_id=1)
             report = app_module.stage_private_international_fee_mvp(
                 db,
@@ -378,6 +388,10 @@ class PrivateInternationalFeesMVPTests(unittest.TestCase):
 
             self.assertEqual(changed, 2)
             published = db.all("SELECT * FROM school_fees WHERE school_id=? AND source_name=? ORDER BY year_level", (school_id, app_module.PRIVATE_FEE_SOURCE_NAME))
+            self.assertEqual(report["source_period"], "2026")
+            self.assertEqual(len(published), 3)
+            self.assertEqual([dict(r) for r in published if str(r["fee_year"]) == "2025"], [history])
+            published = [r for r in published if str(r["fee_year"]) == "2026"]
             self.assertEqual(len(published), 2)
             self.assertEqual([row["amount"] for row in published], ["44,338", "44,338"])
 

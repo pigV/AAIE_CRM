@@ -15309,7 +15309,7 @@ def stage_private_international_fee_mvp(db_handle, job_id, school_rows=None, use
     records_found = 0
     item_count = 0
     needs_review = 0
-    source_period = str(max(current_year(), 2026))
+    periods = set()
     for school in schools:
         source_url = str(school["website_url"] or "").strip()
         fetched = {}
@@ -15332,6 +15332,12 @@ def stage_private_international_fee_mvp(db_handle, job_id, school_rows=None, use
                 fetched = {"source_url": source_url, "source_type": "html", "file_hash": "", "last_modified": "", "error": str(exc)}
         rows = private_fee_extract_rows_from_text(raw_text)
         status, confidence = private_fee_review_status(raw_text, rows, school)
+        years = {str(row["fee_year"]) for row in rows if row.get("fee_year")}
+        if len(years) > 1:
+            status, confidence = "needs_review", 54.0
+        source_period = next(iter(years)) if len(years) == 1 else "" if years else str(max(current_year(), 2026))
+        if source_period:
+            periods.add(source_period)
         if status != "verified":
             needs_review += 1
         file_hash = fetched.get("file_hash") or (hashlib.sha256(raw_text.encode("utf-8")).hexdigest() if raw_text else "")
@@ -15355,7 +15361,7 @@ def stage_private_international_fee_mvp(db_handle, job_id, school_rows=None, use
             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 job_id, school["id"], school["school_name"], school["state"] or state, source_period, source_period, "AUD",
-                source_url, "", fetched.get("source_type") or "html", f"{school['school_name']} 2026 International Student Fees", "",
+                source_url, "", fetched.get("source_type") or "html", f"{school['school_name']} {source_period} International Student Fees", "",
                 file_hash, fetched.get("last_modified") or "", stamp if raw_text else "", "official_website_mvp", confidence, status,
                 fetched.get("error") or "Official website source staged for review. No production publish before confirmation.",
                 raw_text, json.dumps(rows, ensure_ascii=False), stamp, stamp, user_id,
@@ -15392,7 +15398,7 @@ def stage_private_international_fee_mvp(db_handle, job_id, school_rows=None, use
     return {
         "source_name": PRIVATE_FEE_SOURCE_NAME,
         "source_file": "official school websites",
-        "source_period": source_period,
+        "source_period": ", ".join(sorted(periods)),
         "records_found": records_found,
         "records_created": records_found,
         "records_updated": 0,
@@ -15419,13 +15425,16 @@ def confirm_private_international_fee_job(db_handle, job, user_id=None):
         items = db_handle.all("SELECT * FROM school_international_fee_items WHERE fee_record_id=? ORDER BY id", (record["id"],))
         if not items:
             continue
-        existing_fees = db_handle.all("SELECT * FROM school_fees WHERE school_id=? AND source_name=?", (record["school_id"], PRIVATE_FEE_SOURCE_NAME))
+        existing_fees = db_handle.all(
+            "SELECT * FROM school_fees WHERE school_id=? AND source_name=? AND fee_year=?",
+            (record["school_id"], PRIVATE_FEE_SOURCE_NAME, record["fee_year"]),
+        )
         for existing in existing_fees:
             data_update_snapshot_row(db_handle, job["id"], "school_fees", "replace", data_update_record_key("school_fees", existing), existing)
         if existing_fees:
             db_handle.execute(
-                "DELETE FROM school_fees WHERE school_id=? AND source_name=?",
-                (record["school_id"], PRIVATE_FEE_SOURCE_NAME),
+                "DELETE FROM school_fees WHERE school_id=? AND source_name=? AND fee_year=?",
+                (record["school_id"], PRIVATE_FEE_SOURCE_NAME, record["fee_year"]),
             )
         school = db_handle.one("SELECT * FROM schools WHERE id=?", (record["school_id"],))
         if school:
