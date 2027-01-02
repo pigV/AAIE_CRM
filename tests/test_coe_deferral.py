@@ -149,6 +149,7 @@ class CoeDeferralTests(unittest.TestCase):
             _review_date(deferred, 2027, "year_1", "2027-01-15")
 
     def test_old_draft_requires_review_and_issued_invoice_is_preserved(self):
+        from revenue.commission_receivables import change_review
         from revenue.institution_commission_draft import InstitutionCommissionDraft
 
         workflow = object.__new__(InstitutionCommissionDraft)
@@ -159,7 +160,12 @@ class CoeDeferralTests(unittest.TestCase):
         original = {"uid": "course:year_1", "component_uid": "course", "revision": "old"}
         terms = {"revision": "contract"}
         draft = {"uid": "draft", "terms_revision": "contract", "lines": [original]}
+        issued = {**draft, "uid": "issued"}
         self.assertTrue(workflow.draft_needs_repreview(draft, terms))
-        self.assertFalse(workflow.draft_needs_repreview({**draft, "uid": "issued"}, terms))
-        self.assertTrue(workflow.invoice_deferral_review_required({**draft, "uid": "issued"}))
+        self.assertFalse(workflow.draft_needs_repreview(issued, terms))
+        self.assertIn("人工核对", change_review(workflow, terms, original, 100)["reason"])
+        self.assertFalse(workflow.invoice_deferral_review_required(draft))
+        self.assertTrue(workflow.invoice_deferral_review_required(issued))
+        current = {**original, "commission_start": "2027-07-15"}
+        self.assertFalse(workflow.invoice_deferral_review_required({**issued, "lines": [current]}))
         self.assertEqual(original["revision"], "old")

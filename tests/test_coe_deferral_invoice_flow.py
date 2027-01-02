@@ -13,6 +13,7 @@ from pypdf import PdfReader
 
 from coe_deferral import replacements
 from offer_acceptance import accept_offer_document, ensure_canonical_offer_event
+from revenue.commission_receivables import change_review
 from revenue.commission_tuition import _source_rows, save_review, source_revision, student_components
 from revenue.commission_tuition_views import render_review
 from revenue.data_invoice_storage import InvoicePDFStore
@@ -241,8 +242,10 @@ class CoeDeferralInvoiceFlow(unittest.TestCase):
             evidence_id = self.record_tuition(db, new_coe, path, self.new_start, 2_400_000)
             component, = student_components(db, self.sid)
             self.assertEqual(component["deferred_start"], self.new_start)
-            review_page = render_review(db, self.sid, {"grade": ["Year 10"], "contract": [workflow.uid]},
-                                        "synthetic", "deferral-test-review", True, can_edit=True)
+            review_page = render_review(
+                db, self.sid, {"grade": ["Year 10"], "contract": [workflow.uid]},
+                "synthetic", "deferral-test-review", True, can_edit=True,
+            )
             self.assertIn('name="fee_year" type="number" min="2000" max="2099" value="2026"', review_page)
             self.assertIn(f'name="effective_on" type="date" value="{self.new_start}"', review_page)
             sources = _source_rows(db, component, 2026, "Year 10", "year_1")
@@ -290,6 +293,7 @@ class CoeDeferralInvoiceFlow(unittest.TestCase):
         }, {"old-draft.pdf": before_pdf, "issued-simulation.pdf": filed_pdf})
 
     def test_issued_invoice_is_immutable_and_flagged_for_review(self):
+        notice = "CoE 已延期，请保留原财务记录并人工核对计佣期间及差额。"
         old_coe, draft_uid = self.seed()
         store = self.make_store()
         with self.db.transaction() as db, patch("revenue.authority_formal.configured_invoice_store", return_value=store):
@@ -314,6 +318,11 @@ class CoeDeferralInvoiceFlow(unittest.TestCase):
             self.assertEqual(reconciliation["status"], "confirmed")
             original_settlement = formal.detail(invoice["uid"])["settlement"]
             self.assertEqual(original_settlement["status"], "reconciled")
+            page = render_workflow(
+                workflow, "synthetic", "deferral-test-invoice",
+                terms=workflow.terms(), invoice=workflow.invoice(draft_uid),
+            )
+            self.assertNotIn(notice, page)
         self.defer(old_coe)
         with self.db.transaction() as db, patch("revenue.authority_formal.configured_invoice_store", return_value=store):
             workflow = self.workflow(db)
@@ -321,14 +330,15 @@ class CoeDeferralInvoiceFlow(unittest.TestCase):
             original = workflow.invoice(draft_uid)
             self.assertTrue(workflow.invoice_issued(draft_uid))
             self.assertFalse(workflow.draft_needs_repreview(original, terms))
-            self.assertTrue(workflow.invoice_deferral_review_required(original))
+            self.assertIn("人工核对", change_review(workflow, terms, original["lines"][0], 180_000)["reason"])
             formal = InstitutionInvoice(workflow, original, rehearsal=True, payer_mail=False)
             self.assertEqual(self.verify_invoice(db, formal, invoice, 180_000), before)
-            detail = formal.detail(invoice["uid"])
-            self.assertEqual(detail["settlement"], original_settlement)
-            page = render_workflow(workflow, "synthetic", "deferral-test-invoice", terms=terms,
-                                   invoice=original)
-            self.assertIn("CoE 已延期，请保留原财务记录并人工核对计佣期间及差额。", page)
+            self.assertEqual(formal.detail(invoice["uid"])["settlement"], original_settlement)
+            self.assertTrue(workflow.invoice_deferral_review_required(original))
+            page = render_workflow(
+                workflow, "synthetic", "deferral-test-invoice", terms=terms, invoice=original,
+            )
+            self.assertIn(notice, page)
             self.assertEqual(db.execute("SELECT count(*) FROM revenue_payments").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM revenue_invoices").fetchone()[0], 1)
         self.save_report("preserved", {
