@@ -1,11 +1,11 @@
-"""Read-only reminder state for confirmed K–12 commission contracts."""
+"""Read-only reminder state for confirmed institution commission contracts."""
 from datetime import date
 
 
 def expiry_notices(register, today):
     notices = []
     for target, school in register.items():
-        if target[0] not in {"school", "authority"}:
+        if target[0] not in {"school", "provider", "authority"}:
             continue
         periods = set()
         for start, end in school.get("periods", ()):

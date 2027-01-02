@@ -20,16 +20,25 @@ class ContractNoticeTests(unittest.TestCase):
         ]:
             with self.subTest(today=today):
                 rows = expiry_notices(self.register, today)
-                self.assertEqual([row["threshold"] for row in rows], [] if expected is None else [expected])
+                self.assertEqual([row["threshold"] for row in rows], [] if expected is None else [expected, expected])
+                self.assertCountEqual([r["target"] for r in rows], [] if expected is None else self.register)
+
+    def test_provider_renewal_and_duplicate_period_are_independent(self):
+        periods = self.register[("provider", 5)]["periods"]
+        periods.append(periods[0])
+        day = date(2026, 12, 24)
+        self.assertEqual(len(expiry_notices(self.register, day)), 2)
+        periods.append(("2027-01-01", "2027-12-31"))
+        self.assertEqual([r["target"] for r in expiry_notices(self.register, day)], [self.target])
 
     def test_confirmed_contiguous_renewal_resolves_reminder(self):
         self.register[self.target]["periods"].append(("2027-01-01", "2027-12-31"))
-        self.assertEqual(expiry_notices(self.register, date(2026, 12, 24)), [])
+        self.assertEqual([r["target"] for r in expiry_notices(self.register, date(2026, 12, 24))], [("provider", 5)])
 
     def test_future_contract_with_gap_leaves_existing_expiry_pending(self):
         self.register[self.target]["periods"].append(("2027-02-01", "2027-12-31"))
         rows = expiry_notices(self.register, date(2027, 1, 1))
-        self.assertEqual([row["target"] for row in rows], [self.target])
+        self.assertCountEqual([row["target"] for row in rows], self.register)
 
     def test_reminders_only_for_the_designated_admin(self):
         policy = PilotPolicy(enabled=True, stage="settlement", admin_ids=(7, 8), reminder_user_id=7)
