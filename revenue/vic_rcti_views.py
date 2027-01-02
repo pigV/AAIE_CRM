@@ -36,7 +36,7 @@ def _progress(step):
 
 
 def _state(row):
-    return "已记录到账" if row["bank"] else "待记录到账"
+    return row.get("settlement_status") or ("已记录到账" if row["bank"] else "待记录到账")
 
 
 OUTCOMES = {"crm": "已修正 CRM 资料", "crm_amount": "已更正 CRM 预计佣金",
@@ -53,7 +53,7 @@ def _highlight(value, pending):
     return f'<mark class="vic-rcti-difference-student">{name}</mark>' if pending else name
 
 
-def render(workflow, service, csrf, token, *, record=None, error="", batch_complete=False):
+def render(workflow, service, csrf, token, *, record=None, error="", batch_complete=False, managed_cash=False):
     root = f"{URL}/{quote(workflow.uid, safe='')}"
     uid = quote(record["uid"], safe="") if record else ""
     url = f"{root}/{uid}" if record else root
@@ -121,14 +121,15 @@ def render(workflow, service, csrf, token, *, record=None, error="", batch_compl
     expected = model["expected_total"]
     expected_display = _money(expected) if expected is not None else "待核对"
     received = record["received_cents"]
-    received_display = _money(received) if record["bank"] else "尚未记录"
+    has_cash = bool(record["bank"] or record.get("settlement_cash"))
+    received_display = _money(received) if has_cash else "尚未记录"
     amounts = (("CRM 预计佣金", expected_display), ("银行累计实收", received_display), ("RCTI 含税金额", actual_display))
     body += '<dl class="vic-rcti-amounts">' + "".join(
         f'<div><dt>{label}</dt><dd>{value}</dd></div>' for label, value in amounts
     ) + '</dl>'
-    if expected is not None and record["bank"]:
+    if expected is not None and has_cash:
         difference = received - expected
-        status = "一致" if difference == 0 else "待人工核对"
+        status = "一致" if difference == 0 else "存在差额"
         tone = "match" if difference == 0 else "check"
         body += (f'<p class="vic-rcti-result"><span>银行实收 − CRM 预计</span>'
                  f'<strong>{_money(difference)}</strong><span class="vic-rcti-badge {tone}">{status}</span></p>')
@@ -136,7 +137,7 @@ def render(workflow, service, csrf, token, *, record=None, error="", batch_compl
         body += '<p class="vic-rcti-meta">暂时找不到可比对的 CRM 预计佣金，请核对学生或佣金资料。</p>'
     else:
         body += '<p class="vic-rcti-meta">登记到账后显示实收与预计的差额。</p>'
-    if actual_cents is not None and record["bank"]:
+    if actual_cents is not None and has_cash:
         body += (f'<p class="vic-rcti-reference">银行实收 − RCTI 金额 '
                  f'<strong>{_money(received - actual_cents)}</strong></p>')
     body += '</section>'
@@ -175,15 +176,30 @@ def render(workflow, service, csrf, token, *, record=None, error="", batch_compl
                 body += f'<a href="{url}?file=receipt&amp;payment={payment}">查看收据</a>'
             body += '</li>'
         body += '</ul>'
-    expanded = "" if record["bank"] or difference_review["pending"] else " open"
-    body += f'<details{expanded}><summary>登记到账</summary>'
-    body += form("bank", '<label>到账日期<input type="date" name="received_on" required></label>'
-                 '<label>到账金额（AUD）<input name="amount" inputmode="decimal" required></label>'
-                 '<label>上传收据（选填）<input type="file" name="receipt" '
-                 'accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"></label>'
-                 '<label><input type="checkbox" name="reviewed" value="1" required>已核对银行流水与维州付款方</label>',
-                 "记录这笔到账", True)
-    body += '</details></section>'
+    if managed_cash:
+        from revenue.school_commission_settlement_views import link
+
+        body += f'<p>{_state(record)}</p>' + link("vic",record["uid"])
+        if record.get("adopted_legacy_count"):
+            open_items = {item["uid"] for item in record["bank"]}
+            archived = []
+            for item in record["legacy_bank_all"]:
+                if item["uid"] in open_items:
+                    continue
+                proof = (f' · <a href="{url}?file=receipt&amp;payment={quote(item["uid"],safe="")}">原凭证</a>'
+                         if item["receipt_id"] else "")
+                archived.append(f'<li>{_text(item["received_on"])} · {_money(item["cents"])}{proof}</li>')
+            body += '<details><summary>已续接的旧到账</summary><ul>' + "".join(archived) + "</ul></details>"
+    else:
+        expanded = "" if record["bank"] or difference_review["pending"] else " open"
+        body += f'<details{expanded}><summary>登记到账</summary>'
+        body += form("bank", '<label>到账日期<input type="date" name="received_on" required></label>'
+                     '<label>到账金额（AUD）<input name="amount" inputmode="decimal" required></label>'
+                     '<label>上传收据（选填）<input type="file" name="receipt" '
+                     'accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"></label>'
+                     '<label><input type="checkbox" name="reviewed" value="1" required>已核对银行流水与维州付款方</label>',
+                     "记录这笔到账", True) + '</details>'
+    body += '</section>'
 
     body += ('<section class="revenue-panel" aria-labelledby="vic-rcti-documents">'
              '<h2 id="vic-rcti-documents">单据与核对记录</h2>'

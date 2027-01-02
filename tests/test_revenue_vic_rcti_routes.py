@@ -48,6 +48,12 @@ class VicRctiRouteTests(RevenueDatabaseFixture, unittest.TestCase):
             INSERT INTO students VALUES('S-SECOND');
             INSERT INTO application_cycles VALUES(101,'cycle-101','S-SECOND','initial','active','school_education','2026-08-29');
         """)
+        connection.execute("ALTER TABLE application_cycles ADD COLUMN sequence_no INTEGER")
+        connection.execute("ALTER TABLE students ADD COLUMN form_data_json TEXT")
+        connection.execute("UPDATE application_cycles SET sequence_no=1 WHERE id IN (100,101)")
+        connection.execute("UPDATE students SET form_data_json=? WHERE student_id IN ('S-REVENUE','S-SECOND')",
+                           ('{"manual_application_intent":"initial"}',))
+        connection.commit()
         for index, (student, offer_number) in enumerate((("S-REVENUE", "114170"), ("S-SECOND", "114171")), 1):
             cycle = 99 + index
             connection.execute("INSERT INTO offers VALUES(?,?)", (index, student))
@@ -167,10 +173,18 @@ class VicRctiRouteTests(RevenueDatabaseFixture, unittest.TestCase):
             receipt = app.Upload("receipt", "receipt.pdf", "application/pdf", pdf_bytes(("Test bank proof",)))
             first_bank = {"operation": "bank", "received_on": "2026-10-14", "amount": "1000.00",
                           "reviewed": "1", "idempotency_key": "bank-1"}
-            self.assertIsInstance(submit(first_bank, uid, [receipt]), str)
-            self.assertEqual(60000, service.detail(uid)["balance"])
-            self.assertIsInstance(submit(first_bank, uid, [receipt]), str)
-            self.assertIsInstance(submit({**first_bank, "idempotency_key": "bank-2", "amount": "600"}, uid), str)
+            from revenue.school_commission_settlement_views import href
+            from revenue.uploads import stage_revenue_upload
+
+            # The old endpoint redirects without posting. Verify legacy receipts separately.
+            self.assertEqual(href("vic", uid), submit(first_bank, uid, [receipt]))
+            self.assertEqual(160000, service.detail(uid)["balance"])
+            staged = stage_revenue_upload(None, receipt, {".pdf"}, encrypted_store=store)
+            for _ in range(2):
+                service.record_bank_receipt(uid, first_bank["received_on"], first_bank["amount"], True,
+                                            first_bank["idempotency_key"], staged)
+                self.assertEqual(60000, service.detail(uid)["balance"])
+            service.record_bank_receipt(uid, first_bank["received_on"], "600", True, "bank-2")
             result = service.detail(uid)
             self.assertEqual((0, 160000, 2), (result["balance"], result["received_cents"], len(result["bank"])))
             handler.query = {"file": ["receipt"], "payment": [next(row["uid"] for row in result["bank"] if row["receipt_id"])]}

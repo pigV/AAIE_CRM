@@ -51,6 +51,29 @@ class IndependentVisaFeesTests(RevenueDatabaseFixture, unittest.TestCase):
             actor_user_id=1, actor_role='Admin', idempotency_key='initialize-visa-rule-test',
         )
 
+    def test_guardian_backfill_previews_only_and_checks_admin_and_reason(self):
+        from revenue.approved_visa_fees import guardian_fee_backfill
+
+        self.db.executescript("""
+            ALTER TABLE students ADD COLUMN deleted_at TEXT;
+            ALTER TABLE students ADD COLUMN form_data_json TEXT;
+            CREATE TABLE parents(id INTEGER, student_id TEXT, parent_type TEXT,
+                                 passport_first_name TEXT, passport_last_name TEXT);
+            INSERT INTO parents VALUES(11,'S-REVENUE','mother','Test','Guardian');
+        """)
+        self.db.execute("UPDATE students SET form_data_json=? WHERE student_id='S-REVENUE'",
+                        ('{"requires_parent_accompaniment":"是","accompanying_person_relationship":"母亲"}',))
+        self.db.commit()
+        before = self.db.total_changes
+        with self.assertRaises(PermissionError):
+            guardian_fee_backfill(self.repo, actor=999, reason="test")
+        with self.assertRaises(ValueError):
+            guardian_fee_backfill(self.repo, actor=1, reason="", apply=True)
+        rows = guardian_fee_backfill(self.repo, actor=1, reason="preview")
+        self.assertEqual([(r["cycle_id"], r["status"], r["net_cents"]) for r in rows],
+                         [(100, "eligible", 90000)])
+        self.assertEqual(self.db.total_changes, before)
+
     def activate(self):
         self.db.execute("""INSERT INTO revenue_module_state(id,status,cutover_at,activated_by,updated_at)
             VALUES(1,'active','2026-01-01',1,?) ON CONFLICT(id) DO UPDATE SET

@@ -185,22 +185,53 @@ class VicReconciliation:
         result = dict(row)
         result["review"] = json.loads(row["review_json"])
         result["confirmed"] = json.loads(row["confirmed_json"]) if row["confirmed_json"] else None
-        result["bank"] = [dict(v) for v in self.db.execute(
-            """SELECT b.*, d.id AS receipt_id FROM revenue_vic_rcti_bank b
-                 LEFT JOIN revenue_documents d ON b.account=? AND d.document_kind=?
-                       AND b.transaction_ref=CAST(d.id AS TEXT)
-                WHERE b.rcti_uid=? ORDER BY b.confirmed_at,b.uid""",
-            (RECEIPT_ACCOUNT, RECEIPT_KIND, uid))]
-        result["received_cents"] = sum(item["cents"] for item in result["bank"])
-        result["balance"] = (max(0, result["confirmed"]["gross_cents"] - result["received_cents"])
+        from revenue.school_commission_settlement import (
+            RECONCILE, legacy_vic_bank, settlement_revision, vic_cash, vic_payment_rows,
+        )
+
+        result["bank"] = legacy_vic_bank(self.db,uid)
+        if adopted := self.db.execute(
+                """SELECT count(*) FROM revenue_audit_events WHERE action='school_commission_bank_receipt_recorded'
+                    AND json_extract(after_json,'$.scope')=? AND json_extract(after_json,'$.legacy_bank_uid') IS NOT NULL""",
+                ("vic:"+uid,),
+        ).fetchone()[0]:
+            result["adopted_legacy_count"] = adopted
+            result["legacy_bank_all"] = legacy_vic_bank(self.db,uid,include_adopted=True)
+        legacy = sum(item["cents"] for item in result["bank"])
+        cash = vic_cash(self.db,uid,self.sim)
+        payments = vic_payment_rows(self.db,uid)
+        assigned = sum(line["invoice_cents"] for line in payments)
+        result["settlement_cash"] = cash
+        result["received_cents"] = legacy + cash
+        result["balance"] = (max(0, result["confirmed"]["gross_cents"] - legacy - assigned)
                              if result["confirmed"] else None)
+        if payments and result["balance"]==0 and result["details_confirmed"]:
+            revision = settlement_revision(payments)
+            reviewed = self.db.execute(
+                """SELECT 1 FROM revenue_audit_events WHERE action=?
+                   AND json_extract(after_json,'$.scope')=?
+                   AND json_extract(after_json,'$.simulation')=?
+                   AND json_extract(after_json,'$.revision')=?""",
+                (RECONCILE,"vic:"+uid,int(self.sim),revision),
+            ).fetchone()
+            result["settlement_status"] = "已收齐 · 已核销" if reviewed else "已收齐 · 待核销"
+        elif assigned:
+            result["settlement_status"] = "部分到账"
+        elif cash:
+            result["settlement_status"] = "已到账 · 待分配"
+        elif payments:
+            result["settlement_status"] = "已退回 · 待核对"
         return result
 
     def _document(self, item, kind, uid):
         return self.service.register_document(kind, str(item.path), item.sha256, item.mime_type,
                                               item.size_bytes, "upload", self.actor, f"{kind}:{uid}")["id"]
 
-    def _same_number(self, issuer, number, uid=None):
+    def _same_number(self, issuer, number, uid=None, *, digest=None):
+        from revenue.school_commission_history import historical_rcti
+
+        if historical_rcti(self.db,issuer,number,self.sim,digest=digest):
+            raise ValueError("此单号已进入历史学校佣金核对，请在历史批次核对明细与到账。")
         if issuer and self.db.execute(
             """SELECT 1 FROM revenue_vic_rcti r WHERE simulation=? AND uid!=?
                AND ((issuer_key=? AND number_key=?) OR EXISTS(
@@ -218,14 +249,14 @@ class VicReconciliation:
                ))""", (self.sim, digest, digest)).fetchone()
 
     def upload(self, pdf, header, csv_file=None, rows=()):
-        with self.repo.transaction():
+        with self.repo.fee_write_transaction():
             prior = self._find_pdf(pdf.sha256)
             if prior:
                 if prior["contract_uid"] != self.w.uid:
                     raise ValueError("此 RCTI 原件已上传到另一版维州合同，请从原记录打开。")
                 return prior["uid"]
             issuer, number = _identity(header)
-            self._same_number(issuer, number)
+            self._same_number(issuer,number,digest=pdf.sha256)
             uid = new_uid("vic-rcti")
             pdf_id = self._document(pdf, "vic_rcti_original", uid)
             csv_id = self._document(csv_file, "vic_rcti_students", uid) if csv_file else None
@@ -238,7 +269,7 @@ class VicReconciliation:
             return uid
 
     def replace_pdf(self, uid, pdf, header):
-        with self.repo.transaction():
+        with self.repo.fee_write_transaction():
             current = self.detail(uid)
             if pdf.sha256 == current["pdf_sha"]:
                 return
@@ -256,7 +287,7 @@ class VicReconciliation:
             if (not issuer or issuer != current["issuer_key"]
                     or (number != current["number_key"] and not same_student)):
                 raise ValueError("重发的 RCTI 必须来自同一出具方，且单号或 Offer 学生号须一致。")
-            self._same_number(issuer, number, uid)
+            self._same_number(issuer,number,uid,digest=pdf.sha256)
             review = current["review"]
             previous = {key: current[key] for key in ("pdf_id", "pdf_sha", "csv_id", "issuer_key", "number_key")}
             previous.update(header=review["header"], replaced_at=self.repo.now(), actor=self.actor)
@@ -488,7 +519,7 @@ class VicReconciliation:
     def confirm(self, uid, digest, reason, reviewed, total_only):
         if not reviewed or len(reason) > 1000:
             raise ValueError("请核对原件并确认。")
-        with self.repo.transaction():
+        with self.repo.fee_write_transaction():
             current = self.detail(uid)
             prior = current["confirmed"]
             if prior and (current["details_confirmed"] or not current["csv_id"]):
@@ -542,21 +573,29 @@ class VicReconciliation:
                 aggregate_type="vic_rcti", payload=confirmed, actor_user_id=self.actor, operation=operation)
 
     def record_bank_receipt(self, uid, received_on, amount, reviewed, submission, receipt=None):
+        from revenue.school_commission_history import historical_bank
+
         if not isinstance(submission, str) or not submission.strip() or len(submission) > 200:
             raise ValueError("请刷新页面后重新提交到账记录。")
-        with self.repo.transaction():
+        with self.repo.fee_write_transaction():
             if receipt is None:
                 return self.bank(uid, "~VIC-RCTI-FORM~", _digest(submission), received_on, amount, reviewed)
 
+            if historical_bank(self.db,self.sim,digest=receipt.sha256):
+                raise ValueError("此入账凭证已进入历史学校佣金核对。")
             document_id = self._document(receipt, RECEIPT_KIND, receipt.sha256)
             return self.bank(uid, RECEIPT_ACCOUNT, str(document_id), received_on, amount, reviewed)
 
     def bank(self, uid, account, reference, received_on, amount, reviewed):
+        from revenue.school_commission_history import historical_bank
+
         account, reference = norm(account), norm(reference)
         day, cents = _date(received_on), aud_cents(amount)
         if not reviewed or not account or not reference or len(account)>100 or len(reference)>100 or day>_today() or cents<=0:
             raise ValueError("请核对实际到账日期和金额。")
-        with self.repo.transaction():
+        with self.repo.fee_write_transaction():
+            if not account.startswith("~") and historical_bank(self.db,self.sim,reference=reference):
+                raise ValueError("此银行流水已进入历史学校佣金核对。")
             current = self.detail(uid)
             prior = self.db.execute("""SELECT * FROM revenue_vic_rcti_bank
                WHERE simulation=? AND account=? AND transaction_ref=?""", (self.sim,account,reference)).fetchone()

@@ -1,7 +1,10 @@
 """Offline, administrator-approved fee adjustments. No automatic intake or HTTP route."""
+import json
+
 from revenue.fee_corrections import correct_service_fee
-from revenue.historical_receipts import HistoricalReceiptService, fee_kind, reviews
+from revenue.historical_receipts import HistoricalReceiptService, blocks_repricing, fee_kind, reviews
 from revenue.services import RevenueService
+from revenue.visa_fee_policy import visa_subclass
 
 
 def _require_admin(repo, actor):
@@ -63,6 +66,76 @@ def approve_parent_fee(repo, *, actor, student_id, cycle_id, parent_id, mileston
                          (result['uid'], parent_id)).fetchone():
             raise ValueError('家长收费审批回读失败')
         return result
+
+
+def guardian_fee_backfill(repo, *, actor, reason, apply=False):
+    """List or create missing 590 charges for first applications with a named parent."""
+    _require_admin(repo, actor)
+    if apply and not reason.strip():
+        raise ValueError('请填写补建陪读收费依据')
+    c = repo.connection
+    roles = {'父亲': 'father', '母亲': 'mother'}
+    results = []
+    with repo.fee_write_transaction() if apply else repo.transaction():
+        candidates = c.execute("""SELECT cy.id,cy.student_id,cy.status,s.form_data_json
+            FROM application_cycles cy JOIN students s ON s.student_id=cy.student_id
+            WHERE cy.cycle_type='initial' AND cy.status IN ('active','closed')
+              AND s.deleted_at IS NULL
+              AND CASE WHEN json_valid(s.form_data_json)
+                  THEN json_extract(s.form_data_json,'$.requires_parent_accompaniment')='是' ELSE 0 END
+            ORDER BY cy.id""").fetchall()
+        for cycle in candidates:
+            cycle_id, student_id, status = cycle[:3]
+            result = {'cycle_id': cycle_id, 'student_id': student_id}
+            results.append(result)
+            try:
+                _authorize(repo, actor, student_id, cycle_id)
+            except ValueError:
+                result['status'] = 'student_not_visible'
+                continue
+            case = c.execute('SELECT * FROM revenue_commercial_cases WHERE application_cycle_id=?',
+                             (cycle_id,)).fetchone()
+            prior = c.execute("""SELECT f.id FROM revenue_fee_items f
+                JOIN revenue_commercial_cases cc ON cc.id=f.commercial_case_id
+                WHERE cc.application_cycle_id=? AND f.status<>'cancelled'
+                  AND f.milestone_code IN ('guardian-590','guardian-590-renewal')""",
+                (cycle_id,)).fetchone()
+            if prior or blocks_repricing(c, cycle_id, 'guardian_590'):
+                result['status'] = 'existing_charge_or_history'
+                continue
+            prior_approval = c.execute("SELECT 1 FROM revenue_idempotency_receipts WHERE idempotency_key=?",
+                                       (f'approved-parent-fee:{cycle_id}:guardian-590',)).fetchone()
+            if prior_approval:
+                result['status'] = 'prior_charge_needs_review'
+                continue
+            form = json.loads(cycle['form_data_json'])
+            parents = c.execute("""SELECT id,passport_first_name,passport_last_name FROM parents
+                WHERE student_id=? AND parent_type=?""",
+                (student_id, roles.get(form.get('accompanying_person_relationship')))).fetchall()
+            if len(parents) != 1 or not all(str(value or '').strip() for value in parents[0][1:]):
+                result['status'] = 'parent_needs_review'
+                continue
+            parent = parents[0]
+            name_parts = [' '.join(part.casefold().split()) for part in parent[1:]]
+            names = {' '.join(name_parts), ' '.join(reversed(name_parts))}
+            guardians = [dict(visa) for visa in c.execute("""SELECT * FROM visa_cases
+                WHERE student_id=? AND application_cycle_id=? AND archived_at IS NULL""", (student_id, cycle_id))
+                if visa_subclass(dict(visa)) == '590']
+            if len(guardians) > 1 or any(
+                ' '.join(str(visa.get('applicant_name') or visa.get('main_applicant') or '').casefold().split()) not in names
+                for visa in guardians
+            ):
+                result['status'] = 'visa_owner_needs_review'
+                continue
+            result.update(status='eligible', parent_id=parent['id'], net_cents=90000)
+            if apply:
+                fee = approve_parent_fee(repo, actor=actor, student_id=student_id, cycle_id=cycle_id,
+                                         parent_id=parent['id'], milestone='guardian-590', reason=reason)
+                if status == 'closed' and case is None:
+                    c.execute("""UPDATE revenue_commercial_cases SET status='closed',closed_at=?
+                        WHERE application_cycle_id=? AND status='open'""", (repo.now(), cycle_id))
+                result.update(status='created', fee_uid=fee['uid'])
+    return results
 
 
 def cancel_unpaid_client_fee(repo, *, actor, student_id, cycle_id, fee_uid, milestone,

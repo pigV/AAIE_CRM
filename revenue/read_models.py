@@ -604,10 +604,10 @@ class RevenueReadModels:
                 ("智能提取待审核", "SELECT COUNT(*) FROM revenue_contract_parse_runs WHERE status IN ('pending','suggested')", "/revenue/contracts?filter=under_review"),
             ),
             "reconciliation": (
-                ("待匹配收款", "SELECT COUNT(*) FROM revenue_payments WHERE status='confirmed' AND allocated_cents<amount_cents", "/revenue/reconciliation?filter=unallocated"),
+                ("待匹配收款", "SELECT COUNT(*) FROM revenue_payments WHERE status='confirmed' AND allocated_cents<amount_cents AND NOT EXISTS (SELECT 1 FROM revenue_audit_events a WHERE a.aggregate_uid=revenue_payments.uid AND a.action IN ('school_commission_bank_receipt_recorded','school_commission_bank_return_recorded'))", "/revenue/reconciliation?filter=unallocated"),
                 ("汇款", "SELECT COUNT(*) FROM revenue_payments WHERE counterparty_kind='master_agent'", "/revenue/reconciliation?filter=remittance"),
                 ("智能匹配建议", "SELECT COUNT(*) FROM revenue_reconciliation_suggestions s WHERE s.review_status='pending' AND " + self.visibility.operational_suggestion_predicate("s"), "/revenue/reconciliation?filter=suggested"),
-                ("未分配收款", "SELECT COUNT(*) FROM revenue_payments WHERE status='confirmed' AND allocated_cents<amount_cents", "/revenue/reconciliation?filter=unallocated"),
+                ("未分配收款", "SELECT COUNT(*) FROM revenue_payments WHERE status='confirmed' AND allocated_cents<amount_cents AND NOT EXISTS (SELECT 1 FROM revenue_audit_events a WHERE a.aggregate_uid=revenue_payments.uid AND a.action IN ('school_commission_bank_receipt_recorded','school_commission_bank_return_recorded'))", "/revenue/reconciliation?filter=unallocated"),
                 ("已完成对账", "SELECT COUNT(*) FROM revenue_reconciliation_runs r WHERE r.status='confirmed' AND NOT EXISTS (SELECT 1 FROM revenue_documents d WHERE d.id=r.source_document_id AND d.document_kind IN ('toorak_test_invoice','school_commission_invoice'))", "/revenue/reconciliation?filter=completed"),
                 ("差异与争议", "SELECT COUNT(*) FROM revenue_disputes WHERE status='open'", "/revenue/reconciliation?filter=disputed"),
             ),
@@ -1726,6 +1726,8 @@ class RevenueReadModels:
             } for row in self.connection.execute(
                 """SELECT * FROM revenue_payments
                     WHERE status='confirmed' AND allocated_cents<amount_cents
+                      AND NOT EXISTS (SELECT 1 FROM revenue_audit_events a WHERE a.aggregate_uid=revenue_payments.uid
+                         AND a.action IN ('school_commission_bank_receipt_recorded','school_commission_bank_return_recorded'))
                  ORDER BY received_date DESC,id DESC"""
             ))
         if active_filter in {"all", "remittance"}:
@@ -2152,11 +2154,11 @@ class RevenueReadModels:
                        JOIN revenue_claim_allocations a ON a.commission_instalment_id=i.id
                        JOIN revenue_claims q ON q.id=a.claim_id AND q.status='issued'
                        WHERE i.commission_line_id=l.id),0) AS claimed,
-                   COALESCE((SELECT SUM(a.allocated_cents)
+                   COALESCE((SELECT SUM(CASE p.payment_direction WHEN 'paid' THEN -a.allocated_cents
+                                                        ELSE a.allocated_cents END)
                        FROM revenue_payment_allocations a
                        JOIN revenue_payments p ON p.id=a.payment_id
-                       WHERE p.status='confirmed' AND p.payment_direction='received'
-                         AND p.counterparty_kind='institution' AND (
+                       WHERE p.status='confirmed' AND p.counterparty_kind='institution' AND (
                            a.commission_line_id=l.id OR a.invoice_line_id IN (
                              SELECT il.id FROM revenue_invoice_lines il
                              JOIN revenue_invoices inv ON inv.id=il.invoice_id AND inv.status='issued'
@@ -2270,10 +2272,11 @@ class RevenueReadModels:
         return self.connection.execute(
             """WITH lines AS (""" + _SCHOOL_DRAFT_INVOICE_LINES + """)
                SELECT il.gross_cents,
-                      COALESCE((SELECT SUM(a.allocated_cents) FROM revenue_payment_allocations a
+                      COALESCE((SELECT SUM(CASE p.payment_direction WHEN 'paid' THEN -a.allocated_cents
+                                                        ELSE a.allocated_cents END) FROM revenue_payment_allocations a
                           JOIN revenue_payments p ON p.id=a.payment_id
                          WHERE a.invoice_line_id=il.id AND p.status='confirmed'
-                           AND p.payment_direction='received' AND p.counterparty_kind='institution'),0) received,
+                           AND p.counterparty_kind='institution'),0) received,
                       EXISTS(SELECT 1 FROM revenue_audit_events a WHERE a.aggregate_uid=il.invoice_uid
                               AND a.action='school_commission_delivery_confirmed')
                       OR EXISTS(SELECT 1 FROM revenue_outbox_events o WHERE o.aggregate_uid=il.invoice_uid
@@ -2287,11 +2290,19 @@ class RevenueReadModels:
     def _recent_rcti_receipts(self, case_id: int) -> list[dict[str, Any]]:
         if not self._table_exists("revenue_vic_rcti_student"):
             return []
+        from revenue.school_commission_settlement import vic_allocations, vic_cash, vic_line_uid
+
         rows = self.connection.execute(
             """SELECT r.uid, SUM(CAST(json_extract(detail.value,'$.actual.gross_cents') AS INTEGER)) AS due,
                       CAST(json_extract(r.confirmed_json,'$.gross_cents') AS INTEGER) AS statement_total,
                       COALESCE((SELECT SUM(b.cents) FROM revenue_vic_rcti_bank b
-                                 WHERE b.rcti_uid=r.uid AND b.simulation=0),0) AS bank_total
+                                 WHERE b.rcti_uid=r.uid AND b.simulation=0
+                                   AND NOT EXISTS (
+                                     SELECT 1 FROM revenue_audit_events a
+                                      WHERE a.action='school_commission_bank_receipt_recorded'
+                                        AND json_extract(a.after_json,'$.legacy_bank_uid')=b.uid
+                                        AND json_extract(a.after_json,'$.simulation')=0)),0) AS bank_total,
+                      json_group_array(json_array(s.component_uid,s.period)) AS line_keys
                  FROM revenue_vic_rcti_student s
                  JOIN revenue_enrolment_components e ON e.uid=s.component_uid
                  JOIN revenue_vic_rcti r ON r.uid=s.rcti_uid AND r.simulation=0
@@ -2303,9 +2314,14 @@ class RevenueReadModels:
             (case_id,),
         )
         result = []
-        for _, due, statement_total, bank_total in rows:
-            # The statement total is attributable only when fully matched in this case or fully paid.
-            if bank_total >= statement_total:
+        for uid, due, statement_total, bank_total, keys in rows:
+            allocations = vic_allocations(self.connection,uid)
+            if allocations or vic_cash(self.connection,uid,False):
+                assigned = sum(allocations.get(vic_line_uid(uid,component,period),0)
+                               for component,period in json.loads(keys))
+                result.append({"received":assigned,"due":max(0,due-assigned),"unallocated":False})
+            elif bank_total >= statement_total:
+                # Legacy statement-level totals retain their previous projection.
                 result.append({"received": due, "due": 0, "unallocated": False})
             elif due == statement_total or not bank_total:
                 result.append({"received": bank_total, "due": max(0, due - bank_total), "unallocated": False})

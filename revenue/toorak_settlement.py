@@ -39,7 +39,8 @@ def _allocated_payments(connection, invoice_line_ids):
     return [dict(row) for row in connection.execute(
         f"""SELECT p.uid,p.external_reference,p.received_date,p.amount_cents,p.allocated_cents,
                    p.evidence_document_id,p.revenue_entity_id,p.currency_code,p.counterparty_kind,
-                   p.payment_direction,a.uid AS allocation_uid,a.allocated_cents AS invoice_cents,
+                   p.payment_direction,a.uid AS allocation_uid,CASE p.payment_direction WHEN 'paid' THEN -a.allocated_cents
+                       ELSE a.allocated_cents END AS invoice_cents,
                    il.id AS invoice_line_id,il.uid AS invoice_line_uid,d.uid AS document_uid,d.document_kind
               FROM revenue_payment_allocations a JOIN revenue_payments p ON p.id=a.payment_id
               JOIN revenue_invoice_lines il ON il.id=a.invoice_line_id
@@ -54,7 +55,12 @@ def settlement_summary(connection, invoice_uid, invoice_line_id, gross_cents, *,
     reconciliation = _audit_record(connection,FORMAL_RECONCILIATION if formal else TEST_RECONCILIATION,invoice_uid)
     payments = _allocated_payments(connection,invoice_line_id)
     received = sum(payment["invoice_cents"] for payment in payments)
-    outstanding = gross_cents-received
+    from revenue.school_invoice_corrections import active_issued, adjustment_delivery, adjustments, line_deltas
+
+    changes = adjustments(connection,invoice_uid) if formal else []
+    deltas = line_deltas(changes)
+    adjusted_gross = gross_cents + sum(sum(delta) for delta in deltas.values())
+    outstanding = adjusted_gross-received
     due = due_date or (delivery["due_date"] if delivery else None)
     act_terms = None
     if formal:
@@ -63,8 +69,28 @@ def settlement_summary(connection, invoice_uid, invoice_line_id, gross_cents, *,
         act_terms = final_receipt_terms(connection, invoice_uid, delivery["received_on"] if delivery else None)
         if act_terms is not None:
             due = act_terms["due_date"]
+    if active_issued(changes):
+        delivery = adjustment_delivery(connection,changes)
+        due = delivery["due_date"] if delivery else None
+        if act_terms is not None:
+            act_terms = {**act_terms,"due_date":due}
+    if changes:
+        reconciliation = None
     full_date = payments[-1]["received_date"] if payments and outstanding == 0 else None
-    if reconciliation:
+    if formal:
+        from revenue.school_commission_settlement import current_invoice_reconciliation
+
+        current = current_invoice_reconciliation(connection,invoice_uid,payments)
+        if current:
+            reconciliation = current
+        elif reconciliation and (outstanding or any(
+                payment["uid"] not in reconciliation.get("payment_uids",()) for payment in payments)):
+            reconciliation = None
+    if changes and received > adjusted_gross:
+        status = "overpaid"
+    elif changes and adjusted_gross == 0:
+        status = "voided" if changes[-1]["mode"] == "void" else "credited"
+    elif reconciliation:
         status = "reconciled"
     elif outstanding == 0:
         status = "awaiting_reconciliation"
@@ -81,6 +107,8 @@ def settlement_summary(connection, invoice_uid, invoice_line_id, gross_cents, *,
         if overdue_days:
             timing = "overdue"
     return {"delivery":delivery,"reconciliation":reconciliation,"payments":payments,
+            "corrected_gross_cents":adjusted_gross,"correction_line_deltas":deltas,
+            "has_correction":bool(changes),"excess_cents":max(0,-outstanding),
             "received_cents":received,"outstanding_cents":outstanding,"status":status,
             "timing":timing,"fully_received_on":full_date,"overdue_days":overdue_days,"due_date":due,
             **(act_terms or {})}
@@ -189,7 +217,8 @@ class ToorakSettlement:
             paid[payment["invoice_line_id"]] += payment["invoice_cents"]
         for line in lines:
             line["received_cents"] = paid[line["invoice_line_id"]]
-            line["outstanding_cents"] = line["gross_cents"]-line["received_cents"]
+            delta = sum(summary["correction_line_deltas"].get(line.get("invoice_line_uid"), (0,0)))
+            line["outstanding_cents"] = line["gross_cents"]+delta-line["received_cents"]
         return {**invoice,"settlement":summary}
 
     @staticmethod
@@ -259,6 +288,10 @@ class ToorakSettlement:
         )
 
     def payment(self, case_uid, invoice_uid, amount, received_on, reference, staged, allocations=None):
+        from revenue.school_invoice_corrections import has_adjustment
+
+        if self.formal and has_adjustment(self.connection,invoice_uid):
+            raise ValueError("更正发票请通过学校佣金收款与核销办理。")
         received_on = self._date(received_on)
         reference = " ".join(unicodedata.normalize("NFKC",reference).upper().split())
         if amount <= 0 or not reference or len(reference)>100:
@@ -337,6 +370,10 @@ class ToorakSettlement:
         )
 
     def reconcile(self,case_uid,invoice_uid,reviewed):
+        from revenue.school_invoice_corrections import has_adjustment
+
+        if self.formal and has_adjustment(self.connection,invoice_uid):
+            raise ValueError("更正发票请通过学校佣金收款与核销办理。")
         if not reviewed:
             raise ValueError("请确认已核对发票与全部学校银行流水。")
 

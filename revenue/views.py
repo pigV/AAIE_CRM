@@ -1463,12 +1463,17 @@ def render_toorak_claim_preview(data, csrf, token, *, simulation=True):
     </section>"""
 
 
-def _toorak_settlement_controls(line, path, csrf, token, *, allow_actions=True):
+def _toorak_settlement_controls(line, path, csrf, token, *, allow_actions=True, managed_cash=False):
     data = line.get("settlement")
     if not data:
         return ""
     delivery = data["delivery"]
     reconciliation = data["reconciliation"]
+    if data.get("has_correction"):
+        from revenue.school_invoice_corrections import href
+
+        url = escape(href(line["invoice_uid"]),quote=True)
+        return f'<p>发票已有更正 · <a href="{url}">查看更正与到账记录</a></p>'
     uid = escape(line["invoice_uid"],quote=True)
     hidden = f'<input type="hidden" name="invoice_uid" value="{uid}">'
     status = {"unpaid":"未收款","partial":"部分收款","awaiting_reconciliation":"已收清，待核销",
@@ -1493,12 +1498,17 @@ def _toorak_settlement_controls(line, path, csrf, token, *, allow_actions=True):
     evidence_link = ""
     if delivery:
         evidence_link = f' · <a href="/revenue/documents/{quote(delivery["document_uid"],safe="")}/download">收件凭证</a>'
-    payments = "".join(
-        f'<li>{escape(payment["received_date"])} · {escape(payment["external_reference"])} · '
-        f'{_aud_money(payment["invoice_cents"])} · {escape(by_id.get(payment.get("invoice_line_id"),""))} '
-        f'<a href="/revenue/documents/{quote(payment["document_uid"],safe="")}/download">汇款凭证</a></li>'
-        for payment in data["payments"] if payment["document_uid"]
-    )
+    def payment_receipt(payment):
+        from revenue.school_commission_settlement import EVIDENCE
+        from revenue.school_commission_settlement_views import href
+
+        document = payment["document_uid"]
+        source = (href("invoice",line["invoice_uid"],evidence=document) if payment.get("document_kind")==EVIDENCE
+                  else f'/revenue/documents/{quote(document,safe="")}/download')
+        return (f'<li>{escape(payment["received_date"])} · {escape(payment["external_reference"])} · '
+                f'{_aud_money(payment["invoice_cents"])} · {escape(by_id.get(payment.get("invoice_line_id"),""))} '
+                f'<a href="{escape(source,quote=True)}">汇款凭证</a></li>')
+    payments = "".join(payment_receipt(payment) for payment in data["payments"] if payment["document_uid"])
     action = ""
     evidence_input = '<label>PDF 凭证<input type="file" name="settlement_evidence" accept=".pdf,application/pdf" required></label>'
     fixed_term = line.get("payment_days")
@@ -1513,6 +1523,11 @@ def _toorak_settlement_controls(line, path, csrf, token, *, allow_actions=True):
           <label>学校收到有效发票日期<input type="date" name="received_on" required></label>
           <label>付款期限<select name="term_days" required>{options}</select></label>{evidence_input}
           <button class="primary" type="submit">确认学校收件</button></form>"""
+    elif managed_cash:
+        action = ""
+        if reconciliation:
+            action = (f'<p>核销记录 {escape(reconciliation["uid"])} · '
+                      f'{escape(reconciliation["confirmed_at"])}</p>')
     elif data["outstanding_cents"]>0 and not reconciliation:
         action = f"""<form method="post" action="{path}/payment" enctype="multipart/form-data" class="revenue-action-form">
           {_hidden_security(csrf,token,"toorak-school-payment")}{hidden}
@@ -1528,6 +1543,10 @@ def _toorak_settlement_controls(line, path, csrf, token, *, allow_actions=True):
     else:
         action = (f'<p>核销记录 {escape(reconciliation["uid"])} · 管理员 #{int(reconciliation["confirmed_by"])}'
                   f' · {escape(reconciliation["confirmed_at"])}</p>')
+    if managed_cash and allow_actions:
+        from revenue.school_commission_settlement_views import link
+
+        action += link("invoice",line["invoice_uid"])
     return f"""<div class="revenue-panel">
       <p>发票签发日 {escape(line["issue_date"])} · 学校收件日 {received} · 到期日 {due}{term}{evidence_link}</p>
       <p>{status} {timing} · 应收 {_aud_money(line["gross_cents"])}
@@ -1566,6 +1585,7 @@ def _toorak_claim_controls(data, csrf, token):
             else:
                 blocks.append(_toorak_settlement_controls(
                     line,settlement_path,csrf,token,allow_actions=data.get("school_commission_settlement",True),
+                    managed_cash=bool(data.get("school_commission_settlement")),
                 ))
         elif line["claim_uid"]:
             blocks.append(f"""<form method="post" action="{path}/invoice" class="revenue-action-form">
