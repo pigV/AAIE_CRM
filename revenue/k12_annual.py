@@ -443,7 +443,7 @@ def candidates_for_component(workflow, terms, student, base, drafts, *, excludin
             amounts = {"tuition_cents": tuition, **band_amount(band, tuition, terms["gst"], portion=fact["portion"])}
             rate = amounts.pop("rate_basis_points")
         else:
-            amounts = annual_amount(fee["cents"], fact["portion"], rate, terms["gst"])
+            amounts = annual_amount(fee["cents"], 10000, rate, terms["gst"])
         if eligible_on and eligible_on > today:
             output.append({**row,"academic_period":period,"projected_cents":amounts["gross_cents"],
                            "tuition_review":fee,"evidence":fact["reference"],
