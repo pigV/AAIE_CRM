@@ -401,6 +401,13 @@ def render_with_active_template(connection, snapshot, *, formal=False, simulatio
     else:
         data["bill_to_address"] = school_test_billing_address(snapshot["bill_to"])
     data["test_only"] = not formal or simulation
+    if snapshot.get("hide_payment_amounts"):
+        hidden = {"please_pay","total_due","due_date","account_name","bank_address","bank_name",
+                  "bsb","account_number","swift"}
+        layout = {**layout, "blocks": [
+            {**block, "fields":[field for field in block["fields"] if field["key"] not in hidden]}
+            for block in layout["blocks"]
+        ]}
     return render_configured_commission_invoice(data,layout),uid,profile_uid
 
 

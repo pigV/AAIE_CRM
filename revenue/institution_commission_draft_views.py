@@ -15,10 +15,14 @@ ROOT = "/revenue/institution-commission-drafts"
 
 INVOICE_STATUS_LABELS = {
     None: "草稿",
+    "withdrawn": "已撤回",
     "unpaid": "已签发",
     "partial": "部分到账",
     "awaiting_reconciliation": "已付清",
     "reconciled": "已付清",
+    "voided": "已作废",
+    "credited": "已全额冲回",
+    "overpaid": "多收待处理",
 }
 
 
@@ -127,6 +131,18 @@ def _formal_authority_panel(formal, action, csrf):
     header = f"<h3>{label}" + (" · 仅隔离验收" if simulation else "") + "</h3>"
     detail = formal["detail"]
     reviewed = '<label><input type="checkbox" name="reviewed" value="1" required>已核对</label>'
+    can_issue = formal.get("can_issue", simulation)
+    approval = formal.get("approval")
+    def review_controls():
+        if not formal.get("managed_review") or not can_issue:
+            return ""
+        if approval:
+            return f'<p role="status">已审核 · {escape(approval["reviewed_at"])}</p>'
+        return controls("review", "保存本版审核",
+                        _hidden("preview_token", formal["preview_token"])
+                        + _hidden("idempotency_key", formal["act_form_key"] + ":review") + reviewed)
+
+    sign_ready = can_issue and (not formal.get("managed_review") or bool(approval))
     act = formal.get("act_stage")
     if act is not None:
         header = "<h3>ACT 初始和最终发票</h3>" + (" · 仅隔离验收" if simulation else "")
@@ -138,9 +154,24 @@ def _formal_authority_panel(formal, action, csrf):
         preview = f'<p><a href="{action}&amp;pdf=formal-preview&amp;view=html">预览{"最终" if confirmation else "初始"}发票</a></p>'
         if not initial and not detail:
             return header + preview + (controls("act-initial", "确认签发初始发票", token + key + reviewed)
-                                       if can_issue else "")
+                                       if sign_ready else "") + review_controls()
         if initial:
             header += f'<p><a href="{action}&amp;pdf=act-initial">查看已归档初始发票 PDF</a></p>'
+        if initial and formal.get("can_send_original"):
+            initial_field = _hidden("act_initial","1")
+            initial_mail = formal.get("act_initial_mail")
+            if not initial_mail:
+                header += controls("invoice-mail-preview", "预览初始发票邮件", initial_field)
+            else:
+                from revenue.school_invoice_views import render_school_mail_status
+
+                header += render_school_mail_status(initial["document_uid"], initial_mail, csrf, "", False,
+                                                    attachment_href=action + "&pdf=act-initial")
+                if simulation and initial_mail["status"] == "pending":
+                    header += controls("dispatch", "投递初始发票到隔离邮箱", initial_field)
+                if initial_mail["status"] == "failed" and can_issue:
+                    header += controls("initial-mail-retry", "重试初始发票发送",
+                                       initial_field + key + _hidden("attempt_count", initial_mail["attempt_count"]))
         if not detail and formal.get("act_stale"):
             return header + "<p>初始发票已保留。合同或申领资料有变更，发票暂不能继续签发。</p>"
         if not detail and not confirmation:
@@ -160,8 +191,8 @@ def _formal_authority_panel(formal, action, csrf):
             if not detail and confirmation.get("gross_cents") == 0:
                 return header + "<p>教育局确认金额为零，无需签发最终发票。</p>"
         if not detail:
-            return header + preview + (controls("issue", "确认签发最终发票", token + reviewed)
-                                       if can_issue else "")
+            return header + preview + review_controls() + (controls("issue", "确认签发最终发票", token + reviewed)
+                                                           if sign_ready else "")
     if not detail:
         preview = f'<p><a href="{action}&amp;pdf=formal-preview&amp;view=html">预览正式版式及财务资料</a></p>'
         if school:
@@ -173,23 +204,29 @@ def _formal_authority_panel(formal, action, csrf):
             if not formal["verified"]:
                 return header + preview + "<p>请先保存开票资料并核对学校收票邮箱。</p>"
         button = "确认签发测试 COM 发票" if simulation else "确认签发 COM 发票"
-        if school and formal["auto_mail"]:
+        if not formal.get("managed_review") and school and formal["auto_mail"]:
             if formal.get("annual"):
                 reviewed += '<label><input type="checkbox" name="send_invoice" value="1">签发后发送到上方已核对邮箱</label>'
             else:
                 button += "并发送"
-        return header + preview + (controls(
+        return header + preview + review_controls() + (controls(
             "issue", button, _hidden("preview_token",formal["preview_token"])+reviewed,
-        ) if formal.get("can_issue", simulation) else "")
+        ) if sign_ready else "")
     summary = detail["settlement"]
-    status = {"unpaid":"未到账","partial":"部分到账","awaiting_reconciliation":"已付清 · 待核销","reconciled":"已付清 · 已核销"}
+    status = {**INVOICE_STATUS_LABELS,"unpaid":"未到账","awaiting_reconciliation":"已付清 · 待核销","reconciled":"已付清 · 已核销"}
     html = (f'{header}<p>{escape(detail["invoice_number"])} · {status[summary["status"]]} · '
-            f'应收 {_aud(detail["gross_cents"])} · '
-            f'已收 {_aud(summary["received_cents"])} · 未收 {_aud(summary["outstanding_cents"])}</p>'
+            f'应收 {_aud(summary.get("corrected_gross_cents",detail["gross_cents"]))} · '
+            f'已收 {_aud(summary["received_cents"])} · 未收 {_aud(max(0,summary["outstanding_cents"]))}</p>'
             f'<p><a href="{action}&amp;pdf=formal" target="_blank" rel="noopener">查看签发原版 PDF</a></p>')
+    if summary.get("has_correction"):
+        from revenue.school_commission_settlement_views import link as settlement_link
+
+        return html + '<p>已留档更正。依更正后的金额办理收款与核销。</p>' + (
+            settlement_link("invoice", detail["uid"]) if formal.get("managed_cash") else ""
+        )
     mail = formal["mail"]
     if not mail:
-        if formal.get("can_send_original") and formal.get("verified"):
+        if formal.get("can_send_original") and (not school or formal.get("verified")):
             html += controls("invoice-mail-preview", "预览发票邮件")
         else:
             html += "<p>未安排发信，请核对学校收票邮箱和发信设置。</p>"
@@ -201,7 +238,7 @@ def _formal_authority_panel(formal, action, csrf):
             html += controls("dispatch","投递到隔离邮箱")
         if mail["status"] == "failed" and formal.get("can_issue", simulation):
             html += controls("retry","重试发送",_hidden("attempt_count",mail["attempt_count"]))
-    proof = '<label>隔离凭证 PDF<input name="bank_proof" type="file" accept=".pdf" required></label>'
+    proof = '<label>收件凭证 PDF<input name="bank_proof" type="file" accept=".pdf" required></label>'
     date = '<label>日期<input name="received_on" type="date" required></label>'
     delivery = summary["delivery"]
     can_settle = formal.get("can_settle", simulation)
@@ -229,11 +266,15 @@ def _formal_authority_panel(formal, action, csrf):
             retry_action=action if formal.get("reminder_direct") else "", operation="authority-formal-reminder-retry",
             attachment_href=action + "&pdf=formal",
         )
+    if formal.get("managed_cash") and can_settle:
+        from revenue.school_commission_settlement_views import link
+
+        html += link("invoice",detail["uid"])
     if not delivery:
         return html + (controls("delivery","确认学校收件日" if school else "确认教育局收件日",
                                 date+proof,upload=True) if can_settle else "")
     def evidence(document_uid):
-        if not school or not document_uid:
+        if not document_uid:
             return ""
         link = f'{action}&amp;pdf=proof&amp;document={quote(document_uid, safe="")}'
         return f' · <a href="{link}" target="_blank" rel="noopener">查看凭证</a>'
@@ -248,7 +289,7 @@ def _formal_authority_panel(formal, action, csrf):
                  f'{evidence(row["document_uid"])}</p>')
     if record := summary["reconciliation"]:
         return html + f'<p>核销记录 {escape(record["uid"])} · {escape(record["confirmed_at"])}</p>'
-    if not can_settle:
+    if not can_settle or formal.get("managed_cash"):
         return html
     if not summary["outstanding_cents"]:
         return html + controls("reconcile","确认正式核销",reviewed)
@@ -371,7 +412,8 @@ def _contract_review(header, content, document):
 
 
 def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice=None, error="", form=None,
-                    contract_only=False, settlement=None, formal_authority=None, nsw_review=None, edit_nsw=False):
+                    contract_only=False, settlement=None, formal_authority=None, nsw_review=None, edit_nsw=False,
+                    can_withdraw=False):
     url = f"{ROOT}/{quote(workflow.uid,safe='')}"
     if contract_only:
         url += "?contract_only=1"
@@ -387,12 +429,25 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
               f' · <a href="/revenue/documents/{document}/view" target="_blank" rel="noopener">查看签署 PDF</a></p>'
               f'{f"<p role=alert>{escape(error)}</p>" if error else ""}')
     if invoice:
+        if saved := invoice.get("withdrawal"):
+            reason = escape(saved["reason"])
+            when = escape(saved["withdrawn_at"])
+            return header + f'<h3>发票状态：已撤回</h3><p>{when} · {reason}</p></section>'
+        action = f'{url}?invoice={quote(invoice["uid"], safe="")}'
+        withdraw_form = ""
+        act_initial = ((formal_authority or {}).get("act_stage") or {}).get("initial")
+        if can_withdraw and not act_initial and not workflow.invoice_issued(invoice["uid"]):
+            withdraw_form = (f'<form method="post" action="{action}">{security("invoice-withdraw")}'
+                             + _hidden("operation", "invoice-withdraw")
+                             + '<label>撤回原因<input name="withdraw_reason" maxlength="600" required></label>'
+                             + '<button type="submit">撤回草稿并释放期次</button></form>')
         if workflow.draft_needs_repreview(invoice, terms):
             action = f'{url}?invoice={quote(invoice["uid"], safe="")}'
+            preview_label = "按最新条款重新预览" if invoice["terms_revision"] != terms["revision"] else "按最新资料重新预览"
             return (header + '<h3>发票状态：草稿</h3><p role="status">合同条款、学费或申领资料已变化，请重新预览此草稿。</p>'
                     + f'<form method="post" action="{action}">{security("invoice-repreview")}'
                     + _hidden("operation", "invoice-repreview") + _hidden("terms_revision", terms["revision"])
-                    + '<button type="submit">按最新资料重新预览</button></form></section>')
+                    + f'<button type="submit">{preview_label}</button></form>' + withdraw_form + '</section>')
         lines = "".join(
             f'<li>{escape(row["student_name"])}{_student_school(row)}'
             f' · {escape(str(row.get("commission_year") or row["academic_period"]))}'
@@ -400,6 +455,11 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
             for row in invoice["lines"]
         )
         detail = (formal_authority or {}).get("detail")
+        correction = ""
+        if detail and can_withdraw:
+            from revenue.school_invoice_corrections import href as correction_href
+
+            correction = f'<p><a href="{escape(correction_href(detail["uid"]), quote=True)}">更正、作废和重开</a></p>'
         if detail:
             settlement_status = detail["settlement"]["status"]
         else:
@@ -428,7 +488,7 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
             draft_preview = (f'<p><a href="{url}?invoice={quote(invoice["uid"],safe="")}&amp;pdf=1&amp;view=html">'
                              '预览发票草稿 PDF</a></p>')
         return (header + f'<h3>发票状态：{invoice_status}</h3><p>付款主体 {escape(invoice["payer"])}</p><ul>{lines}</ul>'
-                + deferral_notice + gst_control + f'<p>含税合计 {_aud(invoice["gross_cents"])}</p>' + draft_preview
+                + deferral_notice + gst_control + f'<p>含税合计 {_aud(invoice["gross_cents"])}</p>' + draft_preview + withdraw_form + correction
                 + _settlement_panel(invoice, settlement, f'{url}?invoice={quote(invoice["uid"], safe="")}', csrf)
                 + _formal_authority_panel(formal_authority, f'{url}?invoice={quote(invoice["uid"], safe="")}', csrf)
                 + '</section>')
@@ -492,6 +552,26 @@ def render_workflow(workflow, csrf, token, *, analysis=None, terms=None, invoice
             {"".join(rows)}
             <label><input type="checkbox" name="reviewed" value="1" required>已核对签署合同与以上条款</label>
             <button class="primary" type="submit">{"确认佣金信息" if contract_only else "确认佣金信息并查看学生"}</button></form>''', document)
+    if terms and (contract_only or getattr(workflow, "payer_review_required", False)):
+        from revenue.institution_contract_versions import payer_review_current
+        from revenue.school_contract_pages import billing_url
+
+        confirmed = payer_review_current(workflow, terms)
+        status = "付款主体已核对" if confirmed else "付款主体待核对"
+        billing_link = (f'<a href="{escape(billing_url(workflow.target), quote=True)}">核对开票资料</a>'
+                        if terms.get("payment_mode") != vic_rcti.PAYMENT else "")
+        review_form = "" if confirmed else f"""
+          <form method="post" action="{escape(url, quote=True)}" class="revenue-action-form">
+            {security("contract-payer-review")}{_hidden("operation", "contract-payer-review")}
+            {_hidden("terms_revision", terms["revision"])}
+            <label>付款和税务凭证出处<input name="payer_reference" maxlength="500" required></label>
+            <label><input type="checkbox" name="payer_checked" value="1" required>已核对本版本付款主体及税务资料</label>
+            <button type="submit">确认本版本付款主体</button>
+          </form>"""
+        header += (f'<h3>{status}</h3><p>合同主体 {escape(terms["payer"])}</p>'
+                   + billing_link + review_form)
+        if contract_only:
+            return header + "</section>"
     candidates = list(workflow.candidates(terms))
     language_rows=[row for row in candidates if row.get('course_kind')=='language']
     main_rows=[row for row in candidates if row.get('course_kind')!='language']

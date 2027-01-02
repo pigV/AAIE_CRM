@@ -96,7 +96,7 @@ class DraftInvoice(ToorakSettlement):
 
     def preview_token(self, issue_date=None):
         revisions = current_invoice_template_revisions(self.connection, formal=True, entity_id=self.template_entity_id,
-                                                       simulation=self.simulation, include_billing=True,
+                                                       simulation=self.simulation, include_billing=False,
                                                        **invoice_template_context(self.contract.pilot, self.contract.target))
         from revenue.invoice_billing_details import billing_details
 
@@ -128,7 +128,7 @@ class DraftInvoice(ToorakSettlement):
             if not description:
                 description = " | ".join((line["student_name"], line["student_id"],
                                            line.get("school_name") or self.payer, line["academic_period"]))
-                if presentation:
+                if line.get("rate_basis_points") is not None:
                     description += f" | Commission {line['rate_basis_points'] / 100:g}%"
             if line.get("act_adjustment_reason"):
                 description += " | ACT agreed adjustment: " + line["act_adjustment_reason"]
@@ -142,12 +142,13 @@ class DraftInvoice(ToorakSettlement):
                     "test_only":self.simulation,"payment_terms":payment_terms,
                     "gst_mode":draft.get("gst_mode") or (self.contract.terms() or {}).get("gst"),
                     **totals,"lines":lines,"invoice_bill_to":invoice_bill_to, **presentation}
-        if self.uses_institution_billing and invoice_bill_to is None:
+        if self.uses_institution_billing or self.template_entity_id != self.entity_id:
             from revenue.invoice_billing_details import bill_to_fields
 
-            snapshot["invoice_bill_to"] = bill_to_fields(self.connection, self.entity_id, self.simulation)
+            snapshot["invoice_bill_to"] = (bill_to_fields(self.connection, self.entity_id, self.simulation)
+                                          if invoice_bill_to is None else invoice_bill_to)
             if not snapshot["invoice_bill_to"]:
-                raise ValueError("请先保存该学校的开票资料。")
+                raise ValueError("请先保存付款主体的账单抬头和地址。")
         rendered = render_with_active_template(self.connection, snapshot, formal=True, simulation=self.simulation,
                                                entity_id=self.template_entity_id,
                                                **invoice_template_context(self.contract.pilot, self.contract.target))
@@ -163,7 +164,7 @@ class DraftInvoice(ToorakSettlement):
 
     def _validate_live_draft(self):
         draft = self.draft
-        if self.contract.invoice(draft["uid"]) != draft:
+        if draft.get("withdrawal") or self.contract.invoice(draft["uid"]) != draft:
             raise ValueError("发票草稿、模板或正式财务资料已更新，请重新预览。")
         terms = self.contract.terms()
         if (terms or {}).get("payment_mode") == vic_rcti.PAYMENT:
@@ -190,7 +191,7 @@ class DraftInvoice(ToorakSettlement):
             "generated", self.actor, key,
         )
 
-    def issue(self, token):
+    def issue(self, token, *, audited_review=False):
         draft = self.draft
         payload = {"draft_uid":draft["uid"],"preview":token,**self.issue_scope()}
 
@@ -201,6 +202,10 @@ class DraftInvoice(ToorakSettlement):
             if self.issued_uid():
                 raise ValueError("这张草稿已经签发。")
             issue_facts = self._issue_facts()
+            if audited_review:
+                from revenue.commission_invoice_review import require_approval
+
+                issue_facts["review_uid"] = require_approval(self, token)["review_uid"]
             uid = new_uid("invoice")
             number = self.service._next_number("school_commission_invoice","COM",int(issue_date[:4]))
             while self.connection.execute("SELECT 1 FROM revenue_invoices WHERE invoice_number=?", (number,)).fetchone():
@@ -304,8 +309,14 @@ class DraftInvoice(ToorakSettlement):
         return retry_mail(self.repository,invoice_uid,self.entity_id,self.actor,
                           f"{self.command_prefix}:{invoice_uid}:{attempts}",attempts)
 
-    def dispatch_mock_mail(self, invoice_uid, mailbox_root):
-        self._invoice(None,invoice_uid)
+    def dispatch_mock_mail(self, invoice_uid, mailbox_root, *, act_initial=False):
+        if act_initial:
+            stage = self.act_stage() if isinstance(self, AuthorityInvoice) else None
+            initial = (stage or {}).get("initial")
+            if not initial or initial["document_uid"] != invoice_uid:
+                raise PermissionError("请选择 ACT 已归档的初始发票。")
+        else:
+            self._invoice(None,invoice_uid)
         if not self.simulation:
             raise PermissionError("正式发票只由受管发信进程投递。")
         data = Path("/Volumes/Data")
@@ -337,6 +348,13 @@ class DraftInvoice(ToorakSettlement):
 
 
 class AuthorityInvoice(DraftInvoice):
+    @property
+    def template_entity_id(self):
+        if self.state == "ACT":
+            return self.contract.pilot.entity_id or self.entity_id
+        return super().template_entity_id
+
+
     issue_action = ISSUED
     command_prefix = "authority"
     line_kind = "authority_draft_line"
@@ -374,11 +392,11 @@ class AuthorityInvoice(DraftInvoice):
         act = self._act()
         return act.stage() if act else None
 
-    def issue_act_initial(self, preview_token, key):
+    def issue_act_initial(self, preview_token, key, *, audited_review=False):
         act = self._act()
         if act is None:
             raise PermissionError("ACT 初始发票仅用于 ACT 教育局。")
-        return act.record_initial(preview_token, key, _today())
+        return act.record_initial(preview_token, key, _today(), audited_review=audited_review)
 
     def act_initial_pdf(self):
         stage = self.act_stage()
@@ -395,9 +413,10 @@ class AuthorityInvoice(DraftInvoice):
     def preview_token(self, issue_date=None):
         base = super().preview_token(issue_date)
         stage = self.act_stage()
-        if stage and stage["confirmation"]:
-            return sha256(canonical_json([base, stage["confirmation"]["revision"]]).encode()).hexdigest()
-        return base
+        if stage is None:
+            return base
+        confirmation = stage.get("confirmation") or {}
+        return sha256(canonical_json([base, issue_date or _today(), confirmation.get("revision")]).encode()).hexdigest()
 
     def _payable_draft(self):
         act = self._act()

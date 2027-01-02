@@ -134,7 +134,7 @@ class IssuedCommissionMailTests(unittest.TestCase):
             return connection.execute(f'INSERT INTO "{table}" ({fields}) VALUES ({marks}) RETURNING id',
                                   tuple(row.values())).fetchone()[0]
 
-        connection.execute("INSERT INTO students VALUES('TOORAK-B')")
+        connection.execute("INSERT INTO students(student_id) VALUES('TOORAK-B')")
         cycle = clone("application_cycles", cycle_uid="cycle-toorak-b", student_id="TOORAK-B")
         case = clone("revenue_commercial_cases", uid="case-toorak-b", application_cycle_id=cycle, student_id="TOORAK-B")
         component = clone("revenue_enrolment_components", uid="component-toorak-b", commercial_case_id=case)
@@ -275,6 +275,11 @@ class IssuedCommissionMailTests(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         repo = RevenueRepository(fixture.connect())
         service = RevenueService(repo)
+        repo.connection.executescript("""
+            ALTER TABLE users ADD COLUMN username TEXT DEFAULT 'fixture_admin';
+            ALTER TABLE users ADD COLUMN is_active INTEGER DEFAULT 1;
+            ALTER TABLE users ADD COLUMN deleted_at TEXT;
+        """)
         seed_state_commission_students(repo.connection, service)
         seed_state_enrolment(repo.connection, service, 124, "TEST-NSW-SECOND", 15, 500000, "2026-09-01")
         source = Path(__file__).resolve().parents[1]

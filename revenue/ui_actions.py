@@ -183,7 +183,17 @@ class RevenueUIActions:
             self._positive_integer(form, "higher_education_provider_id"),
         )
 
-    def upload_authority_commission_draft(self, form, upload):
+    def upload_institution_renewal(self, target, form, upload):
+        predecessor = self._required(form, "renewal_of")
+        key = self._required(form, "idempotency_key")
+        staged = self._stage_signed_school_contract(upload)
+        try:
+            return self._school_contracts().upload_intake_renewal(target, staged, key, predecessor)
+        except Exception:
+            discard_unregistered_upload(staged)
+            raise
+
+    def upload_authority_commission_draft(self, form, upload, *, review_required=False):
         state = self._required(form, "education_authority")
         key = self._required(form, "idempotency_key")
         if self._optional(form, "signed_confirmed") != "1":
@@ -191,13 +201,13 @@ class RevenueUIActions:
         staged = self._stage_signed_school_contract(upload)
         try:
             return self._school_contracts().upload_authority_draft(
-                state, staged, key, renewal=form.get("renewal") == "1",
+                state, staged, key, renewal=form.get("renewal") == "1", review_required=review_required,
             )
         except Exception:
             discard_unregistered_upload(staged)
             raise
 
-    def upload_provider_commission_draft(self, form, upload, *, register=False):
+    def upload_provider_commission_draft(self, form, upload, *, register=False, review_required=False):
         provider_id = self._positive_integer(form, "higher_education_provider_id")
         key = self._required(form, "idempotency_key")
         contracts = self._school_contracts()
@@ -208,7 +218,7 @@ class RevenueUIActions:
             raise ValueError("请核对并上传已签署的 PDF 合同。")
         staged = self._stage_signed_school_contract(upload)
         try:
-            return contracts.upload_provider_draft(provider_id, staged, key, signed_confirmed=True)
+            return contracts.upload_provider_draft(provider_id, staged, key, signed_confirmed=True, review_required=review_required)
         except Exception:
             discard_unregistered_upload(staged)
             raise
@@ -284,7 +294,7 @@ class RevenueUIActions:
             analysis_required=analysis_required,
         )
 
-    def upload_configurable_school_draft(self, form, upload, *, analyze_pdf=False, register=False):
+    def upload_configurable_school_draft(self, form, upload, *, analyze_pdf=False, register=False, review_required=False):
         school_id = self._positive_integer(form,"school_id")
         key = self._required(form,"idempotency_key")
         contracts = self._school_contracts()
@@ -296,7 +306,7 @@ class RevenueUIActions:
         try:
             return contracts.upload_configurable_draft(
                 school_id,staged,key,signed_confirmed=self._optional(form,"signed_confirmed")=="1",
-                analyze_pdf=analyze_pdf,
+                analyze_pdf=analyze_pdf, review_required=review_required,
             )
         except Exception:
             discard_unregistered_upload(staged)

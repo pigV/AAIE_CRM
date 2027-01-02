@@ -119,7 +119,35 @@ class SchoolCommissionContracts:
         if not self._intake_provider(provider_id)[1]:
             raise ValueError("请先登记该高等教育机构。")
 
-    def upload_authority_draft(self, state, staged, key, *, renewal=False):
+    def upload_intake_renewal(self, target, staged, key, predecessor):
+        from revenue.institution_contract_versions import TARGET_FIELDS, validate_renewal
+
+        self._require_admin()
+        if not self.formal or not self.contract_intake or staged.mime_type != "application/pdf":
+            raise PermissionError("当前环境未开放签署合同续约。")
+        kind, target_id = target
+        if kind == "authority" and target_id not in self.education_authorities:
+            raise PermissionError("州／领地教育局尚未开放。")
+        if kind == "school":
+            self._school(target_id)
+            self._check_public_school_scope(target_id)
+        if kind == "provider" and not self.connection.execute(
+            "SELECT 1 FROM higher_education_providers WHERE id=? AND active_status='Active' AND review_status IN ('Pending','Approved')",
+            (target_id,),
+        ).fetchone():
+            raise ValueError("请选择有效的高等教育机构。")
+        config = {TARGET_FIELDS[kind]: target_id, "pilot_entity_id": 0,
+                  "pilot_simulation": self.simulation, "signed_confirmed": True,
+                  "payer_review_required": True, "renewal_of": predecessor}
+        if kind == "school":
+            config["school_commission_configurable"] = True
+        return self._save_signed_draft(
+            config, staged, key,
+            lambda: validate_renewal(self.connection, target, self.simulation, predecessor=predecessor),
+            command_type="institution_contract_renewal_uploaded",
+        )
+
+    def upload_authority_draft(self, state, staged, key, *, renewal=False, review_required=False):
         from revenue.state_school_commission import STATE_AUTHORITIES, authority_contracts
 
         self._require_admin()
@@ -138,11 +166,12 @@ class SchoolCommissionContracts:
             raise ValueError("请上传已签署的 PDF 合同。")
         return self._save_signed_draft(
             {"education_authority": state, "pilot_entity_id": 0,
-             "pilot_simulation": self.simulation, "signed_confirmed": True},
+             "pilot_simulation": self.simulation, "signed_confirmed": True,
+             "payer_review_required": review_required},
             staged, key, validate, command_type="school_commission_authority_draft_created",
         )
 
-    def upload_provider_draft(self, provider_id, staged, key, *, signed_confirmed=False):
+    def upload_provider_draft(self, provider_id, staged, key, *, signed_confirmed=False, review_required=False):
         self.check_intake_provider(provider_id)
         if signed_confirmed is not True or staged.mime_type != "application/pdf":
             raise ValueError("请核对并上传已签署的 PDF 合同。")
@@ -151,6 +180,7 @@ class SchoolCommissionContracts:
             "pilot_entity_id": 0,
             "pilot_simulation": self.simulation,
             "signed_confirmed": True,
+            "payer_review_required": review_required,
         }
         return self._save_signed_draft(
             configuration, staged, key, lambda: self.check_intake_provider(provider_id),
@@ -600,7 +630,7 @@ class SchoolCommissionContracts:
         if not self._registered_school(school_id) or self._active_binding(school_id):
             raise ValueError("请选择已登记且尚未绑定付款主体的学校。")
 
-    def upload_configurable_draft(self, school_id, staged, key, *, signed_confirmed=False, analyze_pdf=False):
+    def upload_configurable_draft(self, school_id, staged, key, *, signed_confirmed=False, analyze_pdf=False, review_required=False):
         school = self._configurable_school(school_id)
         if signed_confirmed is not True or staged.mime_type != "application/pdf":
             raise ValueError("请核对并上传已签署的 PDF 合同。")
@@ -611,6 +641,7 @@ class SchoolCommissionContracts:
             "pilot_entity_id": self.entity_id,
             "pilot_simulation": self.simulation,
             "signed_confirmed": True,
+            "payer_review_required": review_required,
         }
         if analyze_pdf:
             if not self.simulation:
@@ -639,6 +670,8 @@ class SchoolCommissionContracts:
         )
 
     def _save_signed_draft(self, configuration, staged, key, validate, *, command_type):
+        if configuration.get("payer_review_required") is False:
+            configuration = {name: value for name, value in configuration.items() if name != "payer_review_required"}
         payload = {**configuration, "sha256": staged.sha256}
 
         def operation():

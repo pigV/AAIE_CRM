@@ -634,8 +634,39 @@ class ToorakClaims:
                 "template_uid":template_uid,"finance_profile_uid":profile_uid,
                 **({"simulation":self.simulation, "invoice_bill_to":data["invoice_bill_to"]} if self.formal else {})}
 
+    def school_invoice_approval(self, entity_id, digest):
+        row = self.connection.execute(
+            """SELECT after_json FROM revenue_audit_events
+                WHERE action='legacy_school_commission_invoice_reviewed' AND aggregate_uid=?
+                  AND actor_user_id=? AND json_extract(after_json,'$.entity_id')=?
+                  AND json_extract(after_json,'$.simulation')=? ORDER BY id DESC LIMIT 1""",
+            (digest, self.actor, entity_id, int(self.simulation)),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def review_school_invoice(self, entity_id, claim_uids, digest, key, *, customer_note=""):
+        from revenue.school_commencement import can_confirm_coe
+
+        if not self.formal or not can_confirm_coe(self.connection, self.actor):
+            raise ValueError("仅指定佣金核对账号可以审核发票。")
+        ids = self._selected_claims(claim_uids)
+        def operation():
+            _, snapshot, current = self._school_invoice_preview(entity_id, ids, customer_note)
+            if current != digest:
+                raise ValueError("发票资料已更新，请重新预览并审核。")
+            return {"uid": digest, "review_uid": new_uid("commission-invoice-review"),
+                    "entity_id": entity_id, "simulation": self.simulation, "review_actor": self.actor,
+                    "reviewed_at": self.repository.now(), "snapshot": snapshot}
+
+        with self.repository.fee_write_transaction():
+            return self.repository.command(
+                idempotency_key=key, command_type="legacy_school_commission_invoice_reviewed",
+                aggregate_type="school_commission_invoice_preview", payload={"uid":digest,"entity_id":entity_id},
+                actor_user_id=self.actor, operation=operation,
+            )
+
     def issue_school_invoice(self, entity_id, claim_uids, digest, *, customer_note="", manual_lines=(),
-                             manual_terms=None, draft_token="", send=None):
+                             manual_terms=None, draft_token="", send=None, audited_review=False):
         ids = self._selected_claims(claim_uids, manual_lines=manual_lines)
         if not ids and not re.fullmatch(r"[a-zA-Z0-9_-]{20,128}", draft_token):
             raise ValueError("手工发票草稿已失效，请重新预览。")
@@ -648,6 +679,14 @@ class ToorakClaims:
             )
             if digest!=current_digest:
                 raise ValueError("发票明细、模板或财务资料已更新，请重新预览。")
+            approval = {}
+            if audited_review:
+                from revenue.school_commencement import can_confirm_coe
+
+                saved = self.school_invoice_approval(entity_id, digest)
+                if manual_lines or not can_confirm_coe(self.connection, self.actor) or not saved:
+                    raise ValueError("请从已核对的申领期次生成预览，并审核本版发票。")
+                approval["review_uid"] = saved["review_uid"]
             if send:
                 from revenue.invoice_billing_details import billing_details
 
@@ -656,9 +695,9 @@ class ToorakClaims:
                     billing["recipient"] and billing["verified"] and billing["enabled"]
                 ):
                     raise ValueError("请先在学校开票资料核对收件人并启用发票邮件。")
-            return self._persist_invoice(
+            return {**self._persist_invoice(
                 rows, snapshot, f"{self.workflow}-school-invoice-pdf:{key}", use_default=True, send=send,
-            )
+            ), **approval}
 
         payload = {"entity_id":entity_id,"claim_uids":ids,"preview_digest":digest}
         if send:

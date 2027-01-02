@@ -100,7 +100,7 @@ class ToorakSettlementTests(unittest.TestCase):
             return self.c.execute(f'INSERT INTO "{table}" ({fields}) VALUES ({marks}) RETURNING id',
                                   tuple(row.values())).fetchone()[0]
 
-        self.c.execute("INSERT INTO students VALUES('TOORAK-B')")
+        self.c.execute("INSERT INTO students(student_id) VALUES('TOORAK-B')")
         cycle = clone("application_cycles", cycle_uid="cycle-toorak-b", student_id="TOORAK-B")
         case = clone("revenue_commercial_cases", uid="case-toorak-b", application_cycle_id=cycle, student_id="TOORAK-B")
         component = clone("revenue_enrolment_components", uid="component-toorak-b", commercial_case_id=case)

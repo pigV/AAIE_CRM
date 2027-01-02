@@ -17,9 +17,6 @@ def seed_peninsula(fixture):
     db.execute("ALTER TABLE offer_received_events ADD COLUMN legacy_offer_id INTEGER")
     db.execute("ALTER TABLE offer_received_events ADD COLUMN school_id INTEGER")
     db.execute("ALTER TABLE offer_received_events ADD COLUMN student_id TEXT")
-    db.execute("""CREATE TABLE offers(id INTEGER PRIMARY KEY, student_id TEXT,school_id INTEGER,
-                 offer_status TEXT, offer_file_path TEXT,signed_offer_file_path TEXT,
-                 original_filename TEXT,document_type TEXT)""")
     db.executemany("INSERT INTO offers VALUES(?,?,?,?,?,?,?,?)", (
         (21,"TEST-VIC-PRIVATE",16,"accepted","/fixture/offer.pdf","","offer.pdf","Offer"),
         (22,"TEST-PENINSULA-SCHEDULE",16,"received","/fixture/other.pdf","","other.pdf","Offer"),

@@ -40,12 +40,12 @@ class InstitutionInvoice(DraftInvoice):
         self.workflow = "institution-commission"
 
     def _receipt_terms(self):
-        if self.contract.target != PENINSULA_TARGET:
-            return False
         terms = self.contract.terms() or {}
+        if self.contract.target != PENINSULA_TARGET and not terms.get("rule_policy"):
+            return False
         return (terms.get("revision") == self.draft["terms_revision"]
                 and terms.get("payment_trigger") == VALID_INVOICE_RECEIVED
-                and terms.get("payment_days") == self.draft["payment_days"] == 30)
+                and terms.get("payment_days") == self.draft["payment_days"])
 
     @property
     def invoice_date_terms(self):

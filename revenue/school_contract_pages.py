@@ -78,14 +78,28 @@ def reviewed_school_terms(connection, uid, profile):
 
 
 def _institution_fields(terms):
+    policy = terms.get("rule_policy")
     from revenue.act_invoice import PAYMENT_TERMS_ZH, TARGET as ACT_TARGET
 
     rcti = terms.get("payment_mode") == vic_rcti.PAYMENT
     nsw = terms.get('payment_mode') == NSW_CLAIMS_ONLY
     labels = {**TIER_LABELS, **NSW_RATE_LABELS} if nsw else vic_rcti.LABELS if rcti else TIER_LABELS
     rates = " · ".join(f"{labels[key]} {basis_points / 100:g}%" for key, basis_points in terms["rates"].items())
+    if policy:
+        from revenue.commission_policy import PROOFS, STUDENT_TYPES
+
+        rates = " · ".join(" / ".join(filter(None, (
+            f'第 {band["year"]} 学年' if band["year"] else "", band["grade"], band["course"],
+            STUDENT_TYPES.get(band["student_type"], ""),
+            f'AUD {band["amount"] / 100:,.2f} 固定金额' if band["kind"] == "fixed" else f'{band["amount"] / 100:g}%',
+        ))) for band in policy["bands"])
+        extra = (("规则条款位置", policy["reference"]), ("实际开学后等待", f'{policy["wait_days"]} 天'))
+        if policy["proof"]:
+            extra += (("须核对的凭证", "、".join(PROOFS[key] for key in policy["proof"])),)
+    else:
+        extra = ()
     return (
-        ("合同付款主体", terms["payer"]), ("佣金比例", rates),
+        ("合同付款主体", terms["payer"]), ("佣金档位" if policy else "佣金比例", rates), *extra,
         ("合同有效期", f'{terms["start"]} 至 {terms["end"]}'),
         ("计佣学费周期", "普通课程首年，短于 12 个月按全程；IEC 另计，最多两学期、20 周"
          if nsw else FEE_PERIODS[terms["period"]]), ("GST", GST_MODES[terms["gst"]]),
@@ -95,7 +109,8 @@ def _institution_fields(terms):
         *((("合同所列收票邮箱", terms["invoice_email"]),) if terms.get("invoice_email") else ()),
         *((("结算方式", "按季度自动付款 · 教育局出具 RCTI"),) if rcti else
           (("付款期限", PAYMENT_TERMS_ZH),) if terms["target"] == list(ACT_TARGET) else (
-            ("有效发票收件后付款期限", f'{terms["payment_days"]} 天' if terms["payment_days"] is not None else "未约定"),
+            ("发票日期起付款期限" if terms.get("payment_trigger")=="invoice_date" else "有效发票收件后付款期限",
+             f'{terms["payment_days"]} 天' if terms["payment_days"] is not None else "未约定"),
         )),
     )
 
@@ -120,7 +135,10 @@ def confirmed_contracts(connection, scope, actor, *, active_schools=None):
             ORDER BY a.id DESC""",
         (CONFIRMED,),
     ).fetchall()
+    from revenue.institution_contract_versions import payer_review_current
+
     repository = RevenueRepository(connection)
+    confirmed.sort(key=lambda row: json.loads(row[1])["start"], reverse=True)
 
     for uid, payload in confirmed:
         try:
@@ -130,7 +148,8 @@ def confirmed_contracts(connection, scope, actor, *, active_schools=None):
         school = schools.setdefault(workflow.target, {"name": workflow.name, "active": [], "confirmed": []})
         terms = json.loads(payload)
         school["confirmed"].append((workflow.document["uid"], _institution_fields(terms), uid))
-        school.setdefault("periods", []).append((terms["start"], terms["end"]))
+        if not workflow.payer_review_required or payer_review_current(workflow, terms):
+            school.setdefault("periods", []).append((terms["start"], terms["end"]))
         if terms.get("payment_mode") == NSW_CLAIMS_ONLY:
             school.setdefault("nsw_claims", set()).add(uid)
     return schools
@@ -587,6 +606,7 @@ def render_school_commission_students(target, name, summary, view, *, authority_
 def render_confirmed_contracts(schools, target=None, *, mail_form="", authority_finance="", claim_href="",
                                title=CONFIRMED_TITLE, reviewed_nsw=(), can_edit=False, billing_href="",
                                billing_settings=None, summaries=None, expanded_authority="", expanded_schools=(),
+                               contract_history="", renewal_href="",
                                include_empty=False):
     if target is None:
         ordered = sorted(schools.items(), key=lambda pair: (pair[1]["name"].casefold(), pair[0]))
@@ -620,7 +640,8 @@ def render_confirmed_contracts(schools, target=None, *, mail_form="", authority_
             f'<ul class="revenue-contract-list" role="list" data-school-contract-list>{"".join(entries)}</ul>'
             if entries else '<p class="revenue-empty">暂无已确认的学校佣金合同。</p>'
         )
-        return _page(CONFIRMED_TITLE, f'<section class="revenue-panel">{listing}</section>')
+        history_link = '<p><a href="/revenue/school-commission-history">历史学校佣金核对</a></p>' if can_edit else ""
+        return _page(CONFIRMED_TITLE, f'<section class="revenue-panel">{history_link}{listing}</section>')
 
     school = schools[target]
     billing_recipient = _billing_recipient_label(billing_settings)
@@ -652,15 +673,18 @@ def render_confirmed_contracts(schools, target=None, *, mail_form="", authority_
         content += f'''<article class="revenue-school-contract-summary">
           <h3>已确认条款</h3><dl>{rows}</dl>
           <a href="/revenue/documents/{quote(uid, safe="")}/view">查看原合同 PDF</a> {edit_link}{workflow_link}</article>'''
-    if target[0] == "authority":
-        content += f'<p><a href="{UPLOAD_ROOT}?education_authority={quote(target[1], safe="")}">上传续约合同</a></p>'
+    if renewal_href and can_edit:
+        content += f'<p><a href="{escape(renewal_href, quote=True)}">上传续约合同</a></p>'
+    content += contract_history
     body = f'<section class="revenue-panel">{content}{authority_finance}{mail_form}</section>'
     return _page(title, body, back_href=CONFIRMED_ROOT, back_label=f"返回{CONFIRMED_TITLE}")
 
 
-def render_contract_upload(schools, providers, csrf, token, *, authorities=(), renewal=False, pending=()):
+def render_contract_upload(schools, providers, csrf, token, *, authorities=(), renewal=False, renewal_of="", pending=()):
     groups = []
-    renewal_input = '<input type="hidden" name="renewal" value="1">' if renewal else ""
+    renewal_input = (f'<input type="hidden" name="renewal" value="1">'
+                     f'<input type="hidden" name="renewal_of" value="{escape(renewal_of, quote=True)}">'
+                     if renewal else "")
     for kind, institutions in (("school", schools), ("provider", providers), ("authority", authorities)):
         options = "".join(
             f'<option value="{kind}:{key}">{escape(name)}</option>'
@@ -698,7 +722,54 @@ def render_contract_upload(schools, providers, csrf, token, *, authorities=(), r
             '<section class="revenue-panel revenue-contract-pending"><h2>已上传，待核对</h2>'
             f'<ul class="revenue-contract-list" role="list" data-pending-contracts>{pending_links}</ul></section>'
         )
-    return _page("上传教育局续约合同" if renewal else UPLOAD_TITLE, body)
+    return _page("上传续约合同" if renewal else UPLOAD_TITLE, body)
+
+
+def render_contract_history(connection, target, simulation, *, can_review):
+    from revenue.institution_contract_versions import payer_review, payer_snapshot, period, today, versions
+
+    entries = versions(connection, target, simulation)
+    cards = []
+    by_document = {item["document_uid"]: index for index, item in enumerate(entries, 1)}
+    day = today()
+    for index, item in reversed(list(enumerate(entries, 1))):
+        start, end = period(item)
+        verified = item["terms"]
+        status = ("待核对条款" if not start else "尚未生效" if start > day
+                  else "已到期" if end and end < day else "有效期内")
+        kind = f'续约自 V{by_document[item["renewal_of"]]}' if item["renewal_of"] in by_document else "签署版本"
+        review = payer_review(connection, item["uid"], verified["revision"]) if verified else None
+        billing_current = payer_snapshot(connection, target, verified, simulation) if verified else None
+        current = bool(review and review["payer"] == billing_current)
+        if verified:
+            if current:
+                status += " · 付款主体已核对"
+            elif item["review_required"] or not billing_current:
+                status += " · 付款主体待核对"
+            else:
+                status += " · 已有开票资料，版本核对待记档"
+        review_link = (f'<a href="{DRAFT_ROOT}/{quote(item["uid"], safe="")}?contract_only=1&amp;payer_review=1">'
+                       '核对本版本付款主体</a>' if can_review and verified else "")
+        archived = payer_review(connection, item["uid"])
+        snapshot = ""
+        if archived:
+            billing = archived["payer"]
+            summary = " · ".join(str(billing[k]) for k in ("legal_name","bill_to","address","recipient","abn")
+                                 if billing.get(k))
+            snapshot = f'<p>上次核对留档 {escape(summary)} · {escape(archived["reference"])}</p>'
+        revisions = "".join(
+            f'<li>{escape(r["reviewed_at"][:10])} · {escape(r["start"])} 至 {escape(r["end"])}'
+            f' · {escape(r["payer"])} · {escape(GST_MODES.get(r.get("gst"), "GST 待核对"))}</li>'
+            for r in reversed(item["revisions"])
+        )
+        audit = f'<details><summary>条款确认及纠正记录</summary><ul>{revisions}</ul></details>' if revisions else ""
+        cards.append(
+            f'<article class="revenue-school-contract-summary"><h3>合同 V{index} · {escape(kind)}</h3>'
+            f'<p>{escape(status)} · {escape(start or "待确认")} 至 {escape(end or "待确认")}</p>'
+            f'<a href="/revenue/documents/{quote(item["document_uid"], safe="")}/view">查看签署原件</a> '
+            f'{review_link}{snapshot}{audit}</article>'
+        )
+    return '<section><h2>合同历史版本</h2>' + "".join(cards) + "</section>" if cards else ""
 
 
 def pending_contracts(connection, scope, actor):

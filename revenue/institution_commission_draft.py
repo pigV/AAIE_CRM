@@ -164,6 +164,8 @@ class InstitutionCommissionDraft:
             raise LookupError("该合同上传已删除。")
         draft = repository.require_by_uid("revenue_rule_snapshots", uid)
         config = json.loads(draft["canonical_json"])
+        self.renewal_of = config.get("renewal_of")
+        self.payer_review_required = bool(config.get("payer_review_required"))
         self.document = repository.require_by_uid("revenue_documents", draft["source_rule_uid"])
         if (draft["rule_kind"] != "commission" or config.get("pilot_entity_id") != 0
                 or config.get("pilot_simulation") is not pilot.simulation or config.get("signed_confirmed") is not True
@@ -195,10 +197,11 @@ class InstitutionCommissionDraft:
             action, aggregate = SCHOOL_REGISTRATION_ACTION, "school_commission_school"
         else:
             raise PermissionError("合同草稿的机构身份不明确。")
-        if not party or not self.db.execute(
+        registered = self.db.execute(
             "SELECT 1 FROM revenue_audit_events WHERE action=? AND aggregate_type=? AND aggregate_uid=?",
             (action, aggregate, f"{int(pilot.simulation)}:{self.target[1]}"),
-        ).fetchone():
+        ).fetchone()
+        if not party or not (registered or self.renewal_of):
             raise PermissionError("该机构尚未登记或已失效。")
         self.name = party["name"]
 
@@ -300,6 +303,11 @@ class InstitutionCommissionDraft:
                 self.db, "NSW", self.pilot.simulation
             )):
                 raise ValueError("续约生效日须晚于该教育局上一版合同的生效日。")
+            if getattr(self, "payer_review_required", False):
+                from revenue.institution_contract_versions import validate_period
+
+                validate_period(self.db, self.target, self.pilot.simulation, self.uid, values["start"], values["end"],
+                                predecessor=self.renewal_of)
             return {
                 "uid": self.uid, "revision": new_uid("terms"), "target": list(self.target),
                 "profile": NSW_SCHEDULE_PROFILE, "payment_mode": NSW_CLAIMS_ONLY,
@@ -328,6 +336,10 @@ class InstitutionCommissionDraft:
             start, end = (normalize_value(name, _value(form, name)) for name in ("start", "end"))
             if start > end:
                 raise ValueError("合同到期日不得早于生效日。")
+            if getattr(self, "payer_review_required", False):
+                from revenue.institution_contract_versions import validate_period
+
+                validate_period(self.db, self.target, self.pilot.simulation, self.uid, start, end)
             if self.target[0] == "authority":
                 from revenue.state_school_commission import authority_contracts
 
@@ -522,6 +534,13 @@ class InstitutionCommissionDraft:
         def operation():
             if discarded_contract_upload(self.db, self.uid):
                 raise ValueError("该合同上传已删除。")
+            if getattr(self, "payer_review_required", False):
+                if self.terms():
+                    raise ValueError("该合同已确认，请使用条款纠正入口。")
+                from revenue.institution_contract_versions import validate_period
+
+                validate_period(self.db, self.target, self.pilot.simulation, self.uid, start, end,
+                                predecessor=self.renewal_of)
             return result
 
         return self.repo.command(
@@ -623,7 +642,11 @@ class InstitutionCommissionDraft:
                   AND json_extract(draft.after_json,'$.simulation')=? ORDER BY draft.id DESC""",
             (DRAFT_GST_CHANGED, DRAFT_REPREVIEWED, DRAFT, all_targets, *self.target, int(self.pilot.simulation)),
         )
-        return [json.loads(row[0]) for row in rows]
+        from revenue.commission_invoice_review import withdrawal
+
+        drafts = [json.loads(row[0]) for row in rows]
+        return [{**draft, "withdrawal": saved} if (saved := withdrawal(self.db, draft)) else draft
+                for draft in drafts]
 
     def invoice_history(self, *, draft_uid=None):
         """Return this contract's drafts with the state of each linked formal invoice."""
@@ -663,14 +686,15 @@ class InstitutionCommissionDraft:
                   for linked_draft_uid, revision, invoice_id, invoice_uid, gross_cents in links}
         history = []
         for draft in drafts:
-            state = None
+            state = "withdrawn" if draft.get("withdrawal") else None
             amount = draft["gross_cents"]
             if linked := issued.get((draft["uid"], draft["terms_revision"])):
                 invoice_id, invoice_uid, amount = linked
                 line_ids = [line_id for line_id, in self.db.execute(
                     "SELECT id FROM revenue_invoice_lines WHERE invoice_id=?", (invoice_id,))]
                 state = settlement_summary(self.db, invoice_uid, line_ids, amount, formal=True)["status"]
-            history.append({**draft, "gross_cents": amount, "settlement_status": state})
+            history.append({**draft, "gross_cents": amount, "settlement_status": state,
+                            **({"issued_invoice_uid":invoice_uid} if linked else {})})
         return history
 
     def invoice(self, uid):
@@ -728,17 +752,23 @@ class InstitutionCommissionDraft:
         return False
 
     def draft_needs_repreview(self, invoice, terms):
-        if not terms or self.invoice_issued(invoice["uid"]):
+        if not terms or invoice.get("withdrawal") or self.invoice_issued(invoice["uid"]):
             return False
+        if getattr(self, "payer_review_required", False):
+            from revenue.institution_contract_versions import payer_review_current
+
+            if not payer_review_current(self, terms):
+                return True
         if invoice["terms_revision"] != terms["revision"]:
             return True
-        annual = [line for line in invoice["lines"] if line.get("commission_year")
-                  or self._deferral_start(line["component_uid"])]
-        if not annual:
+        checked = [line for line in invoice["lines"] if self.target[0] in {"school","authority"}
+                   or line.get("commission_year") or line.get("commission_band")
+                   or self._deferral_start(line["component_uid"])]
+        if not checked:
             return False
         current = {row["uid"]: row["revision"] for row in self.candidates(terms, excluding_draft=invoice["uid"])
                    if row.get("uid")}
-        return any(current.get(line["uid"]) != line["revision"] for line in annual)
+        return any(current.get(line["uid"]) != line["revision"] for line in checked)
 
     def repreview_invoice(self, draft_uid, revision, key):
         def operation():
@@ -777,8 +807,8 @@ class InstitutionCommissionDraft:
             terms = self.terms()
             if not draft or not terms or draft["terms_revision"] != terms["revision"]:
                 raise ValueError("找不到当前合同的发票草稿，请刷新后重试。")
-            if self.invoice_issued(draft_uid):
-                raise ValueError("这张发票已签发，不能修改 GST。")
+            if draft.get("withdrawal") or self.invoice_issued(draft_uid):
+                raise ValueError("这张发票已签发或草稿已撤回，不能修改 GST。")
             if revision != _digest(draft):
                 raise ValueError("草稿已更新，请刷新后重新选择 GST。")
             lines = [self.invoice_line_gst(line, gst_mode) for line in draft["lines"]]

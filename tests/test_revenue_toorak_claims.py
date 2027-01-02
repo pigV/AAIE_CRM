@@ -58,7 +58,7 @@ class ToorakClaimTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 self.call("preview_toorak_claim",invalid)
-        self.connection.execute("INSERT INTO students VALUES('OTHER')")
+        self.connection.execute("INSERT INTO students(student_id) VALUES('OTHER')")
         self.connection.execute("UPDATE student_documents SET student_id='OTHER' WHERE id=?",
                                 (form["payment_document_id"],))
         with self.assertRaises(ValueError):

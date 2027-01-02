@@ -136,6 +136,12 @@ def agreement_lines(payer, rate, start):
 
 
 def seed_state_commission_students(db, service):
+    db.execute("""CREATE TABLE offers(id INTEGER PRIMARY KEY, student_id TEXT,school_id INTEGER,
+                 offer_status TEXT, offer_file_path TEXT,signed_offer_file_path TEXT,
+                 original_filename TEXT,document_type TEXT)""")
+    for table, column in (("students", "form_data_json TEXT"), ("application_cycles", "sequence_no INTEGER")):
+        if column.split()[0] not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
     for table, columns in {
         "schools": ("school_name", "deleted_at", "state", "sector_key", "school_type"),
         "cycle_final_acceptances": ("school_id", "acceptance_status", "student_id"),
@@ -161,8 +167,8 @@ def seed_state_commission_students(db, service):
 
 
 def seed_state_enrolment(db, service, case, student, school, tuition, commenced):
-    db.execute("INSERT INTO students(student_id) VALUES(?)", (student,))
-    db.execute("INSERT INTO application_cycles VALUES(?,?,?,'initial','active','school_education','2026-08-01')",
+    db.execute("INSERT INTO students(student_id,form_data_json) VALUES(?,?)", (student, '{"manual_application_intent":"initial"}'))
+    db.execute("INSERT INTO application_cycles(id,cycle_uid,student_id,sequence_no,cycle_type,status,education_stream,created_at) VALUES(?,?,?,1,'initial','active','school_education','2026-08-01')",
                (case, f"state-cycle-{case}", student))
     db.execute("""INSERT INTO cycle_final_acceptances(id,application_cycle_id,school_id,acceptance_status,student_id)
                   VALUES(?,?,?,'active',?)""", (case, case, school, student))

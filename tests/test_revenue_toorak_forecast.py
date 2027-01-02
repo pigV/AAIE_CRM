@@ -16,6 +16,12 @@ class ToorakForecastTests(RevenueDatabaseFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.c = self.connect()
+        self.c.execute("ALTER TABLE students ADD COLUMN form_data_json TEXT")
+        self.c.execute("ALTER TABLE application_cycles ADD COLUMN sequence_no INTEGER")
+        self.c.execute("UPDATE students SET form_data_json=? WHERE student_id='S-REVENUE'",
+                       ('{"manual_application_intent":"initial"}',))
+        self.c.execute("UPDATE application_cycles SET sequence_no=1 WHERE id=100")
+        self.c.commit()
         self.c.execute("ALTER TABLE schools ADD COLUMN school_name TEXT")
         self.c.execute("ALTER TABLE schools ADD COLUMN deleted_at TEXT")
         self.c.execute("UPDATE schools SET school_name='Toorak College' WHERE id=10")

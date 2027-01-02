@@ -418,7 +418,8 @@ def render_school_invoice_pdf_view(data, csrf, token, *, image, page_number, pag
       </section>"""
 
 
-def render_school_invoice_preview(data, csrf, token, *, simulation=True, allow_issue=True, allow_send=False, intent=""):
+def render_school_invoice_preview(data, csrf, token, *, simulation=True, allow_issue=True, allow_send=False,
+                                  intent="", managed_review=False, approval=None):
     hidden = _invoice_draft_fields(data)
     if data.get("manual_lines"):
         hidden += _hidden("draft_token", token)
@@ -435,6 +436,14 @@ def render_school_invoice_preview(data, csrf, token, *, simulation=True, allow_i
         issue = ('<button type="submit" class="primary" name="send_invoice" value="1">确认签发并发送</button>'
                  if allow_issue and allow_send else '<p>当前无法发送，请核对学校邮件设置。</p>')
     action = "issue" if allow_issue else "pdf"
+    if managed_review and allow_issue:
+        if data.get("manual_lines"):
+            issue = "<p>请从已核对的申领期次开具学校佣金发票。</p>"
+        elif approval:
+            issue = f'<p>已审核 · {escape(approval["reviewed_at"])}</p>' + issue
+        else:
+            issue = ('<label><input type="checkbox" name="reviewed" value="1" required>已核对发票明细</label>'
+                     + f'<button type="submit" formaction="{URL}/review">保存本版审核</button>')
     terms = ""
     if data.get("due_date"):
         terms = f'<p>开票日 {escape(data["issue_date"])} · 到期日 {escape(data["due_date"])}</p>'
@@ -461,14 +470,16 @@ def render_school_invoice_preview(data, csrf, token, *, simulation=True, allow_i
       · 合计 <strong>{_aud_money(data["gross_cents"])}</strong></p>
       <form method="post" action="{URL}/{action}">
       {_hidden_security(csrf,token,"toorak-school-issue")}{hidden}
-      <button type="submit" formaction="{URL}/edit">返回编辑</button>
-      <button type="submit" formaction="{URL}/pdf" formtarget="_blank">查看 PDF 草稿</button>
+      <button type="submit" formaction="{URL}/edit" formnovalidate>返回编辑</button>
+      <button type="submit" formaction="{URL}/pdf" formtarget="_blank" formnovalidate>查看 PDF 草稿</button>
       {issue}</form></section>"""
 
 
-def render_school_invoice_detail(data, csrf, token, *, allow_settlement=True, simulation=True, reminder_records=(), auto_mail=None, show_mail=False, allow_mail_retry=False, reminder_direct=False, reminder_mails=()):
+def render_school_invoice_detail(data, csrf, token, *, allow_settlement=True, simulation=True, reminder_records=(), auto_mail=None, show_mail=False, allow_mail_retry=False, reminder_direct=False, reminder_mails=(), manual_send=False, managed_cash=False):
     number = escape(data["invoice_number"])
     document = quote(data["document_uid"],safe="")
+    correction = data.get("correction_href")
+    correction_link = f' · <a href="{escape(correction, quote=True)}">更正、作废和重开</a>' if correction else ""
     rows = "".join(
         f'<tr><td>{escape(line["student_id"])}</td><td>{escape(line["claim_number"])}</td><td>{escape(line["description"])}</td>'
         f'<td>{_aud_money(line["gross_cents"])}</td><td>{_aud_money(line["received_cents"])}</td>'
@@ -477,7 +488,7 @@ def render_school_invoice_detail(data, csrf, token, *, allow_settlement=True, si
     )
     mode = "TEST ONLY · " if simulation else ""
     controls = _toorak_settlement_controls({**data,"invoice_uid":data["uid"]},URL,csrf,token,
-                                          allow_actions=allow_settlement)
+                                          allow_actions=allow_settlement,managed_cash=managed_cash)
     reminder = ""
     if allow_settlement and data["settlement"]["overdue_days"]:
         recipient_input = ("" if reminder_direct else
@@ -498,10 +509,16 @@ def render_school_invoice_detail(data, csrf, token, *, allow_settlement=True, si
         data["uid"], reminder_mails, csrf, token, retry_action=URL + "/reminder-retry" if reminder_direct else "",
     )
     mail = render_school_mail_status(data["uid"],auto_mail,csrf,token,allow_mail_retry) if show_mail else ""
+    if data["settlement"].get("has_correction"):
+        mail = reminder = ""
+    if manual_send and not data["settlement"].get("has_correction"):
+        mail += (f'<form method="post" action="{URL}/mail-preview">'
+                 + _hidden_security(csrf,token,"mail-preview") + _hidden("invoice_uid", data["uid"])
+                 + '<button type="submit">预览发票邮件</button></form>')
     return f"""<section class="revenue-panel">
       <h1>学校佣金发票 {number}</h1>
       <p>{mode}学校付款主体 {escape(data["legal_name"])} · <a href="/revenue/documents/{document}/download">下载 {number}</a>
-      · <a href="{URL}?entity_id={data["revenue_entity_id"]}">返回学校开票</a></p>
+      {correction_link} · <a href="{URL}?entity_id={data["revenue_entity_id"]}">返回学校开票</a></p>
       <table><thead><tr><th>学生</th><th>Claim / 来源</th><th>明细</th><th>含税应收</th><th>已分配</th><th>未收</th></tr></thead>
       <tbody>{rows}</tbody></table><p>{_invoice_payment_label(data["settlement"])}</p>{mail}{reminder}{history}{controls}</section>"""
 
@@ -509,6 +526,10 @@ def render_school_invoice_detail(data, csrf, token, *, allow_settlement=True, si
 def _invoice_payment_label(settlement):
     if not settlement:
         return ""
+    if settlement.get("status") in ("voided","credited","overpaid"):
+        label = {"voided":"已作废","credited":"已全额冲回","overpaid":"多收待处理"}[settlement["status"]]
+        excess = settlement.get("excess_cents",0)
+        return f" · {label}" + (f" {_aud_money(excess)}" if excess else "")
     outstanding = _aud_money(settlement["outstanding_cents"])
     delivery = settlement["delivery"]
     due_date = settlement.get("due_date") or (delivery["due_date"] if delivery else None)
@@ -560,10 +581,10 @@ def render_school_reminder_preview(invoice, draft, csrf, token, *, simulation):
       </section>"""
 
 
-def render_invoice_mail_preview(draft, csrf, token, back):
+def render_invoice_mail_preview(draft, csrf, token, back, *, submit=None, attachment=None):
     message = draft["message"]
     title = "TEST ONLY · 学校发票邮件预览" if draft["transport"] == "mock" else "学校发票邮件预览"
-    attachment = back + "&pdf=formal"
+    attachment = attachment or back + ("&pdf=act-initial" if draft.get("act_initial") else "&pdf=formal")
     return f"""<section class="revenue-panel">
       <h1>{title}</h1>
       <p>发票 {escape(draft["invoice_number"])} · {_aud_money(draft["gross_cents"])}</p>
@@ -571,8 +592,9 @@ def render_invoice_mail_preview(draft, csrf, token, back):
       <p>密送 {escape(draft["bcc"] or "—")}</p>
       <p>主题 {escape(message["subject"])}</p><pre>{escape(message["body"])}</pre>
       <p>附件 <a href="{escape(attachment, quote=True)}">{escape(message["attachment_name"])}</a></p>
-      <form method="post" action="{escape(back, quote=True)}">
+      <form method="post" action="{escape(submit or back, quote=True)}">
         {_hidden_security(csrf,token,"invoice-mail-send")}
+        {_hidden("invoice_uid",draft["uid"])}{_hidden("act_initial","1" if draft.get("act_initial") else "")}
         {_hidden("operation","authority-formal-invoice-mail-send")}{_hidden("digest",draft["digest"])}
         <label><input type="checkbox" name="reviewed" value="1" required>已核对收件地址和签发原件</label>
         <button type="submit">确认投递</button>

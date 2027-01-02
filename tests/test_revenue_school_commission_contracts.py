@@ -7,7 +7,7 @@ import unittest
 from pypdf import PdfWriter
 
 from revenue.ui_actions import RevenueUIActions
-from tests.revenue_secure_test_support import secure_directory
+from tests.revenue_secure_test_support import managed_secure_directory
 from tests.revenue_test_support import RevenueDatabaseFixture
 
 
@@ -15,7 +15,7 @@ class SchoolCommissionContractsTests(RevenueDatabaseFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.connection = self.connect()
-        self.root = secure_directory(self)
+        self.root = managed_secure_directory(self)
         self.actions = RevenueUIActions(self.connection, self.root, 1, "Admin")
         self.start = (date.today() - timedelta(days=1)).isoformat()
         self.end = (date.today() + timedelta(days=30)).isoformat()

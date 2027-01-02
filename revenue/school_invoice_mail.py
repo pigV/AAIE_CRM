@@ -166,24 +166,53 @@ def enqueue_mail(repository, invoice, document, entity_id, actor, *, release=Non
     )
 
 
+def _act_initial_document(connection, uid, simulation):
+    from revenue.act_invoice import INITIAL, INITIAL_DOCUMENT
+
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revenue_authority_payers'"
+    ).fetchone():
+        return None
+    return connection.execute(
+        """SELECT d.*, p.revenue_entity_id, e.legal_name, a.after_json
+             FROM revenue_documents d JOIN revenue_audit_events a
+               ON a.action=? AND json_extract(a.after_json,'$.document_uid')=d.uid
+               AND json_extract(a.after_json,'$.sha256')=d.sha256
+             JOIN revenue_authority_payers p ON p.state_code='ACT'
+             JOIN revenue_entities e ON e.id=p.revenue_entity_id AND e.status='active'
+            WHERE d.uid=? AND d.document_kind=? AND json_extract(a.after_json,'$.simulation')=?
+              AND json_extract(a.after_json,'$.payer_id')=p.revenue_entity_id""",
+        (INITIAL, uid, INITIAL_DOCUMENT, int(simulation)),
+    ).fetchone()
+
+
 def preview_invoice_mail(connection, invoice_uid, simulation):
     """Preview a manually requested first send of an issued school invoice."""
+    from revenue.school_invoice_corrections import has_adjustment
+
+    if has_adjustment(connection, invoice_uid):
+        raise ValueError("原票已有更正，请先核对最新单据，旧版邮件不可发送。")
     if mail_status(connection, invoice_uid):
         raise ValueError("这张发票已有邮件记录，请查看发送状态。")
+    initial = _act_initial_document(connection, invoice_uid, simulation)
     invoice = connection.execute(
         """SELECT i.revenue_entity_id,i.invoice_number,i.gross_cents,d.uid AS document_uid,
-                  d.sha256,e.legal_name,a.after_json
+                  d.sha256,e.legal_name,a.action,a.after_json
              FROM revenue_invoices i JOIN revenue_documents d ON d.id=i.document_id
              JOIN revenue_entities e ON e.id=i.revenue_entity_id
              JOIN revenue_audit_events a ON a.aggregate_uid=i.uid
             WHERE i.uid=? AND i.status='issued' AND d.document_kind=?
-              AND a.action=? AND json_extract(a.after_json,'$.simulation')=?
-              AND json_extract(a.after_json,'$.target[0]')='school'
+              AND a.action IN (?,?,?) AND json_extract(a.after_json,'$.simulation')=?
+              AND (a.action<>? OR json_extract(a.after_json,'$.target[0]') IN ('school','provider'))
               AND json_extract(a.after_json,'$.document_uid')=d.uid
-              AND json_extract(a.after_json,'$.sha256')=d.sha256
+              AND (a.action=? OR json_extract(a.after_json,'$.sha256')=d.sha256)
             ORDER BY a.id DESC LIMIT 1""",
-        (invoice_uid, FORMAL_INVOICE_KIND, ISSUE_ACTIONS[2], int(simulation)),
+        (invoice_uid, FORMAL_INVOICE_KIND, *ISSUE_ACTIONS, int(simulation), ISSUE_ACTIONS[2], ISSUE_ACTIONS[0]),
     ).fetchone()
+    if initial:
+        archived = json.loads(initial["after_json"])
+        invoice = {**dict(initial), "document_uid":initial["uid"],
+                   "invoice_number":archived["number"], "gross_cents":archived["gross_cents"]}
     if not invoice:
         raise ValueError("请选择本环境已签发且原版附件可核对的学校佣金发票。")
     entity = invoice["revenue_entity_id"]
@@ -202,8 +231,20 @@ def preview_invoice_mail(connection, invoice_uid, simulation):
         "cc": ", ".join([FINANCE_COPY_ADDRESS, *cc]), "bcc": ", ".join(bcc),
         "settings_revision": settings["revision"], "routing": "payer", "transport": mode,
         "document_uid": invoice["document_uid"], "attachment_sha256": invoice["sha256"],
-        "institution_draft": [issuance["contract_draft_uid"], issuance["draft_uid"]],
     }
+    if initial:
+        event["act_initial"] = True
+    elif invoice["action"] == ISSUE_ACTIONS[2]:
+        event["institution_draft"] = [issuance["contract_draft_uid"], issuance["draft_uid"]]
+    elif invoice["action"] == ISSUE_ACTIONS[1]:
+        link = connection.execute(
+            """SELECT a.contract_draft_uid,a.draft_uid FROM revenue_authority_invoices a
+                 JOIN revenue_invoices i ON i.id=a.invoice_id WHERE i.uid=? AND a.draft_uid=?""",
+            (invoice_uid, issuance["draft_uid"]),
+        ).fetchone()
+        if not link:
+            raise ValueError("请先核对教育局发票与合同草稿的关联。")
+        event["authority_draft"] = list(link)
     event["message"] = _message_fields(event, SENDER)
     if not payer_invoice_approved(connection, event, simulation):
         raise ValueError("发票的付款主体或原版附件无法核对。")
@@ -243,6 +284,10 @@ def queue_invoice_mail(repository, invoice_uid, actor, simulation, digest, key):
 
 
 def preview_reminder_mail(connection, invoice_uid, simulation):
+    from revenue.school_invoice_corrections import has_adjustment
+
+    if has_adjustment(connection, invoice_uid):
+        raise ValueError("原票已有更正，请先核对最新单据，旧版邮件不可发送。")
     from revenue.toorak_settlement import settlement_summary
 
     invoice = connection.execute(
@@ -343,6 +388,10 @@ def reminder_mail_history(connection, invoice_uid):
 
 
 def _reminder_current(connection, event):
+    from revenue.school_invoice_corrections import has_adjustment
+
+    if has_adjustment(connection, event.get("invoice_uid") or event.get("uid")):
+        return False
     if event.get("mail_kind") != "reminder":
         return True
     try:
@@ -476,6 +525,12 @@ def _message_fields(event, sender=None):
         "Please acknowledge receipt and quote the invoice number in your remittance advice.\n\n"
         "Kind regards,\nAAIE Accounts Receivable\n"
     )
+    if event.get("act_initial"):
+        subject = f"{'' if production else 'TEST ONLY | '}ACT Initial Invoice {number}"
+        body = (notice + "Dear ACT team,\n\n"
+                f"Attached is Initial Invoice {number} for assessment of AUD {amount}. "
+                "No payment is due. Please confirm the assessed amount in writing.\n\n"
+                "Kind regards,\nAAIE Accounts Receivable\n")
     return {
         "sender": sender or "AAIE Accounts Receivable <invoices@aaie.example.test>",
         "subject": subject, "body": body, "attachment_name": f"{number}.pdf",
@@ -519,6 +574,8 @@ def _verified_pdf(connection, root, event):
              AND d.uid=? AND d.document_kind=?""",
         (event.get("invoice_uid", event["uid"]), event["entity_id"], event["document_uid"], FORMAL_INVOICE_KIND),
     ).fetchone()
+    if event.get("act_initial"):
+        document = _act_initial_document(connection, event["document_uid"], event["transport"] == "mock")
     if not document or event.get("attachment_sha256", document["sha256"]) != document["sha256"]:
         raise StorageUnavailable()
     def query_all(sql, params=()):
@@ -630,6 +687,10 @@ def payer_invoice_approved(connection, event, simulation):
     """Require the immutable issuance audit and the current payer binding."""
     if event.get("routing") != "payer" or not _approved_copies(mail_settings(connection, event["entity_id"]), event):
         return False
+    if event.get("act_initial"):
+        document = _act_initial_document(connection, event["document_uid"], simulation)
+        return bool(document and document["revenue_entity_id"] == event["entity_id"]
+                    and document["uid"] == event["uid"] and document["sha256"] == event["attachment_sha256"])
     row = connection.execute(
         """SELECT i.id,i.revenue_entity_id,a.action,a.after_json
              FROM revenue_invoices i JOIN revenue_documents d ON d.id=i.document_id

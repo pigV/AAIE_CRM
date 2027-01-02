@@ -117,7 +117,7 @@ class ActInvoiceStages:
         return {"uid": self.draft["uid"], "contract_uid": self.draft["contract_draft_uid"],
                 "simulation": self.draft["simulation"]}
 
-    def record_initial(self, token, key, issue_date):
+    def record_initial(self, token, key, issue_date, *, audited_review=False):
         invoice = self.invoice
         identity = self._identity()
 
@@ -125,10 +125,16 @@ class ActInvoiceStages:
             if self.stage()["initial"] or invoice.issued_uid():
                 raise ValueError("初始发票已登记，或这张发票已签发。")
             invoice._validate_draft(token, issue_date)
+            review = {}
+            if audited_review:
+                from revenue.commission_invoice_review import require_approval
+
+                review["review_uid"] = require_approval(invoice, token)["review_uid"]
             number = invoice.service._next_number(INITIAL_DOCUMENT, "ACT-INITIAL", int(issue_date[:4]))
             totals, _, (pdf, template_uid, profile_uid) = invoice._render(number, issue_date)
             document = invoice._archive_pdf(INITIAL_DOCUMENT, pdf, f"act-initial-pdf:{self.draft['uid']}")
-            return {**identity, **totals, "number": number, "issue_date": issue_date,
+            return {**identity, **totals, **review, "number": number, "issue_date": issue_date,
+                    "payer_id": invoice.entity_id,
                     "document_uid": document["uid"], "sha256": document["sha256"],
                     "template_uid": template_uid, "profile_uid": profile_uid,
                     "draft_digest": _digest(self.draft)}
